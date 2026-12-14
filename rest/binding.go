@@ -1,0 +1,468 @@
+package rest
+
+import (
+	"bytes"
+	"encoding"
+	"encoding/json"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"mime"
+	"mime/multipart"
+	"net"
+	"net/http"
+	"net/url"
+	"reflect"
+	"strconv"
+	"strings"
+)
+
+// bindError maps decoder, size, and network failures to framework HTTP errors.
+func bindError(err error) error {
+	var invalidJSON *json.InvalidUnmarshalError
+	var invalidXML *xml.UnsupportedTypeError
+
+	if errors.As(err, &invalidJSON) || errors.As(err, &invalidXML) {
+		return err
+	}
+
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		return &httpError{code: http.StatusRequestEntityTooLarge, cause: err}
+	}
+
+	var network net.Error
+	if errors.As(err, &network) {
+		if network.Timeout() {
+			return &httpError{code: http.StatusRequestTimeout, cause: err}
+		}
+
+		return err
+	}
+
+	return &httpError{code: http.StatusBadRequest, cause: err}
+}
+
+// parseContentType returns the media type of the request body.
+func parseContentType(r *http.Request) (string, error) {
+	value, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil {
+		return "", &httpError{code: http.StatusUnsupportedMediaType, cause: err}
+	}
+
+	return value, nil
+}
+
+// bindAs is the single engine behind the generic Bind methods. It allocates T,
+// hands its address to the matching *Into method, and returns the value or the
+// zero T alongside the error.
+func bindAs[T any](bind func(any) error) (T, error) {
+	var v T
+	err := bind(&v)
+
+	return v, err
+}
+
+// BindInto binds the body according to Content-Type. It never merges query or
+// path parameters. Body decoders should be called once per request.
+func (r *Request) BindInto(dst any) error {
+	contentType, err := parseContentType(r.Request)
+	if err != nil {
+		return err
+	}
+
+	switch {
+	case contentType == "application/json", strings.HasSuffix(contentType, "+json"):
+		return r.BindJSONInto(dst)
+	case contentType == "application/xml", contentType == "text/xml",
+		strings.HasSuffix(contentType, "+xml"):
+		return r.BindXMLInto(dst)
+	case contentType == "application/x-www-form-urlencoded":
+		return r.bindURLEncodedInto(dst, contentType)
+	case contentType == "multipart/form-data":
+		return r.bindMultipartInto(dst, contentType)
+	default:
+		return errUnsupportedMediaType
+	}
+}
+
+// bindURLEncodedInto binds url-encoded form fields into dst.
+func (r *Request) bindURLEncodedInto(dst any, contentType string) error {
+	values, err := r.parseForm(contentType)
+	if err != nil {
+		return err
+	}
+
+	return bindValues(dst, "form", values)
+}
+
+// bindMultipartInto binds multipart form fields and uploads into dst.
+func (r *Request) bindMultipartInto(dst any, contentType string) error {
+	if _, err := r.parseForm(contentType); err != nil {
+		return err
+	}
+
+	form := r.Request.MultipartForm
+	if err := bindValues(dst, "form", url.Values(form.Value)); err != nil {
+		return err
+	}
+
+	return bindUploads(dst, form.File)
+}
+
+// BindJSONInto decodes exactly one JSON value using encoding/json semantics.
+func (r *Request) BindJSONInto(dst any) error {
+	decoder := json.NewDecoder(r.Request.Body)
+	if r.kernel.config.DisallowUnknownJSONFields {
+		decoder.DisallowUnknownFields()
+	}
+
+	if err := decoder.Decode(dst); err != nil {
+		return bindError(err)
+	}
+
+	var extra any
+	err := decoder.Decode(&extra)
+	if err == io.EOF {
+		return nil
+	}
+
+	if err == nil {
+		err = errors.New("multiple JSON values")
+	}
+
+	return bindError(err)
+}
+
+// BindXMLInto decodes one document and permits only whitespace and comments
+// after it.
+func (r *Request) BindXMLInto(dst any) error {
+	decoder := xml.NewDecoder(r.Request.Body)
+	if err := decoder.Decode(dst); err != nil {
+		return bindError(err)
+	}
+
+	for {
+		token, err := decoder.Token()
+		if err == io.EOF {
+			return nil
+		}
+
+		if err != nil {
+			return bindError(err)
+		}
+
+		switch value := token.(type) {
+		case xml.CharData:
+			if len(bytes.TrimSpace(value)) == 0 {
+				continue
+			}
+		case xml.Comment:
+			continue
+		}
+
+		return bindError(errors.New("unexpected content after XML document"))
+	}
+}
+
+// BindFormInto binds form fields and multipart uploads into dst.
+func (r *Request) BindFormInto(dst any) error {
+	values, err := r.formValues()
+	if err != nil {
+		return err
+	}
+
+	if err := bindValues(dst, "form", values); err != nil {
+		return err
+	}
+
+	if form := r.Request.MultipartForm; form != nil {
+		return bindUploads(dst, form.File)
+	}
+
+	return nil
+}
+
+// BindQueryInto binds query parameters into dst by their query tag.
+func (r *Request) BindQueryInto(dst any) error {
+	values, err := r.QueryValues()
+	if err != nil {
+		return err
+	}
+
+	return bindValues(dst, "query", values)
+}
+
+// BindPathInto binds path parameters into dst by their path tag.
+func (r *Request) BindPathInto(dst any) error {
+	return bindFields(dst, "path", func(name string) []string {
+		if value := r.Param(name); value != "" {
+			return []string{value}
+		}
+
+		return nil
+	})
+}
+
+// BindHeaderInto binds request headers into dst by their header tag.
+func (r *Request) BindHeaderInto(dst any) error {
+	return bindFields(dst, "header", r.Request.Header.Values)
+}
+
+// BindCookieInto binds request cookies into dst by their cookie tag.
+func (r *Request) BindCookieInto(dst any) error {
+	values := make(url.Values)
+	for _, cookie := range r.Request.Cookies() {
+		values.Add(cookie.Name, cookie.Value)
+	}
+
+	return bindValues(dst, "cookie", values)
+}
+
+// formValues parses and returns the request form fields.
+func (r *Request) formValues() (url.Values, error) {
+	contentType, err := parseContentType(r.Request)
+	if err != nil {
+		return nil, err
+	}
+
+	return r.parseForm(contentType)
+}
+
+// parseForm reads body fields for an already parsed media type.
+func (r *Request) parseForm(contentType string) (url.Values, error) {
+	switch contentType {
+	case "application/x-www-form-urlencoded":
+		return r.parseURLEncodedForm()
+	case "multipart/form-data":
+		if err := r.Request.ParseMultipartForm(r.kernel.config.MultipartMemory); err != nil {
+			return nil, bindError(err)
+		}
+
+		return url.Values(r.Request.MultipartForm.Value), nil
+	default:
+		return nil, errUnsupportedMediaType
+	}
+}
+
+// parseURLEncodedForm reads url-encoded body fields, caching the result.
+func (r *Request) parseURLEncodedForm() (url.Values, error) {
+	if r.Request.PostForm != nil {
+		return r.Request.PostForm, nil
+	}
+
+	data, err := io.ReadAll(r.Request.Body)
+	if err != nil {
+		return nil, bindError(err)
+	}
+
+	values, err := url.ParseQuery(string(data))
+	if err != nil {
+		return nil, bindError(err)
+	}
+
+	r.Request.PostForm = values
+
+	return values, nil
+}
+
+// The generic methods return the bound value directly. T is normally a struct
+// type; use the matching *Into method to bind into an existing object, prefill
+// defaults, or bind the same value from several sources.
+
+func (r *Request) Bind[T any]() (T, error) {
+	return bindAs[T](r.BindInto)
+}
+
+func (r *Request) BindJSON[T any]() (T, error) {
+	return bindAs[T](r.BindJSONInto)
+}
+
+func (r *Request) BindXML[T any]() (T, error) {
+	return bindAs[T](r.BindXMLInto)
+}
+
+func (r *Request) BindForm[T any]() (T, error) {
+	return bindAs[T](r.BindFormInto)
+}
+
+func (r *Request) BindQuery[T any]() (T, error) {
+	return bindAs[T](r.BindQueryInto)
+}
+
+func (r *Request) BindPath[T any]() (T, error) {
+	return bindAs[T](r.BindPathInto)
+}
+
+func (r *Request) BindHeader[T any]() (T, error) {
+	return bindAs[T](r.BindHeaderInto)
+}
+
+func (r *Request) BindCookie[T any]() (T, error) {
+	return bindAs[T](r.BindCookieInto)
+}
+
+// bindValues binds each field tagged with tag from values.
+func bindValues(dst any, tag string, values url.Values) error {
+	return bindFields(dst, tag, func(name string) []string {
+		return values[name]
+	})
+}
+
+// bindUploads fills *Upload and []*Upload fields from multipart file parts. The
+// field's form tag names the part, defaulting to the json tag.
+func bindUploads(dst any, files map[string][]*multipart.FileHeader) error {
+	rv := reflect.ValueOf(dst).Elem()
+	typ := rv.Type()
+
+	for i := 0; i < rv.NumField(); i++ {
+		f := typ.Field(i)
+		if !f.IsExported() {
+			continue
+		}
+
+		name := f.Tag.Get("form")
+		if name == "" {
+			name = strings.Split(f.Tag.Get("json"), ",")[0]
+		}
+
+		if name == "" || name == "-" {
+			continue
+		}
+
+		headers := files[name]
+		if len(headers) == 0 {
+			continue
+		}
+
+		target := rv.Field(i)
+		if !target.CanSet() {
+			continue
+		}
+
+		switch target.Type() {
+		case reflect.TypeFor[*Upload]():
+			target.Set(reflect.ValueOf(NewUpload(headers[0])))
+		case reflect.TypeFor[[]*Upload]():
+			uploads := make([]*Upload, len(headers))
+			for j, header := range headers {
+				uploads[j] = NewUpload(header)
+			}
+
+			target.Set(reflect.ValueOf(uploads))
+		}
+	}
+
+	return nil
+}
+
+// bindFields binds each exported field tagged with tag using lookup. Unsupported
+// field types are programmer errors, not malformed client input.
+func bindFields(dst any, tag string, lookup func(string) []string) error {
+	rv := reflect.ValueOf(dst).Elem()
+	typ := rv.Type()
+
+	for i := 0; i < rv.NumField(); i++ {
+		f := typ.Field(i)
+		name := f.Tag.Get(tag)
+		if !f.IsExported() || name == "" || name == "-" {
+			continue
+		}
+
+		values := lookup(name)
+		if len(values) == 0 {
+			continue
+		}
+
+		if err := bindField(rv.Field(i), values); err != nil {
+			return bindError(fmt.Errorf("%s %q: %w", tag, name, err))
+		}
+	}
+
+	return nil
+}
+
+// bindField converts the first text value into rv, honoring pointers, slices
+// and encoding.TextUnmarshaler.
+func bindField(rv reflect.Value, values []string) error {
+	if rv.Kind() == reflect.Pointer {
+		pointer := reflect.New(rv.Type().Elem())
+		if err := bindField(pointer.Elem(), values); err != nil {
+			return err
+		}
+
+		rv.Set(pointer)
+
+		return nil
+	}
+
+	if decoder, ok := rv.Addr().Interface().(encoding.TextUnmarshaler); ok {
+		return decoder.UnmarshalText([]byte(values[0]))
+	}
+
+	if rv.Kind() == reflect.Slice {
+		return bindSlice(rv, values)
+	}
+
+	return bindScalar(rv, values[0])
+}
+
+// bindSlice converts every text value into a new slice stored in rv.
+func bindSlice(rv reflect.Value, values []string) error {
+	result := reflect.MakeSlice(rv.Type(), len(values), len(values))
+	for i, text := range values {
+		if err := bindField(result.Index(i), []string{text}); err != nil {
+			return err
+		}
+	}
+
+	rv.Set(result)
+
+	return nil
+}
+
+// bindScalar converts one text value into a scalar field.
+func bindScalar(rv reflect.Value, text string) error {
+	switch rv.Kind() {
+	case reflect.String:
+		rv.SetString(text)
+	case reflect.Bool:
+		result, err := strconv.ParseBool(text)
+		if err != nil {
+			return err
+		}
+
+		rv.SetBool(result)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		result, err := strconv.ParseInt(text, 10, rv.Type().Bits())
+		if err != nil {
+			return err
+		}
+
+		rv.SetInt(result)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		result, err := strconv.ParseUint(text, 10, rv.Type().Bits())
+		if err != nil {
+			return err
+		}
+
+		rv.SetUint(result)
+	case reflect.Float32, reflect.Float64:
+		result, err := strconv.ParseFloat(text, rv.Type().Bits())
+		if err != nil {
+			return err
+		}
+
+		if math.IsNaN(result) || math.IsInf(result, 0) {
+			return errors.New("non-finite number")
+		}
+
+		rv.SetFloat(result)
+	default:
+		panic(fmt.Sprintf("rest: unsupported binding field type %s", rv.Type()))
+	}
+
+	return nil
+}
