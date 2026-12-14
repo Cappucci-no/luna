@@ -10,7 +10,6 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"strings"
 )
 
 // Renderer renders a named template and must support concurrent calls.
@@ -19,8 +18,8 @@ type Renderer interface {
 }
 
 // reply is the replaceable declaration of a response: its status, framework
-// metadata, body and deferred producer. The Kernel replaces the whole reply when
-// a handler fails, so an error handler starts from a clean declaration while the
+// metadata, body and deferred producer. The Mux replaces the whole reply when a
+// handler fails, so an error handler starts from a clean declaration while the
 // Response lifetime (writer, explicit headers, finalizers) is untouched.
 //
 // contentType, location and disposition are framework-generated fields; they
@@ -37,14 +36,16 @@ type reply struct {
 
 // Response is the pending reply for one request. Its lifetime is never replaced;
 // only the reply declaration is. Context embeds it and manages the request
-// lifecycle. An engine reply for an unmatched route is held separately on the
-// Kernel and used only when nothing was declared here.
+// lifecycle.
 type Response struct {
-	writer responseWriter
+	writer ResponseWriter
 
 	explicit   http.Header
 	pending    reply
 	finalizers []func(*Response)
+
+	committed bool
+	size      int64
 }
 
 // Status sets the response code without discarding the pending reply.
@@ -55,8 +56,8 @@ func (r *Response) Status(code int) *Response {
 }
 
 // Header sets an explicit field on the response. Explicit headers survive into
-// the final reply, including an error rendered by the Kernel, so middleware may
-// add them even after next returns.
+// the final reply, including an error rendered by the Mux, so middleware may add
+// them even after next returns.
 func (r *Response) Header(name, value string) *Response {
 	r.headers().Set(name, value)
 
@@ -73,14 +74,12 @@ func (r *Response) Cookie(cookie *http.Cookie) *Response {
 	return r
 }
 
-// Committed reports whether a final response was sent or the connection
-// hijacked.
+// Committed reports whether a final reply was sent or the connection hijacked.
 func (r *Response) Committed() bool {
-	return r.writer.Committed()
+	return r.committed
 }
 
 // StatusCode returns the status of the pending reply, or 200 when none was set.
-// It observes the final status, including one an error handler chose.
 func (r *Response) StatusCode() int {
 	if r.pending.status == 0 {
 		return http.StatusOK
@@ -89,8 +88,30 @@ func (r *Response) StatusCode() int {
 	return r.pending.status
 }
 
-// OnResponse registers fn to run once, after the Kernel resolves the final reply
-// and before it is committed. It observes the final status and may add headers.
+// WriteHeader commits status through the engine writer if not already committed.
+func (r *Response) WriteHeader(status int) {
+	if r.committed {
+		return
+	}
+
+	r.writer.WriteHeader(status)
+	r.pending.status, r.committed = status, true
+}
+
+// Write commits status 200 if needed, then writes the body to the engine writer.
+func (r *Response) Write(data []byte) (int, error) {
+	if !r.committed {
+		r.WriteHeader(http.StatusOK)
+	}
+
+	n, err := r.writer.Write(data)
+	r.size += int64(n)
+
+	return n, err
+}
+
+// OnResponse registers fn to run once after the Mux resolves the final reply and
+// before it is committed. It observes the final status and may add headers.
 func (r *Response) OnResponse(fn func(*Response)) {
 	if fn != nil {
 		r.finalizers = append(r.finalizers, fn)
@@ -203,8 +224,8 @@ func (r *Response) HTML(value string) error {
 	return nil
 }
 
-// Blob sends data with the given media type. An empty media type is detected
-// from the content.
+// Blob sends data with the given media type. An empty media type is detected from
+// the content.
 func (r *Response) Blob(data []byte, contentType string) error {
 	if contentType == "" {
 		contentType = http.DetectContentType(data)
@@ -238,7 +259,7 @@ func (r *Response) Redirect(location string) error {
 	return nil
 }
 
-// Render renders a configured template when the response is sent.
+// Render renders a configured template when the reply is sent.
 func (r *Response) Render(name string, data any) error {
 	if r.skipsBody() {
 		r.set("text/html; charset=utf-8", nil, nil)
@@ -254,13 +275,12 @@ func (r *Response) Render(name string, data any) error {
 
 // renderTemplate renders the named template into the response writer.
 func renderTemplate(c *Context, name string, data any) error {
-	renderer := c.Req.kernel.renderer
-	if renderer == nil {
+	if c.services.renderer == nil {
 		return errors.New("rest: renderer is not configured")
 	}
 
 	var buf bytes.Buffer
-	if err := renderer.Render(c.Req.Context(), &buf, name, data); err != nil {
+	if err := c.services.renderer.Render(c.Req.Context(), &buf, name, data); err != nil {
 		return err
 	}
 
@@ -269,8 +289,8 @@ func renderTemplate(c *Context, name string, data any) error {
 	return err
 }
 
-// Stream copies reader when the response is sent. The caller owns reader and
-// must keep it open until then. It is not closed here.
+// Stream copies reader when the reply is sent. The caller owns reader and must
+// keep it open until then; it is not closed here.
 func (r *Response) Stream(reader io.Reader, contentType string) error {
 	if contentType == "" {
 		contentType = "application/octet-stream"
@@ -281,7 +301,7 @@ func (r *Response) Stream(reader io.Reader, contentType string) error {
 			return nil
 		}
 
-		_, err := c.Response.writer.ReadFrom(reader)
+		_, err := io.Copy(c.Response.writer, reader)
 
 		return err
 	})
@@ -289,93 +309,107 @@ func (r *Response) Stream(reader io.Reader, contentType string) error {
 	return nil
 }
 
-// StreamFunc runs send when the response is sent, except for HEAD and statuses
-// that forbid a body. Use http.NewResponseController(w) for flushing.
-func (r *Response) StreamFunc(send func(http.ResponseWriter) error) error {
+// StreamFunc runs send when the reply is sent, except for HEAD and statuses that
+// forbid a body.
+func (r *Response) StreamFunc(send func(ResponseWriter) error) error {
 	r.set("", nil, func(c *Context) error {
 		if c.Req.Method() == http.MethodHead {
 			return nil
 		}
 
-		return send(&c.Response.writer)
+		return send(c.Response.writer)
 	})
 
 	return nil
 }
 
-// File delegates conditional requests, ranges and file errors to net/http.
-func (r *Response) File(name string) error {
-	r.set("", nil, func(c *Context) error {
-		w := &c.Response.writer
-		if files := c.Req.kernel.files; files != nil {
-			http.ServeFileFS(w, c.Req.Request, files, name)
-		} else {
-			http.ServeFile(w, c.Req.Request, name)
-		}
+// Flusher is an optional capability: an Engine flushes buffered output to the
+// client. The signature matches http.Flusher on purpose, so the standard engine
+// forwards it without a shim.
+type Flusher interface {
+	Flush()
+}
 
-		return w.writeErr
-	})
+// Flush sends buffered response data, for streaming replies that must reach the
+// client before the handler returns. Engines without flush support report
+// ErrNotSupported.
+func (c *Context) Flush() error {
+	flusher, ok := c.Response.writer.(Flusher)
+	if !ok {
+		return unsupported("flush")
+	}
+
+	flusher.Flush()
 
 	return nil
 }
 
 // Download serves name as an attachment with the given filename.
-func (r *Response) Download(name, filename string) error {
-	if r.explicit["Content-Disposition"] == nil {
-		r.pending.disposition = mime.FormatMediaType("attachment", map[string]string{"filename": filename})
+func (c *Context) Download(name, filename string) error {
+	if c.Response.explicit["Content-Disposition"] == nil {
+		c.Response.pending.disposition = mime.FormatMediaType("attachment", map[string]string{"filename": filename})
 	}
 
-	return r.File(name)
+	return c.File(name)
 }
 
-// ServeHTTP schedules a standard handler with the final request.
-func (r *Response) ServeHTTP(handler http.Handler) error {
-	r.set("", nil, func(c *Context) error {
-		w := &c.Response.writer
-		handler.ServeHTTP(w, c.Req.Request)
+// PublishHeaders writes framework metadata and explicit headers to the engine
+// writer without committing the reply. Capabilities that hand the reply to native
+// code call it before producing output.
+func (r *Response) PublishHeaders() {
+	r.applyHeaders()
+}
 
-		return w.writeErr
-	})
+// Commit records a reply the serving Engine wrote itself, so committed, status and
+// size stay accurate. status of zero keeps the declared status; size is the number
+// of body bytes produced.
+func (r *Response) Commit(status int, size int64) {
+	if status != 0 {
+		r.pending.status = status
+	}
 
-	return nil
+	r.size = size
+	r.committed = true
 }
 
 // applyHeaders publishes framework metadata, then explicit headers so the
 // caller's fields win. Cookies append to any already on the writer.
 func (r *Response) applyHeaders() {
-	h := r.writer.Header()
+	r.publish("Content-Type", r.pending.contentType)
+	r.publish("Location", r.pending.location)
+	r.publish("Content-Disposition", r.pending.disposition)
 
-	r.publish(h, "Content-Type", r.pending.contentType)
-	r.publish(h, "Location", r.pending.location)
-	r.publish(h, "Content-Disposition", r.pending.disposition)
+	for name, values := range r.explicit {
+		if name == "Set-Cookie" {
+			for _, value := range values {
+				r.writer.AddHeader(name, value)
+			}
 
-	for k, vs := range r.explicit {
-		if k == "Set-Cookie" && len(h[k]) != 0 {
-			h[k] = append(h[k], vs...)
-		} else {
-			h[k] = vs
+			continue
 		}
+
+		r.writer.SetHeader(name, values[0])
 	}
 }
 
-// publish writes a framework metadata field unless an explicit header already
-// set it, so a caller's Header call always wins over the framework default.
-func (r *Response) publish(h http.Header, name, value string) {
+// publish writes a framework metadata field unless an explicit header set it, so
+// a caller's Header call always wins over the framework default.
+func (r *Response) publish(name, value string) {
 	if value != "" && r.explicit[name] == nil {
-		h.Set(name, value)
+		r.writer.SetHeader(name, value)
 	}
 }
 
-// write sends the declared reply, or the routing engine's reply when the caller
-// declared only headers (or nothing). It runs after finalize.
+// write sends the declared reply, or nothing when the caller declared nothing. It
+// runs after finalize.
 func (r *Response) write(c *Context) error {
-	w := &r.writer
-	if w.Committed() {
+	if r.committed {
 		return ErrResponseCommitted
 	}
 
 	if !r.writesBody() && r.pending.status == 0 {
-		return r.writeHeadersOnly(c)
+		r.applyHeaders()
+		return nil
 	}
 
 	status := r.StatusCode()
@@ -387,116 +421,31 @@ func (r *Response) write(c *Context) error {
 		return r.serve(c, status)
 	}
 
-	return r.writeBody(w, status)
-}
-
-// writeHeadersOnly publishes headers and defers to the engine reply.
-func (r *Response) writeHeadersOnly(c *Context) error {
 	r.applyHeaders()
-
-	return c.writeEngine()
-}
-
-// writeBody commits status with the in-memory body, if the status allows one.
-func (r *Response) writeBody(w *responseWriter, status int) error {
-	r.applyHeaders()
-	w.WriteHeader(status)
+	r.WriteHeader(status)
 
 	if !bodyAllowedForStatus(status) || len(r.pending.body) == 0 {
 		return nil
 	}
 
-	_, err := w.Write(r.pending.body)
+	_, err := r.Write(r.pending.body)
 
 	return err
 }
 
-// serve runs a deferred response and restores headers if it fails before
-// committing the connection.
+// serve runs a deferred producer, committing the status when it does not.
 func (r *Response) serve(c *Context, status int) error {
-	w := &r.writer
-	orig := w.Header().Clone()
-	pending := w.pendingStatus
-
-	defer func() {
-		w.pendingStatus = pending
-		if !w.Committed() {
-			w.status = 0
-			restoreHeader(w.Header(), orig)
-		}
-	}()
-
 	r.applyHeaders()
-	w.pendingStatus = status
 
 	if err := r.pending.stream(c); err != nil {
 		return err
 	}
 
-	if w.writeErr != nil {
-		return w.writeErr
-	}
-
-	if !w.Committed() {
-		w.WriteHeader(status)
+	if !r.committed {
+		r.WriteHeader(status)
 	}
 
 	return nil
-}
-
-// restoreHeader replaces dst with the fields of src.
-func restoreHeader(dst, src http.Header) {
-	clear(dst)
-	for k, vs := range src {
-		dst[k] = vs
-	}
-}
-
-// writeEngine publishes a reply the routing engine produced for an unmatched
-// route, such as a redirect. Engine headers come first; explicit headers set on
-// the reply override them. A matched route leaves match.code at zero, so there
-// is nothing left to send.
-func (c *Context) writeEngine() error {
-	m := &c.match
-	if m.code == 0 {
-		return nil
-	}
-
-	w := &c.Response.writer
-	w.pendingStatus = m.code
-
-	for k, vs := range m.header {
-		if k == "Set-Cookie" && len(w.Header()[k]) != 0 {
-			w.Header()[k] = append(w.Header()[k], vs...)
-		} else {
-			w.Header()[k] = vs
-		}
-	}
-
-	for k, vs := range c.Response.explicit {
-		if k == "Set-Cookie" && len(w.Header()[k]) != 0 {
-			w.Header()[k] = append(w.Header()[k], vs...)
-		} else {
-			w.Header()[k] = vs
-		}
-	}
-
-	w.WriteHeader(m.code)
-
-	// net/http omits the redirect HTML body when the reply already carries a
-	// non-HTML Content-Type; mirror that so an engine redirect matches a native
-	// one, including the body.
-	if !bodyAllowedForStatus(m.code) || len(m.body) == 0 {
-		return nil
-	}
-
-	if ct := w.Header().Get("Content-Type"); ct != "" && !strings.HasPrefix(ct, "text/html") {
-		return nil
-	}
-
-	_, err := w.Write(m.body)
-
-	return err
 }
 
 // bodyAllowedForStatus reports whether status permits a response body.

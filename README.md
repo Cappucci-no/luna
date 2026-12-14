@@ -26,7 +26,6 @@ Request accessors:
 
 ```go
 c.Req.Context()
-c.Req.WithContext(ctx)
 c.Req.Method()
 c.Req.Path()
 c.Req.Host()
@@ -36,13 +35,21 @@ c.Req.Param("id")
 c.Req.Query("page")
 c.Req.QueryValues()
 c.Req.Header("Accept")
+c.Req.HeaderValues("Accept")
 c.Req.Cookie("token")
+c.Req.Body()
 c.Req.FormValue("name")
 c.Req.FormFile("upload")
 c.Req.Bind[CreateUser]()
+c.Req.Validate[CreateUser]()
 ```
 
-`Request` embeds `*http.Request`, so `c.Req.URL`, `c.Req.Body`, and `c.Req.Pattern` are available directly.
+`Request` is the REST core's view over the engine's `RequestReader` (`rest/engine`):
+it does not embed `*http.Request` and exposes no `URL`, `Pattern`, or native request
+value. `Body()` returns an `io.Reader`; when `Config.MaxBodyBytes` is positive, reads
+past the limit fail with `*http.MaxBytesError`, which binding maps to 413. Anything an
+engine offers beyond this surface is reached through an optional capability (see
+Engine capabilities), never through a native request accessor.
 
 Response builders. Property methods return `*Context` so they chain before a content method; content methods return `error` so a handler can `return` the result:
 
@@ -77,7 +84,8 @@ Property methods set the pending response. Content methods replace its body or d
 
 `c.Header` and `c.Cookie` set explicit fields that survive into the final reply, including an error reply, so middleware can add them even after `next` returns. Framework-generated fields (`Content-Type`, `Location`, `Content-Disposition`) belong to the current declaration and are replaced along with it.
 
-Encoding and device writes happen after the middleware returns; the Kernel runs four stages: execute, handle error, finalize, commit. `JSON`, `XML`, and `Render` encode before the first byte is written, so an encoding failure becomes a clean error response. `204`, `205`, and `304` skip the body and its encoding. Register `c.OnResponse(func(*rest.Response))` to observe the final status or add a header right before commit.
+Encoding and device writes happen after the middleware returns; each matched request
+goes through the handler, error handling, `OnResponse` finalizers, and the final write. `JSON`, `XML`, and `Render` encode before the first byte is written, so an encoding failure becomes a clean error response. `204`, `205`, and `304` skip the body and its encoding. Register `c.OnResponse(func(*rest.Response))` to observe the final status or add a header right before commit.
 
 ## Errors
 
@@ -87,7 +95,7 @@ type Middleware func(c *rest.Context, next rest.Handler) error
 type ErrorHandler func(c *rest.Context, err error)
 ```
 
-A handler returns any unhandled error; the Kernel passes it to the `ErrorHandler`. The default handler only trusts framework HTTP errors (bad request, not found, method not allowed, unsupported media type, timeout, too large), otherwise it logs and emits a generic 500:
+A handler returns any unhandled error; the Mux passes it to the `ErrorHandler`. The default handler only trusts framework HTTP errors (bad request, not found, method not allowed, unsupported media type, timeout, too large), otherwise it logs and emits a generic 500:
 
 ```json
 {"message":"Internal Server Error"}
@@ -104,12 +112,16 @@ app.SetErrorHandler(func(c *rest.Context, err error) {
 })
 ```
 
-`SetErrorHandler(nil)` restores the default. Handler panics are recovered into a 500; `http.ErrAbortHandler` is forwarded to the server. Errors that occur after a response is committed are logged only.
+`SetErrorHandler(nil)` restores the default. Handler, middleware, response-write and
+error-handler panics are recovered and logged with the panic value and stack; while
+the response is uncommitted the default error handler renders a 500. `http.ErrAbortHandler`
+is forwarded to the server so it aborts the connection. Errors and panics that occur
+after a response is committed are logged only.
 
 ## Routing
 
 ```go
-app := luna.New() // embeds *rest.Kernel
+app := luna.New() // embeds *rest.Mux
 
 app.Prefix("/api").Middleware(auth).Group(func(api *rest.Router) {
 	api.Get("/users/{id}", showUser).Name("users.show")
@@ -119,12 +131,12 @@ app.Prefix("/api").Middleware(auth).Group(func(api *rest.Router) {
 
 Patterns follow `http.ServeMux`: `/{$}` matches only the root, `/docs/` matches a subtree, `{id}` matches one segment, `{path...}` captures the remainder, and GET also matches HEAD.
 
-- `Options.Middleware` configures global middleware for every request, including 404/405 and redirects.
+- `Options.Middleware` applies to every matched route; engine-owned 404/405 replies do not run middleware.
 - `Router.Middleware` returns an independent scope; only routes registered through it receive those middleware. Discarding the return value registers nothing.
 - `Route.Middleware` adds middleware to a single route.
 - Derived scopes share the route table and keep their own `Prefix`, `Host`, and `Name` attributes.
 
-`Router` also provides `Handle`/`HandleFunc` for standard `http.Handler` values and `Routes`/`Walk` for inspection.
+`Router` also provides `Handle`/`HandleFunc` for standard `http.Handler` values; the serving engine must implement `HandlerRunner`.
 
 ## Binding
 
@@ -150,6 +162,9 @@ if err := c.Req.BindQueryInto(&input); err != nil {
 `Bind`/`BindInto` dispatch on `Content-Type` and never merge query or path values.
 Each source also has a pair: `BindJSON[T]()`/`BindJSONInto(&v)`,
 `BindXML`, `BindForm`, `BindQuery`, `BindPath`, `BindHeader`, `BindCookie`.
+`BindForm`/`BindFormInto` (and `FormValue`/`FormFile`) accept only
+`application/x-www-form-urlencoded` and `multipart/form-data`; any other Content-Type
+reports 415 instead of silently binding nothing.
 
 The generic method returns the zero value of `T` together with a non-nil error, so
 check `err` before using the value. Both forms share one binding engine. Text
@@ -157,17 +172,48 @@ binding takes a struct with explicit source tags and supports strings, bools,
 integers, floats, pointers, slices, and `encoding.TextUnmarshaler`. Missing fields
 keep their value.
 
+`MaxBodyBytes` applies to every bound body: JSON and XML read through `Request.Body()`,
+while form and multipart parsing goes through the engine's `FormParser`, which receives
+both the body limit and `MultipartMemory`. An engine that does not implement
+`FormParser` reports `rest.ErrNotSupported` (500 through the default error handler),
+not a client-facing 415.
+
 Framework mapping: malformed input is 400, oversized bodies 413, read timeouts 408, and an unsupported `Content-Type` 415. Unsupported binding targets are programming errors and surface as 500.
 
 Generic methods are a Go 1.27 feature; `go.mod` requires `go 1.27`.
 
+## Validation
+
+Validation rules live in the standalone `validation` package and attach to a struct
+through its `Rules` method. On `Request`, binding and validation come in the same
+generic/Into pair as binding:
+
+```go
+input, err := c.Req.Validate[StoreUser]() // bind a fresh value, then validate
+```
+
+```go
+var input StoreUser
+err := c.Req.ValidateInto(&input) // bind an existing value, then validate
+```
+
+`Validate[T]()` and `ValidateInto` reuse `Bind[T]()`/`BindInto` and then run the
+`validation` package; the generic form returns the zero value of T alongside an error.
+A validation failure returns `validation.Errors`, rendered as 422 by the default error
+handler. `Bind[T]()`/`BindInto` remain available when validation is not wanted.
+
 ## Configuration
 
 ```go
-app := rest.New(rest.Options{
-	Configure: func(c *rest.Config) { c.MaxBodyBytes = 8 << 20 },
-	Renderer:  renderer,
-	Logger:    logger,
+app := luna.New(luna.Options{
+	REST: rest.Options{
+		Config: func(c *rest.Config) {
+			c.MaxBodyBytes = 8 << 20
+			c.Renderer = renderer
+			c.Logger = logger
+		},
+	},
+	Configure: func(c *luna.ApplicationConfig) { c.Addr = ":9090" },
 })
 ```
 
@@ -179,7 +225,7 @@ type Config struct {
 }
 ```
 
-`Configure` receives `DefaultConfig()` and may set explicit zero values. A zero `MaxBodyBytes` disables the limit. `Renderer` is required before `Render`. A nil `Logger` falls back to `slog.Default`. `Files` selects the `fs.FS` used by `File`/`Download`; otherwise the OS path is used. `Engine` replaces the routing backend.
+`Config` receives `DefaultConfig()` and may set explicit zero values. A zero `MaxBodyBytes` disables the limit; a positive value limits every request body, including form and multipart uploads, and `MultipartMemory` is the in-memory threshold for multipart files. `Renderer` is required before `Render`. A nil `Logger` falls back to `slog.Default`. `Files` selects the `fs.FS` used by `File`/`Download`; otherwise the OS path is used. `Options.Factory` selects the engine (see Engine).
 
 ## Server lifecycle
 
@@ -193,16 +239,140 @@ return app.Run()
 
 `Run` listens and handles SIGINT/SIGTERM. `Serve(ctx, listener)` serves an existing listener and drains on context cancellation. `Shutdown(ctx)` performs one shared graceful drain; `Close` stops immediately. Construction performs no I/O.
 
-## Custom engine
+## Engine
 
-```go
-type Engine interface {
-	http.Handler
-	Handle(pattern string, handler http.Handler)
-}
+```sh
+go.mod                core module: luna, rest, rest/engine, rest/engine/native, validation
+rest/engine/fast/     fasthttp + an owned routing tree, its own module
+examples/fast/        runnable fast example, its own module
+go.work               local workspace over the three modules
 ```
 
-The engine must fill `PathValue` and `Pattern` on the original request, pass the original request and writer to handlers, support concurrent requests, and produce standard 404/405 (with `Allow`) and redirects. A fresh `http.ServeMux` is used when `Engine` is nil.
+`rest/engine` imports nothing from `rest`; `rest` imports `rest/engine`; each
+implementation imports both. That direction is what keeps the core independent of
+any one engine, and it is why `fast` can live outside the core module:
+
+```
+fast ──▶ engine ◀── rest ◀── luna        (core, zero third-party dependencies)
+  └────▶ luna
+```
+
+The core `go.mod` carries no `require` and no `replace`:
+
+```sh
+# go.mod
+module github.com/Cappucci-no/luna
+
+go 1.27
+```
+
+`fast` declares its own dependencies and names the core it builds against:
+
+```sh
+# rest/engine/fast/go.mod
+require (
+	github.com/Cappucci-no/luna v0.1.0        # the released core
+	github.com/valyala/fasthttp v1.83.0
+)
+```
+
+Local paths live only in `go.work`, never in a `go.mod`:
+
+```sh
+# go.work
+use (
+	.
+	./rest/engine/fast
+	./examples/fast
+)
+
+replace (
+	github.com/Cappucci-no/luna v0.1.0 => .
+	github.com/Cappucci-no/luna/rest/engine/fast v0.1.0 => ./rest/engine/fast
+)
+```
+
+The versioned `replace` entries are required, not cosmetic: a workspace `use`
+does not satisfy a versioned `require` by itself. As soon as a module has a
+third-party dependency, Go builds the full module graph and asks for the
+`go.mod` of `github.com/Cappucci-no/luna@v0.1.0`; with only `use`, that lookup
+goes to the network and fails for an unpublished version. Pointing the published
+version at the working copy in `go.work` keeps every `go.mod` clean and gives one
+place to update.
+
+Each module is built and tested on its own:
+
+```sh
+go test ./...                      # core module; skips the nested modules
+go test -C rest/engine/fast ./...  # engine module
+go build -C examples/fast ./...    # example module
+```
+
+Release check: close the workspace and prove the core really stands alone.
+
+```sh
+GOWORK=off go list -m all          # only github.com/Cappucci-no/luna
+GOWORK=off go test ./...
+```
+
+`go mod tidy` inside a nested module needs the released version to exist; while
+unreleased, run it with a temporary local `replace` and drop the line afterwards.
+
+`examples/fast` runs the whole application on the fast engine; the wiring is the
+same one line shown under Engine below.
+
+```go
+package engine
+
+type Engine interface {
+	Handle(pattern Pattern, ep Endpoint) error
+	Serve(listener net.Listener) error
+	Shutdown(ctx context.Context) error
+}
+
+type Endpoint func(w ResponseWriter, r RequestReader)
+```
+
+`Options.Factory` is a plain callback, shaped like the other options: it builds the
+engine, and the Mux registers the routes on it, so an engine constructor takes no
+arguments and a package's `New` drops straight into the field:
+
+```go
+app := luna.New(luna.Options{
+	REST: rest.Options{Factory: fast.New}, // native.New is the default
+})
+```
+
+The Mux calls the factory once, on the first `Engine()` request, then hands every
+registered route to `Handle`. A Mux without a factory reports `rest.ErrNoEngine`;
+`luna.New` fills in `native.New`, so an application gets the standard engine
+without configuring anything.
+
+## Engine capabilities
+
+The core contracts only cover what every engine must do: read a request, write a
+response. Everything else is an optional capability the core asserts on the request
+reader or response writer it was handed, never a native accessor in the public API:
+
+| Capability      | Core method   | `native`      | `fast`           | Missing |
+| --------------- | ------------- | ------------- | ---------------- | ------- |
+| `FileServer`    | `c.File`      | full (ranges) | OS paths only    | `ErrNotSupported` |
+| `HandlerRunner` | `WrapHandler` | yes           | no               | `ErrNotSupported` |
+| `Flusher`       | `c.Flush`     | yes           | no               | `ErrNotSupported` |
+| `FormParser`    | form binding  | yes           | yes              | `ErrNotSupported` |
+| `BodyLimiter`   | `Config.MaxBodyBytes` | yes  | yes (server pre-read) | per-request limit still enforced |
+
+A capability implementation owns its native handling — ranges, conditional
+requests and HEAD for files, status and size tracking for wrapped handlers — while
+`Response` keeps ownership of `committed`, `status` and `size`. Capabilities that
+produce the reply call `c.Response.PublishHeaders()` first and finish with
+`c.Response.Commit(status, size)`.
+
+`fast` routes with the same `http.ServeMux` pattern syntax, precedence and
+conflict rules as `native`, including trailing-slash redirects and GET/HEAD
+handling. Internally it uses a Fiber-style lookup index — per-method buckets
+keyed by the first three bytes of the static path prefix, with global-route
+fallback — instead of the core router's tree.
 
 ## Check
 

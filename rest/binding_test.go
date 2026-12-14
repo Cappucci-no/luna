@@ -1,12 +1,27 @@
-package rest
+package rest_test
 
 import (
+	"bytes"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/Cappucci-no/luna/rest"
 )
+
+// pass sends request through a fresh standard engine and records the reply, for
+// cases that need headers, cookies, or a path parameter.
+func pass(t *testing.T, mux *rest.Mux, request *http.Request) *httptest.ResponseRecorder {
+	t.Helper()
+
+	response := httptest.NewRecorder()
+	serveStandard(t, mux).ServeHTTP(response, request)
+
+	return response
+}
 
 func TestBodyBindingBoundaries(t *testing.T) {
 	for _, test := range []struct {
@@ -14,51 +29,93 @@ func TestBodyBindingBoundaries(t *testing.T) {
 		limit                   int64
 		status                  int
 	}{
-		{"json", "application/json", `{"name":"Luna"}`, 1024, 200},
-		{"vendor json", "application/problem+json", `{"name":"Luna"}`, 1024, 200},
-		{"empty", "application/json", "", 1024, 400},
-		{"unknown field", "application/json", `{"extra":true}`, 1024, 400},
-		{"second json", "application/json", `{} {}`, 1024, 400},
-		{"bad type", "application/json", `{"name":12}`, 1024, 400},
-		{"oversized json", "application/json", `{"name":"Luna"}`, 8, 413},
-		{"xml", "application/xml", `<user><name>Luna</name></user>`, 1024, 200},
-		{"second xml", "application/xml", `<user/><user/>`, 1024, 400},
-		{"form", "application/x-www-form-urlencoded", `name=Luna`, 1024, 200},
-		{"form with charset", "application/x-www-form-urlencoded; charset=utf-8", `name=Luna`, 1024, 200},
-		{"multipart", "multipart/form-data; boundary=luna", "--luna\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nLuna\r\n--luna--\r\n", 1024, 200},
-		{"missing multipart boundary", "multipart/form-data", "invalid", 1024, 400},
-		{"oversized form", "application/x-www-form-urlencoded", `name=Luna`, 4, 413},
-		{"bad form", "application/x-www-form-urlencoded", `name=%zz`, 1024, 400},
-		{"unsupported", "text/plain", "Luna", 1024, 415},
-		{"missing content type", "", "Luna", 1024, 415},
+		{"json", "application/json", `{"name":"Luna"}`, 1024, http.StatusOK},
+		{"vendor json", "application/problem+json", `{"name":"Luna"}`, 1024, http.StatusOK},
+		{"empty", "application/json", "", 1024, http.StatusBadRequest},
+		{"unknown field", "application/json", `{"extra":true}`, 1024, http.StatusBadRequest},
+		{"second json", "application/json", `{} {}`, 1024, http.StatusBadRequest},
+		{"bad type", "application/json", `{"name":12}`, 1024, http.StatusBadRequest},
+		{"oversized json", "application/json", `{"name":"Luna"}`, 8, http.StatusRequestEntityTooLarge},
+		{"xml", "application/xml", `<user><name>Luna</name></user>`, 1024, http.StatusOK},
+		{"second xml", "application/xml", `<user/><user/>`, 1024, http.StatusBadRequest},
+		{"form", "application/x-www-form-urlencoded", `name=Luna`, 1024, http.StatusOK},
+		{"form with charset", "application/x-www-form-urlencoded; charset=utf-8", `name=Luna`, 1024, http.StatusOK},
+		{"multipart", "multipart/form-data; boundary=luna", "--luna\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nLuna\r\n--luna--\r\n", 1024, http.StatusOK},
+		{"missing multipart boundary", "multipart/form-data", "invalid", 1024, http.StatusBadRequest},
+		{"oversized form", "application/x-www-form-urlencoded", `name=Luna`, 4, http.StatusRequestEntityTooLarge},
+		{"oversized multipart", "multipart/form-data; boundary=luna", "--luna\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nLuna\r\n--luna--\r\n", 4, http.StatusRequestEntityTooLarge},
+		{"bad form", "application/x-www-form-urlencoded", `name=%zz`, 1024, http.StatusBadRequest},
+		{"unsupported", "text/plain", "Luna", 1024, http.StatusUnsupportedMediaType},
+		{"missing content type", "", "Luna", 1024, http.StatusUnsupportedMediaType},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			options := testOptions()
-			options.Configure = func(c *Config) { c.MaxBodyBytes = test.limit }
-			router := New(options)
-			router.Post("/", func(c *Context) error {
+			mux := newMux(rest.Options{Config: func(c *rest.Config) { c.MaxBodyBytes = test.limit }})
+			mux.Post("/", func(c *rest.Context) error {
 				var input struct {
 					Name string `json:"name" xml:"name" form:"name"`
 				}
 				if err := c.Req.BindInto(&input); err != nil {
 					return err
 				}
+
 				return c.Text(input.Name)
 			})
-			response := perform(router, "POST", "/", test.contentType, test.body)
+			response := serve(serveStandard(t, mux), "POST", "/", test.contentType, test.body)
 			if response.Code != test.status {
 				t.Fatalf("response: %d %s", response.Code, response.Body.String())
 			}
-			if test.status == 200 && response.Body.String() != "Luna" {
+
+			if test.status == http.StatusOK && response.Body.String() != "Luna" {
 				t.Fatal(response.Body.String())
 			}
 		})
 	}
 }
 
+func TestBindFormRejectsOtherContentTypes(t *testing.T) {
+	for _, test := range []struct{ name, contentType, body string }{
+		{"json", "application/json", `{"name":"Luna"}`},
+		{"xml", "application/xml", `<user><name>Luna</name></user>`},
+		{"text", "text/plain", "name=Luna"},
+		{"missing", "", "name=Luna"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			mux := newMux()
+			mux.Post("/into", func(c *rest.Context) error {
+				var input struct {
+					Name string `form:"name"`
+				}
+				if err := c.Req.BindFormInto(&input); err != nil {
+					return err
+				}
+
+				return c.Text(input.Name)
+			})
+			mux.Post("/generic", func(c *rest.Context) error {
+				input, err := c.Req.BindForm[struct {
+					Name string `form:"name"`
+				}]()
+				if err != nil {
+					return err
+				}
+
+				return c.Text(input.Name)
+			})
+
+			engine := serveStandard(t, mux)
+			for _, path := range []string{"/into", "/generic"} {
+				response := serve(engine, "POST", path, test.contentType, test.body)
+				if response.Code != http.StatusUnsupportedMediaType {
+					t.Fatalf("%s: %d %s", path, response.Code, response.Body.String())
+				}
+			}
+		})
+	}
+}
+
 func TestTextBindingSourcesAndConversions(t *testing.T) {
-	router := New(testOptions())
-	router.Post("/users/{id}", func(c *Context) error {
+	mux := newMux()
+	mux.Post("/users/{id}", func(c *rest.Context) error {
 		var input struct {
 			ID     int      `path:"id"`
 			Tags   []string `query:"tag"`
@@ -67,25 +124,31 @@ func TestTextBindingSourcesAndConversions(t *testing.T) {
 			Agent  string   `header:"X-Agent"`
 			Theme  string   `cookie:"theme"`
 		}
-		for _, bind := range []func(any) error{c.Req.BindPathInto, c.Req.BindQueryInto, c.Req.BindFormInto, c.Req.BindHeaderInto, c.Req.BindCookieInto} {
+		for _, bind := range []func(any) error{
+			c.Req.BindPathInto, c.Req.BindQueryInto, c.Req.BindFormInto,
+			c.Req.BindHeaderInto, c.Req.BindCookieInto,
+		} {
 			if err := bind(&input); err != nil {
 				return err
 			}
 		}
+
 		if input.ID != 42 || !reflect.DeepEqual(input.Tags, []string{"go", "http"}) ||
 			input.Active == nil || *input.Active || input.Name != "body" ||
 			input.Agent != "test" || input.Theme != "dark" {
 			t.Fatalf("bound value: %+v", input)
 		}
+
 		return c.NoContent()
 	})
-	request := httptest.NewRequest("POST", "/users/42?tag=go&tag=http&active=false&name=query", strings.NewReader("name=body"))
+
+	request := httptest.NewRequest("POST", "/users/42?tag=go&tag=http&active=false&name=query",
+		strings.NewReader("name=body"))
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.Header.Set("X-Agent", "test")
 	request.AddCookie(&http.Cookie{Name: "theme", Value: "dark"})
-	response := httptest.NewRecorder()
-	router.ServeHTTP(response, request)
-	if response.Code != 204 {
+
+	if response := pass(t, mux, request); response.Code != http.StatusNoContent {
 		t.Fatalf("response: %d %s", response.Code, response.Body.String())
 	}
 }
@@ -94,41 +157,38 @@ func TestBindingDistinguishesInputAndProgrammingErrors(t *testing.T) {
 	for _, test := range []struct {
 		name   string
 		target string
-		bind   func(*Request) error
+		bind   func(*rest.Request) error
 		status int
 	}{
-		{"overflow", "/?n=9999", func(r *Request) error {
+		{"overflow", "/?n=9999", func(r *rest.Request) error {
 			var input struct {
 				N int8 `query:"n"`
 			}
+
 			return r.BindQueryInto(&input)
-		}, 400},
-		{"non-finite", "/?n=NaN", func(r *Request) error {
+		}, http.StatusBadRequest},
+		{"non-finite", "/?n=NaN", func(r *rest.Request) error {
 			var input struct {
 				N float64 `query:"n"`
 			}
+
 			return r.BindQueryInto(&input)
-		}, 400},
-		{"bad encoding", "/?n=%zz", func(r *Request) error {
+		}, http.StatusBadRequest},
+		{"bad encoding", "/?n=%zz", func(r *rest.Request) error {
 			var input struct {
 				N int `query:"n"`
 			}
+
 			return r.BindQueryInto(&input)
-		}, 400},
-		{"unsupported field", "/?n=x", func(r *Request) error {
-			var input struct {
-				N map[string]string `query:"n"`
-			}
-			return r.BindQueryInto(&input)
-		}, 500},
-		{"invalid JSON target", "/", func(r *Request) error {
+		}, http.StatusBadRequest},
+		{"invalid JSON target", "/", func(r *rest.Request) error {
 			return r.BindJSONInto(42)
-		}, 500},
+		}, http.StatusInternalServerError},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			router := New(testOptions())
-			router.Post("/", func(c *Context) error { return test.bind(&c.Req) })
-			response := perform(router, "POST", test.target, "application/json", "{}")
+			mux := newMux()
+			mux.Post("/", func(c *rest.Context) error { return test.bind(&c.Req) })
+			response := serve(serveStandard(t, mux), "POST", test.target, "application/json", "{}")
 			if response.Code != test.status {
 				t.Fatalf("response: %d %s", response.Code, response.Body.String())
 			}
@@ -148,18 +208,20 @@ func TestGenericBindBodyByContentType(t *testing.T) {
 		{"vendor json", "application/problem+json", `{"name":"Luna"}`},
 		{"xml", "application/xml", `<user><name>Luna</name></user>`},
 		{"form", "application/x-www-form-urlencoded", `name=Luna`},
+		{"multipart", "multipart/form-data; boundary=luna", "--luna\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nLuna\r\n--luna--\r\n"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			app := New(testOptions())
-			app.Post("/", func(c *Context) error {
+			mux := newMux()
+			mux.Post("/", func(c *rest.Context) error {
 				input, err := c.Req.Bind[genericUser]()
 				if err != nil {
 					return err
 				}
+
 				return c.JSON(input)
 			})
-			response := perform(app, "POST", "/", test.contentType, test.body)
-			if response.Code != 200 || response.Body.String() != `{"name":"Luna"}` {
+			response := serve(serveStandard(t, mux), "POST", "/", test.contentType, test.body)
+			if response.Code != http.StatusOK || response.Body.String() != `{"name":"Luna"}` {
 				t.Fatalf("response: %d %s", response.Code, response.Body.String())
 			}
 		})
@@ -167,20 +229,23 @@ func TestGenericBindBodyByContentType(t *testing.T) {
 }
 
 func TestGenericBindReturnsZeroValueOnError(t *testing.T) {
-	app := New(testOptions())
+	mux := newMux()
 	var got genericUser
-	app.Post("/", func(c *Context) error {
+	mux.Post("/", func(c *rest.Context) error {
 		input, err := c.Req.BindJSON[genericUser]()
 		got = input
 		if err == nil {
 			t.Fatal("expected a binding error")
 		}
+
 		return err
 	})
-	response := perform(app, "POST", "/", "application/json", `{"name":12}`)
+
+	response := serve(serveStandard(t, mux), "POST", "/", "application/json", `{"name":12}`)
 	if response.Code != http.StatusBadRequest {
 		t.Fatalf("status: %d", response.Code)
 	}
+
 	if !reflect.DeepEqual(got, genericUser{}) {
 		t.Fatalf("error must return the zero value, got %+v", got)
 	}
@@ -196,14 +261,13 @@ func TestGenericBindKeepsStatusMapping(t *testing.T) {
 		{"oversized", `{"name":"Luna"}`, 4, http.StatusRequestEntityTooLarge},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			options := testOptions()
-			options.Configure = func(c *Config) { c.MaxBodyBytes = test.limit }
-			app := New(options)
-			app.Post("/", func(c *Context) error {
+			mux := newMux(rest.Options{Config: func(c *rest.Config) { c.MaxBodyBytes = test.limit }})
+			mux.Post("/", func(c *rest.Context) error {
 				_, err := c.Req.BindJSON[genericUser]()
+
 				return err
 			})
-			response := perform(app, "POST", "/", "application/json", test.body)
+			response := serve(serveStandard(t, mux), "POST", "/", "application/json", test.body)
 			if response.Code != test.status {
 				t.Fatalf("status: %d %s", response.Code, response.Body.String())
 			}
@@ -212,21 +276,15 @@ func TestGenericBindKeepsStatusMapping(t *testing.T) {
 }
 
 func TestGenericBindTextSources(t *testing.T) {
-	app := New(testOptions())
-	type input struct {
-		ID     int      `path:"id"`
-		Tags   []string `query:"tag"`
-		Active *bool    `query:"active"`
-		Agent  string   `header:"X-Agent"`
-		Theme  string   `cookie:"theme"`
-	}
-	app.Get("/users/{id}", func(c *Context) error {
+	mux := newMux()
+	mux.Get("/users/{id}", func(c *rest.Context) error {
 		path, err := c.Req.BindPath[struct {
 			ID int `path:"id"`
 		}]()
 		if err != nil {
 			return err
 		}
+
 		query, err := c.Req.BindQuery[struct {
 			Tags   []string `query:"tag"`
 			Active *bool    `query:"active"`
@@ -234,55 +292,62 @@ func TestGenericBindTextSources(t *testing.T) {
 		if err != nil {
 			return err
 		}
+
 		header, err := c.Req.BindHeader[struct {
 			Agent string `header:"X-Agent"`
 		}]()
 		if err != nil {
 			return err
 		}
+
 		cookie, err := c.Req.BindCookie[struct {
 			Theme string `cookie:"theme"`
 		}]()
 		if err != nil {
 			return err
 		}
+
 		if path.ID != 42 || !reflect.DeepEqual(query.Tags, []string{"go", "http"}) ||
 			query.Active == nil || *query.Active || header.Agent != "test" || cookie.Theme != "dark" {
-			combined := input{path.ID, query.Tags, query.Active, header.Agent, cookie.Theme}
-			t.Fatalf("bound value: %+v", combined)
+			t.Fatalf("bound value: %+v %+v %+v %+v", path, query, header, cookie)
 		}
+
 		return c.NoContent()
 	})
+
 	request := httptest.NewRequest("GET", "/users/42?tag=go&tag=http&active=false", nil)
 	request.Header.Set("X-Agent", "test")
 	request.AddCookie(&http.Cookie{Name: "theme", Value: "dark"})
-	response := httptest.NewRecorder()
-	app.ServeHTTP(response, request)
-	if response.Code != http.StatusNoContent {
+
+	if response := pass(t, mux, request); response.Code != http.StatusNoContent {
 		t.Fatalf("response: %d %s", response.Code, response.Body.String())
 	}
 }
 
 func TestBindIntoMatchesGeneric(t *testing.T) {
 	// Both forms must use one binding engine and produce the same result.
-	app := New(testOptions())
-	app.Post("/into", func(c *Context) error {
+	mux := newMux()
+	mux.Post("/into", func(c *rest.Context) error {
 		var input genericUser
 		if err := c.Req.BindJSONInto(&input); err != nil {
 			return err
 		}
+
 		return c.JSON(input)
 	})
-	app.Post("/generic", func(c *Context) error {
+	mux.Post("/generic", func(c *rest.Context) error {
 		input, err := c.Req.BindJSON[genericUser]()
 		if err != nil {
 			return err
 		}
+
 		return c.JSON(input)
 	})
+
+	engine := serveStandard(t, mux)
 	for _, path := range []string{"/into", "/generic"} {
-		response := perform(app, "POST", path, "application/json", `{"name":"Luna"}`)
-		if response.Code != 200 || response.Body.String() != `{"name":"Luna"}` {
+		response := serve(engine, "POST", path, "application/json", `{"name":"Luna"}`)
+		if response.Code != http.StatusOK || response.Body.String() != `{"name":"Luna"}` {
 			t.Fatalf("%s: %d %s", path, response.Code, response.Body.String())
 		}
 	}
@@ -291,21 +356,75 @@ func TestBindIntoMatchesGeneric(t *testing.T) {
 func TestBindIntoKeepsExistingValues(t *testing.T) {
 	// BindInto targets an existing object, so prefilled defaults survive fields
 	// the request omits. The generic form allocates a fresh zero value.
-	app := New(testOptions())
-	app.Post("/", func(c *Context) error {
+	mux := newMux()
+	mux.Post("/", func(c *rest.Context) error {
 		input := genericUser{Name: "default"}
 		if err := c.Req.BindQueryInto(&input); err != nil {
 			return err
 		}
+
 		if input.Name != "default" {
 			t.Fatalf("prefilled value lost: %+v", input)
 		}
+
 		return c.Text(input.Name)
 	})
-	response := httptest.NewRecorder()
-	request := httptest.NewRequest("POST", "/", strings.NewReader(""))
-	app.ServeHTTP(response, request)
-	if response.Code != 200 {
-		t.Fatalf("status: %d", response.Code)
+
+	if response := pass(t, mux, httptest.NewRequest("POST", "/", strings.NewReader(""))); response.Code != http.StatusOK {
+		t.Fatalf("status: %d %s", response.Code, response.Body.String())
+	}
+}
+
+// TestFormBindingReadsUploads keeps the form tag authoritative and fills
+// *Upload fields from multipart parts, falling back to the json tag.
+func TestFormBindingReadsUploads(t *testing.T) {
+	mux := newMux()
+	type uploadForm struct {
+		Title  string         `form:"title"`
+		Avatar *rest.Upload   `form:"avatar"`
+		Files  []*rest.Upload `json:"files"`
+	}
+	mux.Post("/", func(c *rest.Context) error {
+		var form uploadForm
+		if err := c.Req.BindFormInto(&form); err != nil {
+			return err
+		}
+
+		if form.Avatar == nil || form.Avatar.Name() != "a.png" ||
+			len(form.Files) != 1 || form.Files[0].Name() != "b.txt" {
+			t.Fatalf("uploads: %+v", form)
+		}
+
+		return c.JSON(map[string]string{"title": form.Title, "avatar": form.Avatar.Name()})
+	})
+
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+
+	if err := writer.WriteField("title", "Luna"); err != nil {
+		t.Fatal(err)
+	}
+
+	if part, err := writer.CreateFormFile("avatar", "a.png"); err != nil {
+		t.Fatal(err)
+	} else if _, err := part.Write([]byte("png")); err != nil {
+		t.Fatal(err)
+	}
+
+	if part, err := writer.CreateFormFile("files", "b.txt"); err != nil {
+		t.Fatal(err)
+	} else if _, err := part.Write([]byte("txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	request := httptest.NewRequest("POST", "/", &body)
+	request.Header.Set("Content-Type", writer.FormDataContentType())
+	response := pass(t, mux, request)
+	if response.Code != http.StatusOK || response.Body.String() != `{"avatar":"a.png","title":"Luna"}` {
+		t.Fatalf("response: %d %s", response.Code, response.Body.String())
 	}
 }

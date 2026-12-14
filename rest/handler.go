@@ -2,42 +2,33 @@ package rest
 
 import (
 	"net/http"
+	"slices"
 )
 
-type (
-	// Handler declares a response and returns any unhandled error.
-	Handler func(c *Context) error
+// Handler declares a reply and returns any unhandled error.
+type Handler func(c *Context) error
 
-	// Middleware wraps a handler through an explicit next call.
-	Middleware func(c *Context, next Handler) error
+// Middleware wraps a handler through an explicit next call.
+type Middleware func(c *Context, next Handler) error
 
-	// Chain orders middleware from outermost to innermost.
-	Chain []Middleware
-)
+// Chain orders middleware from outermost to innermost.
+type Chain []Middleware
 
 // Append adds middleware to the end of the chain.
-func (c *Chain) Append(mw ...Middleware) {
-	*c = join(*c, mw)
+func (c *Chain) Append(middleware ...Middleware) {
+	*c = append(*c, middleware...)
 }
 
 // Prepend adds middleware to the front of the chain.
-func (c *Chain) Prepend(mw ...Middleware) {
-	*c = join(mw, *c)
+func (c *Chain) Prepend(middleware ...Middleware) {
+	*c = slices.Concat(middleware, *c)
 }
 
-// join returns a new chain holding a followed by b.
-func join(a, b Chain) Chain {
-	mws := make(Chain, 0, len(a)+len(b))
-	mws = append(mws, a...)
-	mws = append(mws, b...)
-
-	return mws
-}
-
-// Through executes middleware in declaration order and unwinds in reverse.
+// Through composes middleware around h in declaration order, outermost first.
+// With no middleware it returns h unchanged.
 func (h Handler) Through(middleware ...Middleware) Handler {
 	for i := len(middleware) - 1; i >= 0; i-- {
-		current, next := middleware[i], h
+		next, current := h, middleware[i]
 		h = func(c *Context) error {
 			return current(c, next)
 		}
@@ -46,14 +37,27 @@ func (h Handler) Through(middleware ...Middleware) Handler {
 	return h
 }
 
-// WrapHandler schedules a standard handler after middleware returns.
+// HandlerRunner is an optional capability: an Engine runs a standard http.Handler
+// on its own native request and writer, then reports the resulting status and
+// size back to Response so commitment tracking stays intact.
+type HandlerRunner interface {
+	ServeHTTP(c *Context, handler http.Handler) error
+}
+
+// WrapHandler adapts a standard http.Handler into a Handler. The serving Engine
+// must implement HandlerRunner.
 func WrapHandler(handler http.Handler) Handler {
 	return func(c *Context) error {
-		return c.ServeHTTP(handler)
+		runner, ok := c.Response.writer.(HandlerRunner)
+		if !ok {
+			return unsupported("http.Handler execution")
+		}
+
+		return runner.ServeHTTP(c, handler)
 	}
 }
 
-// WrapHandlerFunc schedules a standard handler function.
+// WrapHandlerFunc adapts a standard handler function.
 func WrapHandlerFunc(handler http.HandlerFunc) Handler {
 	return WrapHandler(handler)
 }

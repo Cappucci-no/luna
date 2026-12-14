@@ -4,45 +4,39 @@ import (
 	"github.com/Cappucci-no/luna/validation"
 )
 
-// Validate binds the request body into a new T and then validates it with T's
-// Rules method when present. A binding error is returned as-is (typically a
-// 4xx HTTP error). A validation failure returns validation.Errors, which the
-// default error handler renders as 422 with a {"message","errors"} body.
+// ValidateInto binds the request body into dst and then validates it with dst's
+// Rules method when present. A binding error is returned as-is (typically a 4xx
+// HTTP error). A validation failure returns validation.Errors, which the default
+// error handler renders as 422 with a {"message","errors"} body.
 //
-//	type CreateUser struct {
-//		Name  string `json:"name"`
-//		Email string `json:"email"`
+//	var input CreateUser
+//	if err := c.Req.ValidateInto(&input); err != nil {
+//		return err
 //	}
-//
-//	func (f *CreateUser) Rules() validation.Rules {
-//		return validation.For(f,
-//			rule.Field(&f.Name, rule.Required),
-//			rule.Field(&f.Email, rule.Required, rule.Email),
-//		)
-//	}
-//
-//	input, err := c.Req.Validate[CreateUser]()
-func (r *Request) Validate[T any]() (T, error) {
-	value, err := r.Bind[T]()
-	if err != nil {
-		return zero[T](), err
+func (r *Request) ValidateInto(dst any) error {
+	if err := r.BindInto(dst); err != nil {
+		return err
 	}
 
-	failed, err := validation.Validate(r.Context(), &value)
+	failed, err := validation.Validator{}.Validate(r.Context(), validation.Input{Target: dst})
 	if err != nil {
-		return zero[T](), err
+		return err
 	}
 
 	if failed.Any() {
-		return zero[T](), failed
+		return failed
 	}
 
-	return value, nil
+	return nil
 }
 
-// zero returns the zero value of T for error returns.
-func zero[T any]() T {
-	var value T
-
-	return value
+// Validate binds the request body into a new T and validates it with T's Rules
+// method when present. It returns the zero value of T alongside any error.
+//
+//	input, err := c.Req.Validate[CreateUser]()
+//	if err != nil {
+//		return err
+//	}
+func (r *Request) Validate[T any]() (T, error) {
+	return bindAs[T](r.ValidateInto)
 }

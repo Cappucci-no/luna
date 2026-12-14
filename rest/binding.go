@@ -45,9 +45,9 @@ func bindError(err error) error {
 	return &httpError{code: http.StatusBadRequest, cause: err}
 }
 
-// parseContentType returns the media type of the request body.
-func parseContentType(r *http.Request) (string, error) {
-	value, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+// contentType returns the parsed media type of the request body.
+func (r *Request) contentType() (string, error) {
+	value, _, err := mime.ParseMediaType(r.reader.Header("Content-Type"))
 	if err != nil {
 		return "", &httpError{code: http.StatusUnsupportedMediaType, cause: err}
 	}
@@ -68,7 +68,7 @@ func bindAs[T any](bind func(any) error) (T, error) {
 // BindInto binds the body according to Content-Type. It never merges query or
 // path parameters. Body decoders should be called once per request.
 func (r *Request) BindInto(dst any) error {
-	contentType, err := parseContentType(r.Request)
+	contentType, err := r.contentType()
 	if err != nil {
 		return err
 	}
@@ -79,43 +79,17 @@ func (r *Request) BindInto(dst any) error {
 	case contentType == "application/xml", contentType == "text/xml",
 		strings.HasSuffix(contentType, "+xml"):
 		return r.BindXMLInto(dst)
-	case contentType == "application/x-www-form-urlencoded":
-		return r.bindURLEncodedInto(dst, contentType)
-	case contentType == "multipart/form-data":
-		return r.bindMultipartInto(dst, contentType)
+	case contentType == "application/x-www-form-urlencoded", contentType == "multipart/form-data":
+		return r.BindFormInto(dst)
 	default:
 		return errUnsupportedMediaType
 	}
 }
 
-// bindURLEncodedInto binds url-encoded form fields into dst.
-func (r *Request) bindURLEncodedInto(dst any, contentType string) error {
-	values, err := r.parseForm(contentType)
-	if err != nil {
-		return err
-	}
-
-	return bindValues(dst, "form", values)
-}
-
-// bindMultipartInto binds multipart form fields and uploads into dst.
-func (r *Request) bindMultipartInto(dst any, contentType string) error {
-	if _, err := r.parseForm(contentType); err != nil {
-		return err
-	}
-
-	form := r.Request.MultipartForm
-	if err := bindValues(dst, "form", url.Values(form.Value)); err != nil {
-		return err
-	}
-
-	return bindUploads(dst, form.File)
-}
-
 // BindJSONInto decodes exactly one JSON value using encoding/json semantics.
 func (r *Request) BindJSONInto(dst any) error {
-	decoder := json.NewDecoder(r.Request.Body)
-	if r.kernel.config.DisallowUnknownJSONFields {
+	decoder := json.NewDecoder(r.Body())
+	if r.cfg.DisallowUnknownJSONFields {
 		decoder.DisallowUnknownFields()
 	}
 
@@ -139,7 +113,7 @@ func (r *Request) BindJSONInto(dst any) error {
 // BindXMLInto decodes one document and permits only whitespace and comments
 // after it.
 func (r *Request) BindXMLInto(dst any) error {
-	decoder := xml.NewDecoder(r.Request.Body)
+	decoder := xml.NewDecoder(r.Body())
 	if err := decoder.Decode(dst); err != nil {
 		return bindError(err)
 	}
@@ -167,22 +141,20 @@ func (r *Request) BindXMLInto(dst any) error {
 	}
 }
 
-// BindFormInto binds form fields and multipart uploads into dst.
+// BindFormInto binds form fields and multipart uploads into dst. Only
+// application/x-www-form-urlencoded and multipart/form-data are accepted; any
+// other Content-Type reports 415 rather than silently binding nothing.
 func (r *Request) BindFormInto(dst any) error {
-	values, err := r.formValues()
+	form, err := r.form()
 	if err != nil {
 		return err
 	}
 
-	if err := bindValues(dst, "form", values); err != nil {
+	if err := bindValues(dst, "form", form.Values); err != nil {
 		return err
 	}
 
-	if form := r.Request.MultipartForm; form != nil {
-		return bindUploads(dst, form.File)
-	}
-
-	return nil
+	return bindUploads(dst, form.Files)
 }
 
 // BindQueryInto binds query parameters into dst by their query tag.
@@ -208,64 +180,17 @@ func (r *Request) BindPathInto(dst any) error {
 
 // BindHeaderInto binds request headers into dst by their header tag.
 func (r *Request) BindHeaderInto(dst any) error {
-	return bindFields(dst, "header", r.Request.Header.Values)
+	return bindFields(dst, "header", r.reader.HeaderValues)
 }
 
 // BindCookieInto binds request cookies into dst by their cookie tag.
 func (r *Request) BindCookieInto(dst any) error {
 	values := make(url.Values)
-	for _, cookie := range r.Request.Cookies() {
+	for _, cookie := range r.cookies() {
 		values.Add(cookie.Name, cookie.Value)
 	}
 
 	return bindValues(dst, "cookie", values)
-}
-
-// formValues parses and returns the request form fields.
-func (r *Request) formValues() (url.Values, error) {
-	contentType, err := parseContentType(r.Request)
-	if err != nil {
-		return nil, err
-	}
-
-	return r.parseForm(contentType)
-}
-
-// parseForm reads body fields for an already parsed media type.
-func (r *Request) parseForm(contentType string) (url.Values, error) {
-	switch contentType {
-	case "application/x-www-form-urlencoded":
-		return r.parseURLEncodedForm()
-	case "multipart/form-data":
-		if err := r.Request.ParseMultipartForm(r.kernel.config.MultipartMemory); err != nil {
-			return nil, bindError(err)
-		}
-
-		return url.Values(r.Request.MultipartForm.Value), nil
-	default:
-		return nil, errUnsupportedMediaType
-	}
-}
-
-// parseURLEncodedForm reads url-encoded body fields, caching the result.
-func (r *Request) parseURLEncodedForm() (url.Values, error) {
-	if r.Request.PostForm != nil {
-		return r.Request.PostForm, nil
-	}
-
-	data, err := io.ReadAll(r.Request.Body)
-	if err != nil {
-		return nil, bindError(err)
-	}
-
-	values, err := url.ParseQuery(string(data))
-	if err != nil {
-		return nil, bindError(err)
-	}
-
-	r.Request.PostForm = values
-
-	return values, nil
 }
 
 // The generic methods return the bound value directly. T is normally a struct
@@ -302,6 +227,71 @@ func (r *Request) BindHeader[T any]() (T, error) {
 
 func (r *Request) BindCookie[T any]() (T, error) {
 	return bindAs[T](r.BindCookieInto)
+}
+
+// form parses and caches the request form through the engine's FormParser.
+func (r *Request) form() (Form, error) {
+	if r.formState.done {
+		return r.formBody, r.formState.err
+	}
+
+	r.formState.done = true
+
+	contentType, err := r.contentType()
+	if err != nil {
+		r.formState.err = err
+		return r.formBody, r.formState.err
+	}
+
+	switch contentType {
+	case "application/x-www-form-urlencoded", "multipart/form-data":
+	default:
+		r.formState.err = errUnsupportedMediaType
+		return r.formBody, r.formState.err
+	}
+
+	parser, ok := r.reader.(FormParser)
+	if !ok {
+		r.formState.err = unsupported("form parsing")
+		return r.formBody, r.formState.err
+	}
+
+	r.formBody, r.formState.err = parser.ParseForm(r.cfg.MaxBodyBytes, r.cfg.MultipartMemory)
+	if r.formState.err != nil {
+		r.formState.err = bindError(r.formState.err)
+	}
+
+	return r.formBody, r.formState.err
+}
+
+// FormValue reads a body field, excluding query parameters.
+func (r *Request) FormValue(name string) (string, error) {
+	form, err := r.form()
+	if err != nil {
+		return "", err
+	}
+
+	return form.Values.Get(name), nil
+}
+
+// FormFile opens an upload. The caller must close the returned file.
+func (r *Request) FormFile(name string) (multipart.File, *multipart.FileHeader, error) {
+	form, err := r.form()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	files := form.Files[name]
+	if len(files) == 0 {
+		return nil, nil, &httpError{code: http.StatusBadRequest, cause: http.ErrMissingFile}
+	}
+
+	file, err := files[0].Open()
+	if err != nil {
+		return nil, nil, bindError(err)
+	}
+
+	return file, files[0], nil
 }
 
 // bindValues binds each field tagged with tag from values.
@@ -384,8 +374,8 @@ func bindFields(dst any, tag string, lookup func(string) []string) error {
 	return nil
 }
 
-// bindField converts the first text value into rv, honoring pointers, slices
-// and encoding.TextUnmarshaler.
+// bindField converts the first text value into rv, honoring pointers, slices and
+// encoding.TextUnmarshaler.
 func bindField(rv reflect.Value, values []string) error {
 	if rv.Kind() == reflect.Pointer {
 		pointer := reflect.New(rv.Type().Elem())

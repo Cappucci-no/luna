@@ -2,14 +2,28 @@ package rest
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/Cappucci-no/luna/validation"
 )
 
-// ErrResponseCommitted reports an attempt to change a response that was already
-// sent or hijacked.
+// ErrResponseCommitted reports an attempt to change a reply that was already sent.
 var ErrResponseCommitted = errors.New("rest: response already committed")
+
+// ErrNoEngine reports that a Mux has no Engine factory, so it cannot be served.
+// The application layer supplies the default engine; a Mux used on its own must
+// pass one.
+var ErrNoEngine = errors.New("rest: no engine factory configured")
+
+// ErrNotSupported reports that the serving Engine lacks a requested capability.
+// Wrapped failures name the capability, so errors.Is matches this sentinel.
+var ErrNotSupported = errors.New("rest: engine does not support the requested capability")
+
+// unsupported wraps ErrNotSupported with the missing capability's name.
+func unsupported(capability string) error {
+	return fmt.Errorf("%w: %s", ErrNotSupported, capability)
+}
 
 // These framework errors carry no request-specific cause and are immutable.
 var (
@@ -19,8 +33,8 @@ var (
 )
 
 type (
-	// ErrorHandler converts an unhandled error to an HTTP response. Configure it
-	// before serving. It receives a non-nil error and is never invoked recursively.
+	// ErrorHandler converts an unhandled error to a reply. Configure it before
+	// serving. It receives a non-nil error and is never invoked recursively.
 	ErrorHandler func(c *Context, err error)
 
 	// httpError carries framework HTTP semantics without becoming a business
@@ -48,20 +62,22 @@ func (e *httpError) StatusCode() int { return e.code }
 
 // DefaultErrorHandler exposes only framework HTTP messages. Ordinary errors,
 // including application errors implementing StatusCode, produce a generic 500.
-// Custom handlers can use errors.Is/As and delegate here for everything else.
 // err must be non-nil.
 func DefaultErrorHandler(c *Context, err error) {
 	code, err := statusOf(err)
 
-	if c.Response.writer.Committed() {
+	if c.Committed() {
 		logError(c, "request failed after response commitment", err)
 		return
 	}
 
-	// A validation failure renders as 422 with the field messages, matching the
-	// conventional {"message": ..., "errors": {field: [messages]}} shape.
 	if invalid, ok := errors.AsType[validation.Errors](err); ok {
-		writeInvalid(c, invalid)
+		delContentLength(c)
+		c.Status(http.StatusUnprocessableEntity).JSON(invalidBody{
+			Message: "The given data was invalid.",
+			Errors:  invalid,
+		})
+
 		return
 	}
 
@@ -69,46 +85,32 @@ func DefaultErrorHandler(c *Context, err error) {
 		logError(c, "request failed", err)
 	}
 
-	writeStatus(c, code)
-}
-
-// statusOf returns the HTTP code and underlying cause of err.
-func statusOf(err error) (int, error) {
-	if he, ok := errors.AsType[*httpError](err); ok {
-		if he.cause != nil {
-			return he.code, he.cause
-		}
-
-		return he.code, err
-	}
-
-	return http.StatusInternalServerError, err
-}
-
-// writeInvalid sends a 422 carrying the field messages.
-func writeInvalid(c *Context, invalid validation.Errors) {
-	delContentLength(c)
-	c.Status(http.StatusUnprocessableEntity).JSON(invalidBody{
-		Message: "The given data was invalid.",
-		Errors:  invalid,
-	})
-}
-
-// writeStatus sends an empty status message body for code.
-func writeStatus(c *Context, code int) {
 	delContentLength(c)
 	c.Status(code).JSON(statusBody{Message: http.StatusText(code)})
 }
 
-// delContentLength removes any stale length from the writer and explicit headers
-// before a new error body is written.
+// statusOf returns the HTTP code and underlying cause of err.
+func statusOf(err error) (int, error) {
+	he, ok := errors.AsType[*httpError](err)
+	if !ok {
+		return http.StatusInternalServerError, err
+	}
+
+	if he.cause != nil {
+		return he.code, he.cause
+	}
+
+	return he.code, err
+}
+
+// delContentLength drops any stale length before a new error body is written.
 func delContentLength(c *Context) {
-	c.Response.writer.Header().Del("Content-Length")
+	c.Response.writer.DelHeader("Content-Length")
 	delete(c.Response.explicit, "Content-Length")
 }
 
 // logError records err with the request method and path.
 func logError(c *Context, message string, err error) {
-	c.Req.kernel.logger.ErrorContext(c.Req.Context(), message,
+	c.services.logger.ErrorContext(c.Req.Context(), message,
 		"method", c.Req.Method(), "path", c.Req.Path(), "error", err)
 }

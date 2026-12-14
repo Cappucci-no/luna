@@ -6,21 +6,10 @@ import (
 	"strings"
 )
 
-// Engine registers ServeMux-compatible patterns and dispatches requests.
-// Use a fresh engine dedicated to one Kernel and register through Router.
-// It must support concurrent requests, fill PathValue and Pattern on the
-// original request, and pass the original writer and request to matched handlers.
-// It produces standard 404/405 responses (including Allow) and redirects for
-// routing misses. Request middleware belongs on Router, outside the matching adapter.
-type Engine interface {
-	http.Handler
-	Handle(pattern string, handler http.Handler)
-}
-
-var _ Engine = (*http.ServeMux)(nil)
-
 type (
-	// Router registers routes on a Kernel. Derived scopes share the same route table.
+	// Router collects route declarations and scopes them by prefix, host, name and
+	// middleware. All scoping happens at registration; requests never walk it.
+	// Derived scopes share the same route table.
 	Router struct {
 		table *table
 		scope scope
@@ -28,40 +17,36 @@ type (
 
 	// table belongs to all routers derived from the same root.
 	table struct {
-		engine Engine
+		mux    *Mux
 		routes []*Route
 	}
 
 	// scope holds the attributes inherited by new routes.
 	scope struct {
-		pathPrefix string
-		namePrefix string
-		host       string
-		chain      Chain
-	}
-)
-
-type (
-	// RouteInfo describes one registered route.
-	RouteInfo struct {
-		Name   string
-		Method string
-		Host   string
-		Path   string
+		prefix string
+		names  string
+		host   string
+		chain  Chain
 	}
 
 	// Route configures one registration before requests are served.
 	Route struct {
-		info       RouteInfo
-		namePrefix string
-		handler    Handler
-		chain      Chain
+		pattern Pattern
+		name    string
+		names   string
+		handler Handler
+		chain   Chain
 	}
 )
 
+// NewRouter returns the Mux's registration Router.
+func (m *Mux) NewRouter() *Router {
+	return m.Router
+}
+
 // Name sets the route's name, prepending the scope's name prefix.
 func (r *Route) Name(name string) *Route {
-	r.info.Name = r.namePrefix + name
+	r.name = r.names + name
 
 	return r
 }
@@ -73,13 +58,10 @@ func (r *Route) Middleware(middleware ...Middleware) *Route {
 	return r
 }
 
-// Info returns a copy of the route metadata.
-func (r *Route) Info() RouteInfo { return r.info }
-
 // Prefix returns a derived scope with prefix appended to the path prefix.
 func (r *Router) Prefix(prefix string) *Router {
 	rr := *r
-	rr.scope.pathPrefix += strings.TrimRight(prefix, "/")
+	rr.scope.prefix += strings.TrimRight(prefix, "/")
 
 	return &rr
 }
@@ -87,7 +69,7 @@ func (r *Router) Prefix(prefix string) *Router {
 // Name returns a derived scope that prepends prefix verbatim to route names.
 func (r *Router) Name(prefix string) *Router {
 	rr := *r
-	rr.scope.namePrefix += prefix
+	rr.scope.names += prefix
 
 	return &rr
 }
@@ -102,8 +84,7 @@ func (r *Router) Host(host string) *Router {
 }
 
 // Middleware returns an independent scope without mutating r. Only routes
-// registered through that scope receive these middleware. Global middleware
-// belong in Options.Middleware.
+// registered through that scope receive these middleware.
 func (r *Router) Middleware(middleware ...Middleware) *Router {
 	rr := *r
 	rr.scope.chain = slices.Concat(r.scope.chain, middleware)
@@ -116,34 +97,19 @@ func (r *Router) Group(f func(*Router)) {
 	f(r)
 }
 
-// Method registers a ServeMux path pattern. Empty method matches all methods.
-// The engine owns pattern validation and conflicts; ServeMux panics on either.
+// Method registers a route for method and pattern. An empty method matches every
+// method.
 func (r *Router) Method(method, pattern string, handler Handler) *Route {
 	route := &Route{
-		info:       RouteInfo{Method: method, Host: r.scope.host, Path: r.scope.pathPrefix + pattern},
-		namePrefix: r.scope.namePrefix,
-		handler:    handler,
-		// Share scope middleware until this route appends its own.
-		chain: slices.Clip(r.scope.chain),
+		pattern: Pattern{Method: method, Host: r.scope.host, Path: r.scope.prefix + pattern},
+		names:   r.scope.names,
+		handler: handler,
+		chain:   slices.Clip(r.scope.chain),
 	}
-
-	route.register(r.table.engine)
 
 	r.table.routes = append(r.table.routes, route)
 
 	return route
-}
-
-// register binds the route on engine, recording the handler on match.
-func (r *Route) register(engine Engine) {
-	pattern := r.info.Host + r.info.Path
-	if r.info.Method != "" {
-		pattern = r.info.Method + " " + pattern
-	}
-
-	engine.Handle(pattern, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.(*engineWriter).match.handler = r.handler
-	}))
 }
 
 func (r *Router) Get(pattern string, handler Handler) *Route {
@@ -187,34 +153,14 @@ func (r *Router) Any(pattern string, handler Handler) *Route {
 	return r.Method("", pattern, handler)
 }
 
-// Handle registers a standard handler that runs after middleware returns.
+// Handle registers a standard handler that runs after middleware returns. The
+// serving Engine must implement HandlerRunner.
 func (r *Router) Handle(pattern string, handler http.Handler) *Route {
 	return r.Any(pattern, WrapHandler(handler))
 }
 
-// HandleFunc registers a standard handler function.
+// HandleFunc registers a standard handler function; the serving Engine must
+// implement HandlerRunner.
 func (r *Router) HandleFunc(pattern string, handler http.HandlerFunc) *Route {
 	return r.Any(pattern, WrapHandlerFunc(handler))
-}
-
-// Routes returns a copy of every registered route's metadata.
-func (r *Router) Routes() []RouteInfo {
-	routes := make([]RouteInfo, len(r.table.routes))
-	for i, route := range r.table.routes {
-		routes[i] = route.info
-	}
-
-	return routes
-}
-
-// Walk visits each route's metadata in registration order until f returns an
-// error.
-func (r *Router) Walk(f func(RouteInfo) error) error {
-	for _, route := range r.table.routes {
-		if err := f(route.info); err != nil {
-			return err
-		}
-	}
-
-	return nil
 }

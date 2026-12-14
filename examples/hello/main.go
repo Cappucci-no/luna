@@ -8,7 +8,7 @@ import (
 	"net/http"
 
 	"github.com/Cappucci-no/luna"
-	"github.com/Cappucci-no/luna/example/routes"
+	"github.com/Cappucci-no/luna/examples/hello/routes"
 	"github.com/Cappucci-no/luna/rest"
 	"github.com/Cappucci-no/luna/validation"
 	"github.com/Cappucci-no/luna/validation/rule"
@@ -76,15 +76,16 @@ func main() {
 		return c.Status(http.StatusCreated).Header("X-Created", "true").JSON(created)
 	})
 
-	// Update demonstrates the generic Bind plus query binding without validation.
+	// Search demonstrates the generic BindQuery form: it returns the bound value
+	// and reads query parameters only.
 	app.Get("/search", func(c *rest.Context) error {
-		bind, err := c.Req.BindQuery[struct {
+		filter, err := c.Req.BindQuery[struct {
 			Page int `query:"page"`
 		}]()
 		if err != nil {
 			return err
 		}
-		return c.JSON(map[string]int{"page": bind.Page})
+		return c.JSON(map[string]int{"page": filter.Page})
 	})
 
 	// Upload accepts a multipart form with a text field and an image. An

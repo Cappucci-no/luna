@@ -1,0 +1,37 @@
+// Package engine holds the HTTP contracts the REST core depends on and every
+// engine implementation provides: the Engine itself, the Endpoint it dispatches,
+// and the request and response views it adapts. Nothing here imports the REST
+// core, so an engine implementation depends on this package and the core, never
+// the other way around.
+package engine
+
+import (
+	"context"
+	"net"
+)
+
+// Endpoint is what the REST core hands an Engine: a fully composed handler that
+// reads through r and writes through w. The Engine owns routing, captures path
+// parameters, and calls this once per matched request.
+type Endpoint func(w ResponseWriter, r RequestReader)
+
+// Engine runs the HTTP protocol and routes requests. It registers patterns at
+// build time and dispatches at serve time on its own shortest path. Each Engine
+// owns its routing and parameter storage; the REST core never sees either.
+type Engine interface {
+	// Handle registers ep for pattern. It runs once per route before serving.
+	Handle(pattern Pattern, ep Endpoint) error
+	// Serve listens on listener and dispatches until the server closes.
+	Serve(listener net.Listener) error
+	// Shutdown drains active requests.
+	Shutdown(ctx context.Context) error
+}
+
+// Pattern identifies one route registration: an optional method, an optional
+// host, and a path. An empty Method matches every method; an empty Host matches
+// every host. Path uses http.ServeMux syntax, such as /users/{id}.
+type Pattern struct {
+	Method string
+	Host   string
+	Path   string
+}
