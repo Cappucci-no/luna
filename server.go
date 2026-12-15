@@ -44,29 +44,88 @@ func (app *App) Serve(ctx context.Context, listener net.Listener) error {
 	return app.serve(ctx, engine, listener)
 }
 
-// serve runs the engine on listener and applies the shutdown policy.
+// serve runs the engine on listener and applies the shutdown policy. Both nil
+// and http.ErrServerClosed from Serve are normal exits; every normal exit drains
+// under the configured timeout.
 func (app *App) serve(ctx context.Context, target engine.Engine, listener net.Listener) error {
 	served := make(chan error, 1)
 	go func() { served <- target.Serve(listener) }()
 
 	select {
 	case err := <-served:
-		if !errors.Is(err, http.ErrServerClosed) {
+		if !normalServeExit(err) {
 			return errors.Join(err, app.Close())
 		}
 
-		return app.Shutdown(context.Background())
-	case <-ctx.Done():
-		drainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), app.config.ShutdownTimeout)
+		drainCtx, cancel := app.shutdownContext(ctx)
 		defer cancel()
 
-		shutdownErr := app.Shutdown(drainCtx)
-		serveErr := <-served
-		if errors.Is(serveErr, http.ErrServerClosed) {
-			serveErr = nil
+		return app.shutdownWithin(drainCtx)
+	case <-ctx.Done():
+		drainCtx, cancel := app.shutdownContext(ctx)
+		defer cancel()
+
+		return app.drainServe(drainCtx, served)
+	}
+}
+
+// normalServeExit reports the Serve outcomes that mean the engine stopped
+// normally. Fast returns nil after Shutdown; Native returns ErrServerClosed.
+func normalServeExit(err error) bool {
+	return err == nil || errors.Is(err, http.ErrServerClosed)
+}
+
+// shutdownContext gives a normal shutdown the configured deadline while keeping
+// values from the caller's context.
+func (app *App) shutdownContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), app.config.ShutdownTimeout)
+}
+
+// shutdownWithin starts or joins the shared shutdown and returns when it
+// completes or the deadline expires. A timed-out shutdown is forced closed so
+// completion never waits on an engine that holds the drain longer than allowed.
+func (app *App) shutdownWithin(ctx context.Context) error {
+	done := make(chan error, 1)
+	go func() { done <- app.Shutdown(ctx) }()
+
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		select {
+		case err := <-done:
+			return err
+		default:
 		}
 
-		return errors.Join(shutdownErr, serveErr)
+		return errors.Join(ctx.Err(), app.Close())
+	}
+}
+
+// drainServe performs shutdown and then waits for Serve to return under the same
+// deadline. A completed drain whose Serve has not returned yet is still bounded.
+func (app *App) drainServe(ctx context.Context, served <-chan error) error {
+	shutdownErr := app.shutdownWithin(ctx)
+
+	select {
+	case err := <-served:
+		if normalServeExit(err) {
+			err = nil
+		}
+
+		return errors.Join(shutdownErr, err)
+	case <-ctx.Done():
+		select {
+		case err := <-served:
+			if normalServeExit(err) {
+				err = nil
+			}
+
+			return errors.Join(shutdownErr, err)
+		default:
+		}
+
+		return errors.Join(shutdownErr, ctx.Err(), app.Close())
 	}
 }
 

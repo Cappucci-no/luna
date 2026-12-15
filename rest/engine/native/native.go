@@ -160,6 +160,13 @@ func (s *Standard) Shutdown(ctx context.Context) error {
 
 // ServeHTTP implements http.Handler for tests and standard-library use.
 func (s *Standard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+			r.MultipartForm = nil
+		}
+	}()
+
 	s.mux.ServeHTTP(w, r)
 }
 

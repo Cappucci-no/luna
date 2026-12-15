@@ -22,7 +22,7 @@ func dashHandler(c *rest.Context) error {
 func dispatchHost(t *testing.T, mux *rest.Mux, method, host, target string) reply {
 	t.Helper()
 
-	engine := NewEngine()
+	engine := mustNewEngine(t)
 	mux.Handle(engine)
 
 	request := fasthttp.AcquireRequest()
@@ -267,7 +267,7 @@ func TestConflictsPanicLikeServeMux(t *testing.T) {
 					t.Fatal("expected conflict panic")
 				}
 			}()
-			mux.Handle(NewEngine())
+			mux.Handle(mustNewEngine(t))
 		})
 	}
 }
@@ -293,7 +293,7 @@ func TestAllowedRegistrationCombinations(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			mux := newMux(nil)
 			test.build(mux)
-			mux.Handle(NewEngine())
+			mux.Handle(mustNewEngine(t))
 		})
 	}
 }
@@ -321,7 +321,7 @@ func TestInvalidPatternsPanicLikeServeMux(t *testing.T) {
 					t.Fatalf("panic: %v", recovered)
 				}
 			}()
-			mux.Handle(NewEngine())
+			mux.Handle(mustNewEngine(t))
 		})
 	}
 }
@@ -343,7 +343,7 @@ func TestInvalidMethodAndHostPanicLikeServeMux(t *testing.T) {
 					t.Fatalf("panic: %v", recovered)
 				}
 			}()
-			mux.Handle(NewEngine())
+			mux.Handle(mustNewEngine(t))
 		})
 	}
 }

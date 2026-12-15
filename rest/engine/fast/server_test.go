@@ -14,7 +14,7 @@ import (
 )
 
 func TestCloseStopsActiveConnectionImmediately(t *testing.T) {
-	fastEngine := NewEngine()
+	fastEngine := mustNewEngine(t)
 	started := make(chan struct{})
 	release := make(chan struct{})
 	defer close(release)
@@ -83,7 +83,7 @@ func TestCloseStopsActiveConnectionImmediately(t *testing.T) {
 }
 
 func TestShutdownWaitsForActiveHandler(t *testing.T) {
-	fastEngine := NewEngine()
+	fastEngine := mustNewEngine(t)
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var releaseOnce sync.Once
@@ -168,7 +168,7 @@ func TestShutdownWaitsForActiveHandler(t *testing.T) {
 }
 
 func TestServeAfterShutdownIsRejected(t *testing.T) {
-	fastEngine := NewEngine()
+	fastEngine := mustNewEngine(t)
 	if err := fastEngine.Shutdown(context.Background()); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}

@@ -17,9 +17,12 @@ package fast
 import (
 	"errors"
 	"html"
+	"log"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"strings"
 	"sync"
 
@@ -63,15 +66,23 @@ func (e *Engine) SetMaxBodyBytes(limit int64) error {
 	return nil
 }
 
-// New builds a fasthttp engine. The Mux registers routes on it, so construction
-// takes no arguments and cannot fail.
+// New builds a fasthttp engine. The Mux registers routes on it.
 func New() (engine.Engine, error) {
-	return NewEngine(), nil
+	return NewEngine()
 }
 
-// NewEngine builds the concrete fasthttp engine, for tests and for callers that
-// need its route index directly.
-func NewEngine() *Engine {
+// NewEngine builds the concrete fasthttp engine with transport settings.
+func NewEngine(configure ...func(*Config)) (*Engine, error) {
+	config := DefaultConfig()
+	for _, fn := range configure {
+		if fn != nil {
+			fn(&config)
+		}
+	}
+	if err := config.validate(); err != nil {
+		return nil, err
+	}
+
 	e := &Engine{
 		tree:      newTree(),
 		listeners: make(map[*trackedListener]struct{}),
@@ -79,11 +90,18 @@ func NewEngine() *Engine {
 		shutdown:  make(chan struct{}, 1),
 	}
 	e.srv = &fasthttp.Server{
-		Handler:   e.dispatch,
-		ConnState: e.connState,
+		Handler:        e.dispatch,
+		ConnState:      e.connState,
+		ReadTimeout:    config.ReadTimeout,
+		WriteTimeout:   config.WriteTimeout,
+		IdleTimeout:    config.IdleTimeout,
+		ReadBufferSize: config.ReadBufferSize,
+		// Multipart bodies are parsed by the form capability so the REST layer's
+		// MultipartMemory threshold applies instead of fasthttp's fixed default.
+		DisablePreParseMultipartForm: true,
 	}
 
-	return e
+	return e, nil
 }
 
 // Handle registers ep for pattern. It panics on an invalid or conflicting
@@ -96,19 +114,37 @@ func (e *Engine) Handle(pattern engine.Pattern, ep engine.Endpoint) {
 // reply the way http.ServeMux does: a path-cleaning redirect, a trailing-slash
 // redirect, a 405 with Allow, or a 404.
 func (e *Engine) dispatch(ctx *fasthttp.RequestCtx) {
+	state := &dispatchState{}
 	defer func() {
-		if recovered := recover(); recovered != nil {
-			if cause, ok := recovered.(error); ok &&
-				(errors.Is(cause, engine.ErrAbort) || cause == http.ErrAbortHandler) {
-				// fasthttp has no per-request abort sentinel. Hijacking with no
-				// response and closing the connection is its equivalent: the
-				// buffered reply is not sent and no further request is served.
-				ctx.HijackSetNoResponse(true)
-				ctx.Hijack(func(conn net.Conn) { _ = conn.Close() })
-				return
-			}
-			panic(recovered)
+		ctx.Request.RemoveMultipartFormFiles()
+		for _, form := range state.multipartForms {
+			_ = form.RemoveAll()
 		}
+	}()
+	defer func() {
+		recovered := recover()
+		if recovered == nil {
+			return
+		}
+
+		if isAbort(recovered) {
+			abortRequest(ctx)
+			return
+		}
+
+		log.Printf("fast: recovered panic: %v\n%s", recovered, debug.Stack())
+		if state.wrote {
+			// Part of the response was already accepted; sending the rest would
+			// turn a failed handler into a successful or corrupt reply.
+			abortRequest(ctx)
+			return
+		}
+
+		ctx.Response.Reset()
+		ctx.Response.Header.SetContentType("text/plain; charset=utf-8")
+		ctx.Response.Header.Set("X-Content-Type-Options", "nosniff")
+		ctx.SetStatusCode(fasthttp.StatusInternalServerError)
+		ctx.SetBodyString("Internal Server Error\n")
 	}()
 
 	method := string(ctx.Method())
@@ -145,7 +181,7 @@ func (e *Engine) dispatch(ctx *fasthttp.RequestCtx) {
 	}
 
 	if result.ep != nil {
-		result.ep(writer{ctx: ctx}, reader{ctx: ctx, params: result.params, method: method, path: decodedPath})
+		result.ep(writer{ctx: ctx, state: state}, reader{ctx: ctx, params: result.params, method: method, path: decodedPath, state: state})
 		return
 	}
 
@@ -167,6 +203,32 @@ func (e *Engine) dispatch(ctx *fasthttp.RequestCtx) {
 
 	ctx.SetStatusCode(fasthttp.StatusNotFound)
 	ctx.SetBodyString("404 page not found\n")
+}
+
+// dispatchState records whether the endpoint accepted any response through the
+// engine writer. A panic after that point must abort rather than emit a second
+// or partial reply.
+type dispatchState struct {
+	wrote          bool
+	multipartForms []*multipart.Form
+}
+
+// isAbort reports whether a recovered value asks the engine to terminate the
+// connection without sending a response.
+func isAbort(value any) bool {
+	cause, ok := value.(error)
+	if !ok {
+		return false
+	}
+
+	return errors.Is(cause, engine.ErrAbort) || cause == http.ErrAbortHandler
+}
+
+// abortRequest is fasthttp's equivalent of an aborted response: discard the
+// buffered reply, hijack the connection without writing, and close it.
+func abortRequest(ctx *fasthttp.RequestCtx) {
+	ctx.HijackSetNoResponse(true)
+	ctx.Hijack(func(conn net.Conn) { _ = conn.Close() })
 }
 
 // redirect sends the ServeMux-style temporary redirect to target, which is an

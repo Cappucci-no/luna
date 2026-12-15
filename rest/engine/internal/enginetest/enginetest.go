@@ -9,10 +9,12 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,6 +34,7 @@ func Run(t *testing.T, newEngine New) {
 	t.Run("Recovery", func(t *testing.T) { testRecovery(t, newEngine) })
 	t.Run("StandardHandler", func(t *testing.T) { testStandardHandler(t, newEngine) })
 	t.Run("BodyLimit", func(t *testing.T) { testBodyLimit(t, newEngine) })
+	t.Run("MultipartCleanup", func(t *testing.T) { testMultipartCleanup(t, newEngine) })
 	t.Run("File", func(t *testing.T) { testFile(t, newEngine) })
 }
 
@@ -93,6 +96,13 @@ func testResponse(t *testing.T, newEngine New) {
 			return c.JSON("ok")
 		})
 		mux.Get("/head", func(c *rest.Context) error { return c.Text("hello") })
+		mux.Get("/replaced", func(c *rest.Context) error {
+			if err := c.NoContent(); err != nil {
+				return err
+			}
+
+			return c.JSON(map[string]string{"message": "ok"})
+		})
 		mux.Get("/stream", func(c *rest.Context) error {
 			return c.StreamFunc(func(r *rest.Response) error {
 				produced.Store(true)
@@ -121,6 +131,10 @@ func testResponse(t *testing.T, newEngine New) {
 		t.Fatalf("Content-Type: %q", got)
 	}
 
+	response = do(t, base, http.MethodGet, "/replaced", "", nil)
+	assertStatus(t, response, http.StatusOK)
+	assertBody(t, response, `{"message":"ok"}`)
+
 	response = do(t, base, http.MethodHead, "/head", "", nil)
 	assertStatus(t, response, http.StatusOK)
 	assertBody(t, response, "")
@@ -139,6 +153,17 @@ func testResponse(t *testing.T, newEngine New) {
 	response = do(t, base, http.MethodGet, "/stream", "", nil)
 	assertStatus(t, response, http.StatusOK)
 	assertBody(t, response, "stream")
+
+	response = do(t, base, http.MethodGet, "/head", "", nil)
+	assertStatus(t, response, http.StatusOK)
+	bodyBytes, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = response.Body.Close()
+	if string(bodyBytes) != "hello" || response.ContentLength != int64(len(bodyBytes)) {
+		t.Fatalf("GET Content-Length: body=%q length=%d", bodyBytes, response.ContentLength)
+	}
 
 	response = do(t, base, http.MethodGet, "/no-content", "", nil)
 	assertStatus(t, response, http.StatusNoContent)
@@ -242,6 +267,58 @@ func testBodyLimit(t *testing.T, newEngine New) {
 
 	response := do(t, base, http.MethodPost, "/", "application/json", bytes.NewBufferString(`{"name":"luna"}`))
 	assertStatus(t, response, http.StatusRequestEntityTooLarge)
+}
+
+func testMultipartCleanup(t *testing.T, newEngine New) {
+	tempDir := t.TempDir()
+	t.Setenv("TMPDIR", tempDir)
+
+	const fileSize = 64 << 10
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, err := writer.CreateFormFile("file", "upload.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := part.Write(bytes.Repeat([]byte("x"), fileSize)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	options := rest.Options{Config: func(c *rest.Config) {
+		c.MultipartMemory = 1024
+		c.MaxBodyBytes = 1 << 20
+	}}
+	base := startServer(t, newEngine, options, func(mux *rest.Mux) {
+		mux.Post("/upload", func(c *rest.Context) error {
+			file, header, err := c.Req.FormFile("file")
+			if err != nil {
+				return err
+			}
+			defer file.Close()
+
+			data, err := io.ReadAll(file)
+			if err != nil {
+				return err
+			}
+
+			return c.Text(strconv.Itoa(len(data)) + "|" + header.Filename)
+		})
+	})
+
+	response := do(t, base, http.MethodPost, "/upload", writer.FormDataContentType(), bytes.NewReader(body.Bytes()))
+	assertStatus(t, response, http.StatusOK)
+	assertBody(t, response, strconv.Itoa(fileSize)+"|upload.bin")
+
+	entries, err := os.ReadDir(tempDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("multipart temporary files remain: %v", entries)
+	}
 }
 
 func testFile(t *testing.T, newEngine New) {

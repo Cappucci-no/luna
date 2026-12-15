@@ -3,8 +3,9 @@ package fast
 import (
 	"bytes"
 	"context"
-	"errors"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 
@@ -14,13 +15,14 @@ import (
 	"github.com/Cappucci-no/luna/rest/engine"
 )
 
-// reader adapts *fasthttp.RequestCtx to engine.RequestReader. fasthttp has
-// already decoded and normalized the path, so Path reports the routing path.
+// reader adapts *fasthttp.RequestCtx to engine.RequestReader. Path reports the
+// decoded path used by the request view; routing keeps escaped segment boundaries.
 type reader struct {
 	ctx    *fasthttp.RequestCtx
 	params []param
 	method string
 	path   string
+	state  *dispatchState
 }
 
 // Context returns the request context. *fasthttp.RequestCtx implements
@@ -65,38 +67,70 @@ func (r reader) Scheme() string {
 	return "http"
 }
 
-// ParseForm implements engine.FormParser. fasthttp owns its multipart memory
-// budget and the server boundary enforces the body limit, so maxMemory is unused
-// here. A urlencoded body reports ErrNoMultipartForm; PostArgs still feeds the
-// binding.
-func (r reader) ParseForm(_ int64) (engine.Form, error) {
-	form, err := r.ctx.MultipartForm()
-	if err != nil && !errors.Is(err, fasthttp.ErrNoMultipartForm) {
-		return engine.Form{}, err
+// ParseForm implements engine.FormParser on the body that fasthttp already
+// bounded. Multipart parsing uses the REST MultipartMemory threshold directly;
+// parsed forms are removed when dispatch releases the request.
+func (r reader) ParseForm(maxMemory int64) (engine.Form, error) {
+	contentType := string(r.ctx.Request.Header.ContentType())
+	if contentType != "" {
+		mediaType, params, err := mime.ParseMediaType(contentType)
+		if err != nil {
+			return engine.Form{}, err
+		}
+
+		if mediaType == "multipart/form-data" {
+			boundary := params["boundary"]
+			if boundary == "" {
+				return engine.Form{}, http.ErrMissingBoundary
+			}
+
+			var body io.Reader
+			if r.ctx.Request.IsBodyStream() {
+				body = r.ctx.Request.BodyStream()
+			} else {
+				body = bytes.NewReader(r.ctx.Request.Body())
+			}
+
+			form, err := multipart.NewReader(body, boundary).ReadForm(maxMemory)
+			if form != nil && r.state != nil {
+				r.state.multipartForms = append(r.state.multipartForms, form)
+			}
+			if err != nil {
+				return engine.Form{}, err
+			}
+
+			return engine.Form{Values: url.Values(form.Value), Files: form.File}, nil
+		}
 	}
 
-	if form == nil || (len(form.Value) == 0 && len(form.File) == 0) {
-		values := make(url.Values)
-		r.ctx.PostArgs().VisitAll(func(key, value []byte) {
-			values.Add(string(key), string(value))
-		})
+	values := make(url.Values)
+	r.ctx.PostArgs().VisitAll(func(key, value []byte) {
+		values.Add(string(key), string(value))
+	})
 
-		return engine.Form{Values: values}, nil
-	}
-
-	return engine.Form{Values: url.Values(form.Value), Files: form.File}, nil
+	return engine.Form{Values: values}, nil
 }
 
 // writer adapts *fasthttp.RequestCtx to engine.ResponseWriter.
 type writer struct {
-	ctx *fasthttp.RequestCtx
+	ctx   *fasthttp.RequestCtx
+	state *dispatchState
 }
 
 func (w writer) SetHeader(key, value string) { w.ctx.Response.Header.Set(key, value) }
 func (w writer) AddHeader(key, value string) { w.ctx.Response.Header.Add(key, value) }
 func (w writer) DelHeader(key string)        { w.ctx.Response.Header.Del(key) }
-func (w writer) WriteHeader(status int)      { w.ctx.SetStatusCode(status) }
+func (w writer) WriteHeader(status int) {
+	if w.state != nil {
+		w.state.wrote = true
+	}
+	w.ctx.SetStatusCode(status)
+}
 func (w writer) Write(data []byte) (int, error) {
+	if w.state != nil {
+		w.state.wrote = true
+	}
+
 	return w.ctx.Write(data)
 }
 

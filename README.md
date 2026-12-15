@@ -386,7 +386,22 @@ body and flush operations through `Response`.
 conflict rules as `native`, including trailing-slash redirects and GET/HEAD
 handling. Internally it uses a Fiber-style lookup index — per-method buckets
 keyed by the first three bytes of the static path prefix, with global-route
-fallback — instead of the core router's tree.
+fallback — instead of the core router's tree. Fast multipart parsing honors
+`rest.Config.MultipartMemory` and removes temporary upload files when the
+request finishes.
+
+`fast.New` uses the default transport settings. `fast.NewEngine` also accepts
+`func(*fast.Config)` options for `ReadTimeout`, `WriteTimeout`, `IdleTimeout`,
+and `ReadBufferSize`; negative values are rejected. Use it directly as an
+engine factory when those transport settings are needed:
+
+```go
+Engine: func() (engine.Engine, error) {
+	return fast.NewEngine(func(c *fast.Config) {
+		c.IdleTimeout = 2 * time.Minute
+	})
+},
+```
 
 ## Check
 

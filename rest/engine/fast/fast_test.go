@@ -1,11 +1,15 @@
 package fast
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
+	"mime/multipart"
 	"net"
 	"net/http"
+	"os"
+	"strconv"
 	"testing"
 	"testing/fstest"
 
@@ -19,6 +23,18 @@ func quiet() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
+// mustNewEngine builds an Engine with default settings for tests.
+func mustNewEngine(t *testing.T) *Engine {
+	t.Helper()
+
+	engine, err := NewEngine()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return engine
+}
+
 // reply is one dispatched response, copied out of the fasthttp response.
 type reply struct {
 	status int
@@ -30,7 +46,7 @@ type reply struct {
 func dispatch(t *testing.T, mux *rest.Mux, method, target, contentType string, body []byte) reply {
 	t.Helper()
 
-	engine := NewEngine()
+	engine := mustNewEngine(t)
 	mux.Handle(engine)
 
 	request := fasthttp.AcquireRequest()
@@ -62,7 +78,7 @@ func dispatch(t *testing.T, mux *rest.Mux, method, target, contentType string, b
 func serveHTTP(t *testing.T, mux *rest.Mux, method, target, contentType string, body []byte) reply {
 	t.Helper()
 
-	engine := NewEngine()
+	engine := mustNewEngine(t)
 	mux.Handle(engine)
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -189,7 +205,7 @@ func TestQueryAndHeaders(t *testing.T) {
 	request.SetRequestURI("/search?page=2")
 	request.Header.Set("X-Token", "abc")
 
-	engine := NewEngine()
+	engine := mustNewEngine(t)
 	mux.Handle(engine)
 
 	var ctx fasthttp.RequestCtx
@@ -217,6 +233,45 @@ func TestFormParsing(t *testing.T) {
 	got := dispatch(t, mux, "POST", "/", "application/x-www-form-urlencoded", []byte("name=Luna"))
 	if got.status != 200 || got.body != "Luna" {
 		t.Fatalf("form: %d %q", got.status, got.body)
+	}
+}
+
+func TestMultipartMemoryThreshold(t *testing.T) {
+	tempDir := t.TempDir()
+	t.Setenv("TMPDIR", tempDir)
+
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	part, err := form.CreateFormFile("file", "data.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := part.Write(bytes.Repeat([]byte("x"), 64<<10)); err != nil {
+		t.Fatal(err)
+	}
+	if err := form.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	mux := newMux(func(o *rest.Options) {
+		o.Config = func(c *rest.Config) { c.MultipartMemory = 1 << 20 }
+	})
+	mux.Post("/", func(c *rest.Context) error {
+		_, header, err := c.Req.FormFile("file")
+		if err != nil {
+			return err
+		}
+		entries, err := os.ReadDir(tempDir)
+		if err != nil {
+			return err
+		}
+
+		return c.Text(strconv.Itoa(len(entries)) + ":" + strconv.FormatInt(header.Size, 10))
+	})
+
+	got := serveHTTP(t, mux, "POST", "/", form.FormDataContentType(), body.Bytes())
+	if got.status != 200 || got.body != "0:65536" {
+		t.Fatalf("multipart threshold: %d %q", got.status, got.body)
 	}
 }
 
@@ -263,7 +318,7 @@ func TestFormBodyLimit(t *testing.T) {
 
 func TestMuxConfiguresFastServerBodyLimit(t *testing.T) {
 	mux := newMux(func(o *rest.Options) { o.Config = func(c *rest.Config) { c.MaxBodyBytes = 1234 } })
-	engine := NewEngine()
+	engine := mustNewEngine(t)
 	mux.Handle(engine)
 
 	if got := engine.srv.MaxRequestBodySize; got != 1234 {

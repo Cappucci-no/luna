@@ -91,6 +91,16 @@ func (r *Response) StatusCode() int {
 	return http.StatusOK
 }
 
+// effectiveStatus is the final status a new declaration will have: the caller's
+// explicit status when present, otherwise the declaration's own default.
+func (r *Response) effectiveStatus(fallback int) int {
+	if r.status != 0 {
+		return r.status
+	}
+
+	return fallback
+}
+
 // Committed reports whether a final reply was sent or the connection hijacked.
 func (r *Response) Committed() bool {
 	return r.phase == phaseCommitted
@@ -218,12 +228,11 @@ func (r *Response) Cookie(cookie *http.Cookie) *Response {
 	return r
 }
 
-// JSON sends value encoded as JSON. A bodyless final status keeps the media type
-// and skips encoding.
+// JSON sends value encoded as JSON. A bodyless explicit final status keeps the
+// media type and skips encoding.
 func (r *Response) JSON(value any) error {
-	status := r.StatusCode()
-	if !bodyAllowed(status) {
-		return r.set(reply{status: status, contentType: "application/json"})
+	if !bodyAllowed(r.effectiveStatus(http.StatusOK)) {
+		return r.set(reply{status: http.StatusOK, contentType: "application/json"})
 	}
 
 	data, err := json.Marshal(value)
@@ -236,9 +245,8 @@ func (r *Response) JSON(value any) error {
 
 // XML sends value encoded as XML.
 func (r *Response) XML(value any) error {
-	status := r.StatusCode()
-	if !bodyAllowed(status) {
-		return r.set(reply{status: status, contentType: "application/xml; charset=utf-8"})
+	if !bodyAllowed(r.effectiveStatus(http.StatusOK)) {
+		return r.set(reply{status: http.StatusOK, contentType: "application/xml; charset=utf-8"})
 	}
 
 	data, err := xml.Marshal(value)
@@ -270,8 +278,8 @@ func (r *Response) HTML(value string) error {
 // Blob sends data with the given media type. An empty media type is detected from
 // the content.
 func (r *Response) Blob(data []byte, contentType string) error {
-	if !bodyAllowed(r.StatusCode()) {
-		return r.set(reply{status: r.StatusCode(), contentType: contentType})
+	if !bodyAllowed(r.effectiveStatus(http.StatusOK)) {
+		return r.set(reply{status: http.StatusOK, contentType: contentType})
 	}
 	if contentType == "" {
 		contentType = http.DetectContentType(data)
@@ -293,9 +301,8 @@ func (r *Response) Redirect(location string) error {
 
 // Render renders a configured template when the reply is sent.
 func (r *Response) Render(name string, data any) error {
-	status := r.StatusCode()
-	if !bodyAllowed(status) {
-		return r.set(reply{status: status, contentType: "text/html; charset=utf-8"})
+	if !bodyAllowed(r.effectiveStatus(http.StatusOK)) {
+		return r.set(reply{status: http.StatusOK, contentType: "text/html; charset=utf-8"})
 	}
 
 	return r.set(reply{
@@ -333,9 +340,8 @@ func (r *Response) Stream(reader io.Reader, contentType string) error {
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
-	status := r.StatusCode()
-	if !bodyAllowed(status) {
-		return r.set(reply{status: status, contentType: contentType})
+	if !bodyAllowed(r.effectiveStatus(http.StatusOK)) {
+		return r.set(reply{status: http.StatusOK, contentType: contentType})
 	}
 
 	return r.set(reply{
@@ -357,9 +363,8 @@ func (r *Response) Stream(reader io.Reader, contentType string) error {
 // forbid a body. send writes through the Response, so commitment and size stay
 // accurate.
 func (r *Response) StreamFunc(send func(*Response) error) error {
-	status := r.StatusCode()
-	if !bodyAllowed(status) {
-		return r.set(reply{status: status})
+	if !bodyAllowed(r.effectiveStatus(http.StatusOK)) {
+		return r.set(reply{status: http.StatusOK})
 	}
 
 	return r.set(reply{
@@ -583,7 +588,12 @@ func (r *Response) publish(name, value string) {
 func (r *Response) HTTPWriter() http.ResponseWriter {
 	r.mergeMetadata()
 
-	return httpWriter{response: r}
+	base := httpWriter{response: r}
+	if flusher, ok := r.writer.(engine.Flusher); ok && flusher.CanFlush() {
+		return flushWriter{httpWriter: base}
+	}
+
+	return base
 }
 
 // mergeMetadata moves framework metadata into the explicit header map while
@@ -617,8 +627,16 @@ type httpWriter struct {
 func (w httpWriter) Header() http.Header         { return w.response.headers() }
 func (w httpWriter) WriteHeader(status int)      { w.response.WriteHeader(status) }
 func (w httpWriter) Write(p []byte) (int, error) { return w.response.Write(p) }
-func (w httpWriter) Flush()                      { _ = w.response.Flush() }
-func (w httpWriter) FlushError() error           { return w.response.Flush() }
+
+// flushWriter adds flush capabilities only when the engine's writer can flush.
+// Flush satisfies http.Flusher; FlushError lets http.ResponseController report
+// the actual transport error.
+type flushWriter struct {
+	httpWriter
+}
+
+func (w flushWriter) Flush()            { _ = w.response.Flush() }
+func (w flushWriter) FlushError() error { return w.response.Flush() }
 
 // bodyAllowed reports whether status permits a response body.
 func bodyAllowed(status int) bool {

@@ -67,6 +67,18 @@ func (w *bareWriter) Write(data []byte) (int, error) {
 	return w.body.Write(data)
 }
 
+// flushingWriter is a bareWriter with real flush support.
+type flushingWriter struct {
+	bareWriter
+	flushed bool
+}
+
+func (w *flushingWriter) CanFlush() bool { return true }
+func (w *flushingWriter) Flush() error {
+	w.flushed = true
+	return nil
+}
+
 // stubMux registers handler on a Mux served by a stubEngine and returns the engine.
 func stubMux(t *testing.T, handler rest.Handler) *stubEngine {
 	t.Helper()
@@ -102,6 +114,38 @@ func TestCapabilitiesAreOptional(t *testing.T) {
 		if !errors.Is(err, rest.ErrNotSupported) {
 			t.Fatalf("%s: %v", name, err)
 		}
+	}
+}
+
+func TestHTTPWriterExposesFlushOnlyWhenAvailable(t *testing.T) {
+	var hasFlush bool
+	stub := stubMux(t, func(c *rest.Context) error {
+		_, hasFlush = c.Response.HTTPWriter().(http.Flusher)
+
+		return c.Text("ok")
+	})
+	writer := &bareWriter{header: make(http.Header)}
+	stub.endpoint(writer, bareReader{})
+
+	if hasFlush {
+		t.Fatal("HTTPWriter advertises flush without an engine flusher")
+	}
+
+	var flushErr error
+	stub = stubMux(t, func(c *rest.Context) error {
+		if err := c.Text("ok"); err != nil {
+			return err
+		}
+		_, hasFlush = c.Response.HTTPWriter().(http.Flusher)
+		flushErr = http.NewResponseController(c.Response.HTTPWriter()).Flush()
+
+		return nil
+	})
+	flushing := &flushingWriter{bareWriter: bareWriter{header: make(http.Header)}}
+	stub.endpoint(flushing, bareReader{})
+
+	if !hasFlush || flushErr != nil || !flushing.flushed {
+		t.Fatalf("flushing writer: capability=%v err=%v flushed=%v", hasFlush, flushErr, flushing.flushed)
 	}
 }
 

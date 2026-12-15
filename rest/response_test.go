@@ -44,6 +44,39 @@ func TestResponseReplacementRestoresStatusAndMetadata(t *testing.T) {
 	}
 }
 
+func TestResponseReplacementUsesNewDefaultStatus(t *testing.T) {
+	mux := newMux()
+	mux.Get("/", func(c *rest.Context) error {
+		if err := c.NoContent(); err != nil {
+			return err
+		}
+
+		return c.JSON(map[string]string{"message": "ok"})
+	})
+	engine := serveStandard(t, mux)
+
+	response := serve(engine, http.MethodGet, "/", "", "")
+	if response.Code != http.StatusOK || response.Body.String() != `{"message":"ok"}` {
+		t.Fatalf("replacement: code=%d body=%q", response.Code, response.Body.String())
+	}
+	if got := response.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("Content-Type: %q", got)
+	}
+}
+
+func TestResponseExplicitStatusStillSkipsBody(t *testing.T) {
+	mux := newMux()
+	mux.Get("/", func(c *rest.Context) error {
+		return c.Status(http.StatusNoContent).JSON(map[string]string{"message": "ignored"})
+	})
+	engine := serveStandard(t, mux)
+
+	response := serve(engine, http.MethodGet, "/", "", "")
+	if response.Code != http.StatusNoContent || response.Body.Len() != 0 {
+		t.Fatalf("explicit status: code=%d body=%q", response.Code, response.Body.String())
+	}
+}
+
 func TestResponseHeadAndBodylessStatuses(t *testing.T) {
 	var produced bool
 	var writeErr error
