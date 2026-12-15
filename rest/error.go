@@ -11,10 +11,10 @@ import (
 // ErrResponseCommitted reports an attempt to change a reply that was already sent.
 var ErrResponseCommitted = errors.New("rest: response already committed")
 
-// ErrNoEngine reports that a Mux has no Engine factory, so it cannot be served.
+// ErrNoEngine reports that a Mux has no engine builder, so it cannot be served.
 // The application layer supplies the default engine; a Mux used on its own must
 // pass one.
-var ErrNoEngine = errors.New("rest: no engine factory configured")
+var ErrNoEngine = errors.New("rest: no engine configured")
 
 // ErrNotSupported reports that the serving Engine lacks a requested capability.
 // Wrapped failures name the capability, so errors.Is matches this sentinel.

@@ -89,7 +89,7 @@ func (r *Request) BindInto(dst any) error {
 // BindJSONInto decodes exactly one JSON value using encoding/json semantics.
 func (r *Request) BindJSONInto(dst any) error {
 	decoder := json.NewDecoder(r.Body())
-	if r.cfg.DisallowUnknownJSONFields {
+	if r.services.settings.disallowUnknownJSONFields {
 		decoder.DisallowUnknownFields()
 	}
 
@@ -256,7 +256,7 @@ func (r *Request) form() (Form, error) {
 		return r.formBody, r.formState.err
 	}
 
-	r.formBody, r.formState.err = parser.ParseForm(r.cfg.MaxBodyBytes, r.cfg.MultipartMemory)
+	r.formBody, r.formState.err = parser.ParseForm(r.services.settings.multipartMemory)
 	if r.formState.err != nil {
 		r.formState.err = bindError(r.formState.err)
 	}

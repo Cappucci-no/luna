@@ -23,17 +23,12 @@ func discard() *slog.Logger {
 
 // newMux builds a Mux with a discard logger for route registration in a test.
 func newMux(options ...rest.Options) *rest.Mux {
-	var opts rest.Options
+	opts := rest.Options{}
 	if len(options) != 0 {
 		opts = options[0]
 	}
-
-	previous := opts.Config
-	opts.Config = func(c *rest.Config) {
-		if previous != nil {
-			previous(c)
-		}
-		c.Logger = discard()
+	if opts.Logger == nil {
+		opts.Logger = discard()
 	}
 
 	return rest.New(opts)
@@ -44,9 +39,7 @@ func serveStandard(t *testing.T, mux *rest.Mux) *native.Standard {
 	t.Helper()
 
 	engine := native.NewStandard()
-	if err := mux.Handle(engine); err != nil {
-		t.Fatal(err)
-	}
+	mux.Handle(engine)
 
 	return engine
 }
@@ -220,6 +213,22 @@ func TestValidationErrorBecomes422(t *testing.T) {
 	if response.Code != 422 {
 		t.Fatalf("response: %d %q", response.Code, response.Body.String())
 	}
+}
+
+func TestRouteRegistrationFreezesOnEngineBuild(t *testing.T) {
+	mux := newMux()
+	mux.NewRouter().Get("/", func(c *rest.Context) error { return c.NoContent() })
+	serveStandard(t, mux)
+
+	defer func() {
+		recovered := recover()
+		message, ok := recovered.(string)
+		if !ok || !strings.Contains(message, "routes must be registered") {
+			t.Fatalf("late registration panic = %v", recovered)
+		}
+	}()
+
+	mux.NewRouter().Get("/late", func(c *rest.Context) error { return c.NoContent() })
 }
 
 func TestConcurrentRequests(t *testing.T) {

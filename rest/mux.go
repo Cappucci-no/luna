@@ -9,10 +9,9 @@ import (
 )
 
 // Mux is the REST application core: it collects routes, composes middleware, and
-// runs the request pipeline around each Endpoint. It does not listen or route; an
-// Engine does both, and Engine returns that Engine. It embeds the Router, so
-// routes register directly on the Mux. Complete route registration before the
-// first Engine call.
+// runs the request pipeline around each Endpoint. The Engine owns listening and
+// routing. Routes register through the embedded Router; the route set freezes at
+// the first Handle or Engine call.
 type Mux struct {
 	*Router
 
@@ -20,29 +19,24 @@ type Mux struct {
 	services     *Services
 	errorHandler ErrorHandler
 
-	// factory builds the Engine on first use; nil reports ErrNoEngine.
-	factory func() (Engine, error)
-	engaged sync.Once
+	// builder builds the Engine on first use; nil reports ErrNoEngine.
+	builder func() (Engine, error)
+	once    sync.Once
 	engine  Engine
-	failed  error
+	err     error
 }
 
 // contexts recycles Context values between requests.
 var contexts = sync.Pool{New: func() any { return new(Context) }}
 
-// New accepts zero or one Options value.
-func New(options ...Options) *Mux {
-	var opts Options
-	if len(options) != 0 {
-		opts = options[0]
-	}
-
+// New builds a Mux from options without performing I/O.
+func New(opts Options) *Mux {
 	config := DefaultConfig()
 	if opts.Config != nil {
 		opts.Config(&config)
 	}
 
-	m := &Mux{services: newServices(config), factory: opts.Factory}
+	m := &Mux{services: newServices(config, opts), builder: opts.Engine}
 	m.Router = &Router{table: &table{mux: m}}
 	if opts.Middleware != nil {
 		opts.Middleware(&m.middleware)
@@ -62,50 +56,44 @@ func (m *Mux) SetErrorHandler(handler ErrorHandler) {
 }
 
 // Engine builds and returns the Engine serving this Mux. The first call builds
-// the engine from Options.Factory, registers every route on it, and stores the
+// the engine from Options.Engine, registers every route on it, and stores the
 // result; later calls return the same engine, so serving and draining share one
-// instance. Without a factory it reports ErrNoEngine: the application layer owns
-// the default choice.
+// instance. Without an engine builder it reports ErrNoEngine: the application
+// layer owns the default choice.
 func (m *Mux) Engine() (Engine, error) {
-	m.engaged.Do(func() {
-		if m.factory == nil {
-			m.failed = ErrNoEngine
+	m.once.Do(func() {
+		if m.builder == nil {
+			m.err = ErrNoEngine
 			return
 		}
 
-		engine, err := m.factory()
+		engine, err := m.builder()
 		if err != nil {
-			m.failed = err
+			m.err = err
 			return
 		}
 
-		if err := m.Handle(engine); err != nil {
-			m.failed = err
-			return
-		}
-
+		m.Handle(engine)
 		m.engine = engine
 	})
 
-	return m.engine, m.failed
+	return m.engine, m.err
 }
 
-// Handle registers every collected route on target. The REST core composes each
-// route's middleware once, here, and hands the Engine a ready Endpoint. Engines
-// that accept the configured body limit receive it before any route is served.
-func (m *Mux) Handle(target Engine) error {
+// Handle freezes the route set and registers every collected route on target.
+// The REST core composes each route's middleware once, here, and hands the Engine
+// a ready Endpoint. Engines that accept the configured body limit receive it
+// before any route is registered.
+func (m *Mux) Handle(target Engine) {
+	m.table.sealed = true
 	if limiter, ok := target.(BodyLimiter); ok {
-		limiter.SetMaxBodyBytes(m.services.config.MaxBodyBytes)
+		limiter.SetMaxBodyBytes(m.services.settings.maxBodyBytes)
 	}
 
 	for _, route := range m.table.routes {
 		handler := route.handler.Through(slices.Concat(m.middleware, route.chain)...)
-		if err := target.Handle(route.pattern, m.endpoint(handler)); err != nil {
-			return err
-		}
+		target.Handle(route.pattern, m.endpoint(handler))
 	}
-
-	return nil
 }
 
 // endpoint adapts a composed Handler into the Endpoint an Engine dispatches. The
@@ -116,38 +104,84 @@ func (m *Mux) endpoint(handler Handler) Endpoint {
 	return func(w ResponseWriter, r RequestReader) {
 		c := acquire(r, w, m.services)
 		defer c.release()
+		m.serve(c, handler)
+	}
+}
 
-		if err := m.run(c, "handler panic", func() error { return handler(c) }); err != nil {
-			m.handleError(c, err)
+// serve runs the handler and writes its reply behind one recovery boundary.
+// The stage variable names whichever panic is recovered; error replies and
+// writes after a panic use the guarded helpers below.
+func (m *Mux) serve(c *Context, handler Handler) {
+	stage := "handler panic"
+	defer func() {
+		recovered := recover()
+		if recovered == nil {
+			return
 		}
 
-		if err := m.run(c, "response panic", func() error {
-			c.Response.finalize()
-			return nil
-		}); err != nil {
-			m.handleError(c, err)
+		cause := panicCause(recovered)
+		if cause == http.ErrAbortHandler {
+			panic(cause)
 		}
 
+		logRecovered(c, stage, cause)
+		m.recoverResponse(c, panicError(cause))
+	}()
+
+	if err := handler(c); err != nil {
+		m.handleError(c, err)
+	}
+
+	stage = "response panic"
+	c.Response.finalize()
+	if c.Committed() {
+		return
+	}
+
+	if err := c.Response.write(c); err != nil {
+		m.handleError(c, err)
 		if c.Committed() {
 			return
 		}
 
 		if err := m.write(c); err != nil {
-			m.handleError(c, err)
-			if c.Committed() {
-				return
-			}
-
-			if err := m.write(c); err != nil {
-				logError(c, "failed to write response", err)
-			}
+			logError(c, "failed to write response", err)
 		}
 	}
 }
 
-// write sends the pending reply, recovering a panic from a deferred producer.
+// recoverResponse writes an error reply after a recovered panic.
+func (m *Mux) recoverResponse(c *Context, err error) {
+	m.handleError(c, err)
+	if c.Committed() {
+		return
+	}
+
+	if writeErr := m.write(c); writeErr != nil {
+		logError(c, "failed to write response", writeErr)
+	}
+}
+
+// write finalizes and sends the pending reply, recovering a panic from a
+// deferred producer.
 func (m *Mux) write(c *Context) error {
-	return m.run(c, "response panic", func() error { return c.Response.write(c) })
+	return m.run(c, "response panic", func() error {
+		c.Response.finalize()
+		if c.Committed() {
+			return nil
+		}
+
+		return c.Response.write(c)
+	})
+}
+
+// logRecovered records a recovered panic and its stack.
+func logRecovered(c *Context, stage string, cause error) {
+	c.services.logger.ErrorContext(c.Req.Context(), stage,
+		"method", c.Req.Method(),
+		"path", c.Req.Path(),
+		"error", cause,
+		"stack", string(debug.Stack()))
 }
 
 // run invokes fn, converting a panic into an internal server error. The panic
@@ -161,12 +195,7 @@ func (m *Mux) run(c *Context, stage string, fn func() error) (err error) {
 				panic(cause)
 			}
 
-			c.services.logger.ErrorContext(c.Req.Context(), stage,
-				"method", c.Req.Method(),
-				"path", c.Req.Path(),
-				"error", cause,
-				"stack", string(debug.Stack()))
-
+			logRecovered(c, stage, cause)
 			err = panicError(cause)
 		}
 	}()
@@ -209,7 +238,7 @@ func (m *Mux) handleError(c *Context, err error) {
 // acquire takes a Context from the pool for one request.
 func acquire(r RequestReader, w ResponseWriter, services *Services) *Context {
 	c := contexts.Get().(*Context)
-	c.Req = Request{reader: r, cfg: services.config}
+	c.Req = Request{reader: r, services: services}
 	c.Response.writer = w
 	c.services = services
 

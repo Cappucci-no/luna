@@ -1,8 +1,10 @@
 package fast
 
 import (
+	"context"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"testing"
 	"testing/fstest"
@@ -29,9 +31,7 @@ func dispatch(t *testing.T, mux *rest.Mux, method, target, contentType string, b
 	t.Helper()
 
 	engine := NewEngine()
-	if err := mux.Handle(engine); err != nil {
-		t.Fatal(err)
-	}
+	mux.Handle(engine)
 
 	request := fasthttp.AcquireRequest()
 	defer fasthttp.ReleaseRequest(request)
@@ -57,14 +57,59 @@ func dispatch(t *testing.T, mux *rest.Mux, method, target, contentType string, b
 	return reply{status: ctx.Response.StatusCode(), body: string(ctx.Response.Body()), header: header}
 }
 
-// newMux builds a Mux with a quiet logger and optional extra configuration.
-func newMux(configure func(*rest.Config)) *rest.Mux {
-	return rest.New(rest.Options{Config: func(c *rest.Config) {
-		c.Logger = quiet()
-		if configure != nil {
-			configure(c)
-		}
-	}})
+// serveHTTP runs a request through the fasthttp server boundary, where the
+// configured request body limit is enforced.
+func serveHTTP(t *testing.T, mux *rest.Mux, method, target, contentType string, body []byte) reply {
+	t.Helper()
+
+	engine := NewEngine()
+	mux.Handle(engine)
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	served := make(chan error, 1)
+	go func() { served <- engine.server().Serve(listener) }()
+	defer func() {
+		_ = engine.server().ShutdownWithContext(context.Background())
+		<-served
+	}()
+
+	request := fasthttp.AcquireRequest()
+	defer fasthttp.ReleaseRequest(request)
+	request.Header.SetMethod(method)
+	request.SetRequestURI("http://" + listener.Addr().String() + target)
+	if contentType != "" {
+		request.Header.SetContentType(contentType)
+	}
+	if body != nil {
+		request.SetBody(body)
+	}
+
+	response := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseResponse(response)
+	if err := fasthttp.Do(request, response); err != nil {
+		t.Fatal(err)
+	}
+
+	header := make(http.Header)
+	response.Header.VisitAll(func(key, value []byte) {
+		header.Add(string(key), string(value))
+	})
+
+	return reply{status: response.StatusCode(), body: string(response.Body()), header: header}
+}
+
+// newMux builds a Mux with a quiet logger and optional extra options.
+func newMux(configure func(*rest.Options)) *rest.Mux {
+	opts := rest.Options{Logger: quiet()}
+	if configure != nil {
+		configure(&opts)
+	}
+
+	return rest.New(opts)
 }
 
 func TestRoutingAndParams(t *testing.T) {
@@ -145,9 +190,7 @@ func TestQueryAndHeaders(t *testing.T) {
 	request.Header.Set("X-Token", "abc")
 
 	engine := NewEngine()
-	if err := mux.Handle(engine); err != nil {
-		t.Fatal(err)
-	}
+	mux.Handle(engine)
 
 	var ctx fasthttp.RequestCtx
 	ctx.Init(request, nil, nil)
@@ -178,8 +221,8 @@ func TestFormParsing(t *testing.T) {
 }
 
 func TestFileFromFSIsUnsupported(t *testing.T) {
-	mux := newMux(func(c *rest.Config) {
-		c.Files = fstest.MapFS{"hello.txt": &fstest.MapFile{Data: []byte("hello")}}
+	mux := newMux(func(o *rest.Options) {
+		o.Files = fstest.MapFS{"hello.txt": &fstest.MapFile{Data: []byte("hello")}}
 	})
 	mux.Get("/", func(c *rest.Context) error { return c.File("hello.txt") })
 
@@ -190,7 +233,7 @@ func TestFileFromFSIsUnsupported(t *testing.T) {
 }
 
 func TestFormBodyLimit(t *testing.T) {
-	mux := newMux(func(c *rest.Config) { c.MaxBodyBytes = 4 })
+	mux := newMux(func(o *rest.Options) { o.Config = func(c *rest.Config) { c.MaxBodyBytes = 4 } })
 	mux.Post("/", func(c *rest.Context) error {
 		var input struct {
 			Name string `form:"name"`
@@ -210,7 +253,7 @@ func TestFormBodyLimit(t *testing.T) {
 		{"multipart", "multipart/form-data; boundary=luna", []byte("--luna\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nLuna\r\n--luna--\r\n")},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			got := dispatch(t, mux, "POST", "/", test.contentType, test.body)
+			got := serveHTTP(t, mux, "POST", "/", test.contentType, test.body)
 			if got.status != http.StatusRequestEntityTooLarge {
 				t.Fatalf("form limit: %d %q", got.status, got.body)
 			}
@@ -219,11 +262,9 @@ func TestFormBodyLimit(t *testing.T) {
 }
 
 func TestMuxConfiguresFastServerBodyLimit(t *testing.T) {
-	mux := newMux(func(c *rest.Config) { c.MaxBodyBytes = 1234 })
+	mux := newMux(func(o *rest.Options) { o.Config = func(c *rest.Config) { c.MaxBodyBytes = 1234 } })
 	engine := NewEngine()
-	if err := mux.Handle(engine); err != nil {
-		t.Fatal(err)
-	}
+	mux.Handle(engine)
 
 	if got := engine.server().MaxRequestBodySize; got != 1234 {
 		t.Fatalf("server body limit: %d", got)

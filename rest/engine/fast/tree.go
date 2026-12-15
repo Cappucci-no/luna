@@ -50,9 +50,11 @@ type routeEntry struct {
 }
 
 // tree is the route index. Routes with a host live in their own hostIndex and
-// are tried before the host-agnostic index, as in http.ServeMux.
+// are tried before the host-agnostic index, as in http.ServeMux. Both maps stay
+// nil for an application without host-scoped routes.
 type tree struct {
 	hosts map[string]*hostIndex
+	any   *hostIndex
 }
 
 // hostIndex holds every route for one host scope. Conflicts are checked across
@@ -71,7 +73,11 @@ type methodIndex struct {
 }
 
 func newTree() *tree {
-	return &tree{hosts: map[string]*hostIndex{}}
+	return &tree{}
+}
+
+func newHostIndex() *hostIndex {
+	return &hostIndex{methods: make(map[string]*methodIndex)}
 }
 
 // add compiles and registers one route. Invalid and conflicting patterns panic,
@@ -100,10 +106,21 @@ func (t *tree) add(host, method, path string, ep engine.Endpoint) {
 		key:      bucketKey(staticPrefix(segments)),
 	}
 
-	scope := t.hosts[host]
-	if scope == nil {
-		scope = &hostIndex{methods: map[string]*methodIndex{}}
-		t.hosts[host] = scope
+	var scope *hostIndex
+	if host == "" {
+		if t.any == nil {
+			t.any = newHostIndex()
+		}
+		scope = t.any
+	} else {
+		if t.hosts == nil {
+			t.hosts = make(map[string]*hostIndex)
+		}
+		scope = t.hosts[host]
+		if scope == nil {
+			scope = newHostIndex()
+			t.hosts[host] = scope
+		}
 	}
 
 	for _, existing := range scope.routes {
@@ -130,7 +147,7 @@ func (t *tree) add(host, method, path string, ep engine.Endpoint) {
 // path matches but the method does not.
 func (t *tree) route(host, method, path string) route {
 	if entry, params, ok := t.match(host, method, path); ok {
-		return route{ep: entry.ep, params: params, matched: true}
+		return route{ep: entry.ep, params: params}
 	}
 
 	// Like ServeMux, a path without a trailing slash redirects when adding one
@@ -148,16 +165,16 @@ func (t *tree) route(host, method, path string) route {
 // match finds a route for host, method and path, trying a host-specific index
 // before falling back to the host-agnostic one.
 func (t *tree) match(host, method, path string) (*routeEntry, []param, bool) {
-	if scope := t.hosts[host]; scope != nil {
-		if entry, params, ok := scope.lookup(method, path); ok {
-			return entry, params, true
-		}
-	}
 	if host != "" {
-		if scope := t.hosts[""]; scope != nil {
+		if scope := t.hosts[host]; scope != nil {
 			if entry, params, ok := scope.lookup(method, path); ok {
 				return entry, params, true
 			}
+		}
+	}
+	if t.any != nil {
+		if entry, params, ok := t.any.lookup(method, path); ok {
+			return entry, params, true
 		}
 	}
 
@@ -321,13 +338,13 @@ func (t *tree) allowedMethods(host, path string) []string {
 }
 
 func (t *tree) collectAllowed(host, path string, set map[string]bool) {
-	if scope := t.hosts[host]; scope != nil {
-		scope.collectAllowed(path, set)
-	}
 	if host != "" {
-		if scope := t.hosts[""]; scope != nil {
+		if scope := t.hosts[host]; scope != nil {
 			scope.collectAllowed(path, set)
 		}
+	}
+	if t.any != nil {
+		t.any.collectAllowed(path, set)
 	}
 }
 

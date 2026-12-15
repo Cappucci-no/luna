@@ -15,14 +15,14 @@ import (
 	"github.com/Cappucci-no/luna/rest/engine/native"
 )
 
-// newMux builds a Mux with a quiet logger and optional extra configuration.
-func newMux(configure func(*rest.Config)) *rest.Mux {
-	return rest.New(rest.Options{Config: func(c *rest.Config) {
-		c.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
-		if configure != nil {
-			configure(c)
-		}
-	}})
+// newMux builds a Mux with a quiet logger and optional extra options.
+func newMux(configure func(*rest.Options)) *rest.Mux {
+	opts := rest.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	if configure != nil {
+		configure(&opts)
+	}
+
+	return rest.New(opts)
 }
 
 // serve runs one request through the standard engine.
@@ -30,9 +30,7 @@ func serve(t *testing.T, mux *rest.Mux, method, target, contentType, body string
 	t.Helper()
 
 	engine := native.NewStandard()
-	if err := mux.Handle(engine); err != nil {
-		t.Fatal(err)
-	}
+	mux.Handle(engine)
 
 	request := httptest.NewRequest(method, target, strings.NewReader(body))
 	if contentType != "" {
@@ -51,7 +49,7 @@ func TestFileServesFromConfiguredFS(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	mux := newMux(func(c *rest.Config) { c.Files = os.DirFS(dir) })
+	mux := newMux(func(o *rest.Options) { o.Files = os.DirFS(dir) })
 	mux.Get("/", func(c *rest.Context) error { return c.File("hello.txt") })
 
 	response := serve(t, mux, "GET", "/", "", "")
@@ -64,9 +62,7 @@ func TestFileServesFromConfiguredFS(t *testing.T) {
 	recorder := httptest.NewRecorder()
 
 	engine := native.NewStandard()
-	if err := mux.Handle(engine); err != nil {
-		t.Fatal(err)
-	}
+	mux.Handle(engine)
 	engine.ServeHTTP(recorder, request)
 	if recorder.Code != http.StatusPartialContent || recorder.Body.String() != "he" {
 		t.Fatalf("range: %d %q", recorder.Code, recorder.Body.String())
@@ -80,7 +76,7 @@ func TestFileRejectsCommittedReply(t *testing.T) {
 	}
 
 	var fileErr error
-	mux := newMux(func(c *rest.Config) { c.Files = os.DirFS(dir) })
+	mux := newMux(func(o *rest.Options) { o.Files = os.DirFS(dir) })
 	mux.Get("/", func(c *rest.Context) error {
 		c.WriteHeader(http.StatusAccepted)
 		fileErr = c.File("hello.txt")
@@ -117,9 +113,7 @@ func TestFlushReachesWriter(t *testing.T) {
 	mux.Get("/", func(c *rest.Context) error { return c.Flush() })
 
 	engine := native.NewStandard()
-	if err := mux.Handle(engine); err != nil {
-		t.Fatal(err)
-	}
+	mux.Handle(engine)
 
 	recorder := httptest.NewRecorder()
 	engine.ServeHTTP(recorder, httptest.NewRequest("GET", "/", nil))

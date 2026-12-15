@@ -23,9 +23,7 @@ func dispatchHost(t *testing.T, mux *rest.Mux, method, host, target string) repl
 	t.Helper()
 
 	engine := NewEngine()
-	if err := mux.Handle(engine); err != nil {
-		t.Fatal(err)
-	}
+	mux.Handle(engine)
 
 	request := fasthttp.AcquireRequest()
 	defer fasthttp.ReleaseRequest(request)
@@ -269,7 +267,7 @@ func TestConflictsPanicLikeServeMux(t *testing.T) {
 					t.Fatal("expected conflict panic")
 				}
 			}()
-			_ = mux.Handle(NewEngine())
+			mux.Handle(NewEngine())
 		})
 	}
 }
@@ -295,9 +293,7 @@ func TestAllowedRegistrationCombinations(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			mux := newMux(nil)
 			test.build(mux)
-			if err := mux.Handle(NewEngine()); err != nil {
-				t.Fatal(err)
-			}
+			mux.Handle(NewEngine())
 		})
 	}
 }
@@ -325,7 +321,7 @@ func TestInvalidPatternsPanicLikeServeMux(t *testing.T) {
 					t.Fatalf("panic: %v", recovered)
 				}
 			}()
-			_ = mux.Handle(NewEngine())
+			mux.Handle(NewEngine())
 		})
 	}
 }
@@ -347,9 +343,7 @@ func TestInvalidMethodAndHostPanicLikeServeMux(t *testing.T) {
 					t.Fatalf("panic: %v", recovered)
 				}
 			}()
-			if err := mux.Handle(NewEngine()); err != nil {
-				t.Fatal(err)
-			}
+			mux.Handle(NewEngine())
 		})
 	}
 }

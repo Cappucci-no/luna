@@ -16,9 +16,9 @@ import (
 )
 
 func applicationOptions() Options {
-	return Options{REST: rest.Options{Config: func(c *rest.Config) {
-		c.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
-	}}}
+	return Options{REST: rest.Options{
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}}
 }
 
 // serve runs one request through the app's engine, which is Standard by default.
@@ -81,7 +81,6 @@ func TestAppUsesCopiedRESTConfig(t *testing.T) {
 	options := applicationOptions()
 	options.REST.Config = func(c *rest.Config) {
 		*c = config
-		c.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	app := New(options)
 	config.MaxBodyBytes = 0
@@ -116,20 +115,19 @@ type recordingEngine struct {
 	patterns []rest.Pattern
 }
 
-func (e *recordingEngine) Handle(pattern rest.Pattern, _ rest.Endpoint) error {
+func (e *recordingEngine) Handle(pattern rest.Pattern, _ rest.Endpoint) {
 	e.patterns = append(e.patterns, pattern)
-
-	return nil
 }
 
 func (e *recordingEngine) Serve(net.Listener) error       { return nil }
 func (e *recordingEngine) Shutdown(context.Context) error { return nil }
+func (e *recordingEngine) Close() error                   { return nil }
 
-func TestAppSelectsEngineThroughRESTFactory(t *testing.T) {
+func TestAppSelectsRESTEngine(t *testing.T) {
 	engine := &recordingEngine{}
 	opts := applicationOptions()
-	// The factory only builds the engine; the Mux registers the routes on it.
-	opts.REST.Factory = func() (rest.Engine, error) { return engine, nil }
+	// The builder only creates the engine; the Mux registers the routes on it.
+	opts.REST.Engine = func() (rest.Engine, error) { return engine, nil }
 	app := New(opts)
 	app.Get("/health", func(c *rest.Context) error { return c.Text("healthy") })
 
@@ -145,7 +143,7 @@ func TestAppSelectsEngineThroughRESTFactory(t *testing.T) {
 		t.Fatalf("registered patterns: %+v", engine.patterns)
 	}
 
-	// The factory runs once; later lookups reuse the built engine.
+	// The builder runs once; later lookups reuse the built engine.
 	if again, _ := app.Mux.Engine(); again != engine {
 		t.Fatalf("engine rebuilt: %T", again)
 	}

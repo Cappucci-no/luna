@@ -12,9 +12,8 @@ import (
 // engine's RequestReader and parses the query lazily on first use. Do not copy it
 // or retain it after the handler returns.
 type Request struct {
-	reader RequestReader
-
-	cfg Config
+	reader   RequestReader
+	services *Services
 
 	query      url.Values
 	queryState inputState
@@ -53,44 +52,11 @@ func (r *Request) Header(name string) string { return r.reader.Header(name) }
 // HeaderValues returns every value of a request header.
 func (r *Request) HeaderValues(name string) []string { return r.reader.HeaderValues(name) }
 
-// Body returns the request body for reading. When Config.MaxBodyBytes is
-// positive, reads beyond it fail with *http.MaxBytesError, which the binder maps
-// to 413.
+// Body returns the request body for reading. An engine implementing BodyLimiter
+// applies Config.MaxBodyBytes at its request boundary; this view does not wrap
+// the reader again.
 func (r *Request) Body() io.Reader {
-	body := r.reader.Body()
-	if r.cfg.MaxBodyBytes <= 0 {
-		return body
-	}
-
-	return &maxBytesReader{reader: body, limit: r.cfg.MaxBodyBytes}
-}
-
-// maxBytesReader fails reads past limit with *http.MaxBytesError, matching
-// net/http's error type. It allows one byte past the limit so a body of exactly
-// limit bytes still reads cleanly.
-type maxBytesReader struct {
-	reader io.Reader
-	limit  int64
-	read   int64
-}
-
-func (r *maxBytesReader) Read(p []byte) (int, error) {
-	if r.read > r.limit {
-		return 0, &http.MaxBytesError{Limit: r.limit}
-	}
-
-	if room := r.limit - r.read + 1; int64(len(p)) > room {
-		p = p[:room]
-	}
-
-	n, err := r.reader.Read(p)
-	r.read += int64(n)
-
-	if r.read > r.limit {
-		return n, &http.MaxBytesError{Limit: r.limit}
-	}
-
-	return n, err
+	return r.reader.Body()
 }
 
 // QueryValues returns the parsed query string, reporting malformed encoding. The
@@ -138,8 +104,8 @@ func (r *Request) cookies() []*http.Cookie {
 // ClientIP returns the client address, using the configured resolver when set.
 func (r *Request) ClientIP() string {
 	remote := r.reader.RemoteAddr()
-	if r.cfg.IPResolver != nil {
-		return r.cfg.IPResolver(remote)
+	if r.services.settings.ipResolver != nil {
+		return r.services.settings.ipResolver(remote)
 	}
 
 	host, _, err := net.SplitHostPort(remote)

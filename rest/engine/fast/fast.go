@@ -16,10 +16,10 @@
 package fast
 
 import (
-	"context"
 	"html"
 	"net"
 	"strings"
+	"sync"
 
 	"github.com/valyala/fasthttp"
 
@@ -32,12 +32,15 @@ type Engine struct {
 	srv  *fasthttp.Server
 
 	maxBodyBytes int64
+
+	mu        sync.Mutex
+	listeners map[*trackedListener]struct{}
+	conns     map[net.Conn]struct{}
 }
 
 // SetMaxBodyBytes implements engine.BodyLimiter. The limit is placed on the
 // fasthttp server so oversized bodies are rejected while reading, before they
-// reach a handler; ParseForm enforces the same limit for requests dispatched
-// directly. Zero disables the framework limit.
+// reach a handler. Zero disables the framework limit.
 func (e *Engine) SetMaxBodyBytes(limit int64) {
 	e.maxBodyBytes = limit
 }
@@ -51,37 +54,17 @@ func New() (engine.Engine, error) {
 // NewEngine builds the concrete fasthttp engine, for tests and for callers that
 // need its route index directly.
 func NewEngine() *Engine {
-	return &Engine{tree: newTree()}
+	return &Engine{
+		tree:      newTree(),
+		listeners: make(map[*trackedListener]struct{}),
+		conns:     make(map[net.Conn]struct{}),
+	}
 }
 
 // Handle registers ep for pattern. It panics on an invalid or conflicting
 // pattern, the way http.ServeMux.Handle does.
-func (e *Engine) Handle(pattern engine.Pattern, ep engine.Endpoint) error {
+func (e *Engine) Handle(pattern engine.Pattern, ep engine.Endpoint) {
 	e.tree.add(pattern.Host, pattern.Method, pattern.Path, ep)
-
-	return nil
-}
-
-// Serve runs the engine on listener.
-func (e *Engine) Serve(listener net.Listener) error {
-	return e.server().Serve(listener)
-}
-
-// Shutdown drains active requests.
-func (e *Engine) Shutdown(ctx context.Context) error {
-	return e.server().ShutdownWithContext(ctx)
-}
-
-// server returns the fasthttp server, creating it on first use.
-func (e *Engine) server() *fasthttp.Server {
-	if e.srv == nil {
-		e.srv = &fasthttp.Server{Handler: e.dispatch}
-		if e.maxBodyBytes > 0 {
-			e.srv.MaxRequestBodySize = int(min(e.maxBodyBytes, int64(^uint(0)>>1)))
-		}
-	}
-
-	return e.srv
 }
 
 // dispatch matches one request and runs its Endpoint, or writes the engine's own
@@ -90,10 +73,15 @@ func (e *Engine) server() *fasthttp.Server {
 func (e *Engine) dispatch(ctx *fasthttp.RequestCtx) {
 	path := string(ctx.URI().Path())
 	method := string(ctx.Method())
-	result := e.tree.route(hostOnly(string(ctx.Host())), method, path)
 
-	if result.matched {
-		result.ep(writer{ctx: ctx}, reader{ctx: ctx, params: result.params})
+	host := ""
+	if len(e.tree.hosts) != 0 {
+		host = hostOnly(string(ctx.Host()))
+	}
+
+	result := e.tree.route(host, method, path)
+	if result.ep != nil {
+		result.ep(writer{ctx: ctx}, reader{ctx: ctx, params: result.params, method: method, path: path})
 		return
 	}
 
@@ -149,7 +137,6 @@ type route struct {
 	params   []param
 	allowed  []string
 	redirect string
-	matched  bool
 }
 
 // param is one captured path parameter.

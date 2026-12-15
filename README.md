@@ -46,8 +46,9 @@ c.Req.Validate[CreateUser]()
 
 `Request` is the REST core's view over the engine's `RequestReader` (`rest/engine`):
 it does not embed `*http.Request` and exposes no `URL`, `Pattern`, or native request
-value. `Body()` returns an `io.Reader`; when `Config.MaxBodyBytes` is positive, reads
-past the limit fail with `*http.MaxBytesError`, which binding maps to 413. Anything an
+value. `Body()` returns an `io.Reader`; when the engine applies a positive
+`Config.MaxBodyBytes` at its request boundary, reads past the limit fail and binding
+maps that failure to 413. Anything an
 engine offers beyond this surface is reached through an optional capability (see
 Engine capabilities), never through a native request accessor.
 
@@ -121,7 +122,7 @@ after a response is committed are logged only.
 ## Routing
 
 ```go
-app := luna.New() // embeds *rest.Mux
+app := luna.New(luna.Options{}) // embeds *rest.Mux
 
 app.Prefix("/api").Middleware(auth).Group(func(api *rest.Router) {
 	api.Get("/users/{id}", showUser).Name("users.show")
@@ -135,6 +136,7 @@ Patterns follow `http.ServeMux`: `/{$}` matches only the root, `/docs/` matches 
 - `Router.Middleware` returns an independent scope; only routes registered through it receive those middleware. Discarding the return value registers nothing.
 - `Route.Middleware` adds middleware to a single route.
 - Derived scopes share the route table and keep their own `Prefix`, `Host`, and `Name` attributes.
+- Register routes before the first `Engine()` call (or before serving); registering after the route set is frozen panics.
 
 `Router` also provides `Handle`/`HandleFunc` for standard `http.Handler` values; the serving engine must implement `HandlerRunner`.
 
@@ -172,11 +174,12 @@ binding takes a struct with explicit source tags and supports strings, bools,
 integers, floats, pointers, slices, and `encoding.TextUnmarshaler`. Missing fields
 keep their value.
 
-`MaxBodyBytes` applies to every bound body: JSON and XML read through `Request.Body()`,
-while form and multipart parsing goes through the engine's `FormParser`, which receives
-both the body limit and `MultipartMemory`. An engine that does not implement
-`FormParser` reports `rest.ErrNotSupported` (500 through the default error handler),
-not a client-facing 415.
+`MaxBodyBytes` is applied once by an engine implementing `BodyLimiter` at its request
+boundary; JSON and XML read through that bounded `Request.Body()`. Form and multipart
+parsing goes through the engine's `FormParser`, which receives only `MultipartMemory`
+and reuses the already bounded body. An engine that does not implement `FormParser`
+reports `rest.ErrNotSupported` (500 through the default error handler), not a
+client-facing 415.
 
 Framework mapping: malformed input is 400, oversized bodies 413, read timeouts 408, and an unsupported `Content-Type` 415. Unsupported binding targets are programming errors and surface as 500.
 
@@ -206,14 +209,17 @@ handler. `Bind[T]()`/`BindInto` remain available when validation is not wanted.
 
 ```go
 app := luna.New(luna.Options{
+	Config: func(c *luna.Config) {
+		c.Addr = ":9090"
+	},
 	REST: rest.Options{
+		Engine: fast.New,
 		Config: func(c *rest.Config) {
 			c.MaxBodyBytes = 8 << 20
-			c.Renderer = renderer
-			c.Logger = logger
 		},
+		Renderer: renderer,
+		Logger:   logger,
 	},
-	Configure: func(c *luna.ApplicationConfig) { c.Addr = ":9090" },
 })
 ```
 
@@ -225,19 +231,21 @@ type Config struct {
 }
 ```
 
-`Config` receives `DefaultConfig()` and may set explicit zero values. A zero `MaxBodyBytes` disables the limit; a positive value limits every request body, including form and multipart uploads, and `MultipartMemory` is the in-memory threshold for multipart files. `Renderer` is required before `Render`. A nil `Logger` falls back to `slog.Default`. `Files` selects the `fs.FS` used by `File`/`Download`; otherwise the OS path is used. `Options.Factory` selects the engine (see Engine).
+`Config` receives `DefaultConfig()` and may set explicit zero values. A zero `MaxBodyBytes` disables the limit; a positive value limits every request body, including form and multipart uploads, and `MultipartMemory` is the in-memory threshold for multipart files.
+
+Runtime dependencies live directly on `rest.Options`: `IPResolver` maps a remote address to a client address, `Files` selects the `fs.FS` used by `File`/`Download` (otherwise the OS path is used), `Renderer` is required before `Render`, and a nil `Logger` falls back to `slog.Default`. `Options.Engine` selects the engine (see Engine).
 
 ## Server lifecycle
 
 ```go
 app := luna.New(luna.Options{
-	Configure: func(c *luna.ApplicationConfig) { c.Addr = ":9090" },
+	Config: func(c *luna.Config) { c.Addr = ":9090" },
 })
 app.Get("/health", health)
 return app.Run()
 ```
 
-`Run` listens and handles SIGINT/SIGTERM. `Serve(ctx, listener)` serves an existing listener and drains on context cancellation. `Shutdown(ctx)` performs one shared graceful drain; `Close` stops immediately. Construction performs no I/O.
+`Run` listens and handles SIGINT/SIGTERM. `Serve(ctx, listener)` serves an existing listener and drains on context cancellation. `Shutdown(ctx)` performs one shared graceful drain; `Close` stops immediately by closing the engine's listeners and connections without waiting for active handlers. Construction performs no I/O.
 
 ## Engine
 
@@ -325,26 +333,27 @@ same one line shown under Engine below.
 package engine
 
 type Engine interface {
-	Handle(pattern Pattern, ep Endpoint) error
+	Handle(pattern Pattern, ep Endpoint)
 	Serve(listener net.Listener) error
 	Shutdown(ctx context.Context) error
+	Close() error
 }
 
 type Endpoint func(w ResponseWriter, r RequestReader)
 ```
 
-`Options.Factory` is a plain callback, shaped like the other options: it builds the
+`Options.Engine` is a plain callback, shaped like the other options: it builds the
 engine, and the Mux registers the routes on it, so an engine constructor takes no
 arguments and a package's `New` drops straight into the field:
 
 ```go
 app := luna.New(luna.Options{
-	REST: rest.Options{Factory: fast.New}, // native.New is the default
+	REST: rest.Options{Engine: fast.New}, // native.New is the default
 })
 ```
 
-The Mux calls the factory once, on the first `Engine()` request, then hands every
-registered route to `Handle`. A Mux without a factory reports `rest.ErrNoEngine`;
+The Mux calls the engine builder once, on the first `Engine()` request, then hands
+every registered route to `Handle`. A Mux without an engine builder reports `rest.ErrNoEngine`;
 `luna.New` fills in `native.New`, so an application gets the standard engine
 without configuring anything.
 
@@ -360,7 +369,7 @@ reader or response writer it was handed, never a native accessor in the public A
 | `HandlerRunner` | `WrapHandler` | yes           | no               | `ErrNotSupported` |
 | `Flusher`       | `c.Flush`     | yes           | no               | `ErrNotSupported` |
 | `FormParser`    | form binding  | yes           | yes              | `ErrNotSupported` |
-| `BodyLimiter`   | `Config.MaxBodyBytes` | yes  | yes (server pre-read) | per-request limit still enforced |
+| `BodyLimiter`   | `Config.MaxBodyBytes` | yes  | yes (server pre-read) | limit not applied |
 
 A capability implementation owns its native handling — ranges, conditional
 requests and HEAD for files, status and size tracking for wrapped handlers — while

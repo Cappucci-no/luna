@@ -20,15 +20,14 @@ type stubEngine struct {
 	endpoint engine.Endpoint
 }
 
-func (e *stubEngine) Handle(pattern engine.Pattern, endpoint engine.Endpoint) error {
+func (e *stubEngine) Handle(pattern engine.Pattern, endpoint engine.Endpoint) {
 	e.patterns = append(e.patterns, pattern)
 	e.endpoint = endpoint
-
-	return nil
 }
 
 func (e *stubEngine) Serve(net.Listener) error       { return nil }
 func (e *stubEngine) Shutdown(context.Context) error { return nil }
+func (e *stubEngine) Close() error                   { return nil }
 
 // bareReader is an engine.RequestReader with no optional capability.
 type bareReader struct {
@@ -73,7 +72,7 @@ func stubMux(t *testing.T, handler rest.Handler) *stubEngine {
 	t.Helper()
 
 	stub := &stubEngine{}
-	mux := newMux(rest.Options{Factory: func() (engine.Engine, error) { return stub, nil }})
+	mux := newMux(rest.Options{Engine: func() (engine.Engine, error) { return stub, nil }})
 	mux.Get("/", handler)
 
 	if _, err := mux.Engine(); err != nil {
@@ -112,10 +111,10 @@ func TestEngineIsRequired(t *testing.T) {
 	}
 }
 
-func TestFactoryRunsOnce(t *testing.T) {
+func TestEngineRunsOnce(t *testing.T) {
 	calls := 0
 	stub := &stubEngine{}
-	mux := newMux(rest.Options{Factory: func() (engine.Engine, error) {
+	mux := newMux(rest.Options{Engine: func() (engine.Engine, error) {
 		calls++
 
 		return stub, nil

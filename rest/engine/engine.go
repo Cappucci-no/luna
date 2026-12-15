@@ -19,12 +19,15 @@ type Endpoint func(w ResponseWriter, r RequestReader)
 // build time and dispatches at serve time on its own shortest path. Each Engine
 // owns its routing and parameter storage; the REST core never sees either.
 type Engine interface {
-	// Handle registers ep for pattern. It runs once per route before serving.
-	Handle(pattern Pattern, ep Endpoint) error
+	// Handle registers ep for pattern. It runs once per route before serving and
+	// panics on an invalid or conflicting pattern, matching http.ServeMux.Handle.
+	Handle(pattern Pattern, ep Endpoint)
 	// Serve listens on listener and dispatches until the server closes.
 	Serve(listener net.Listener) error
 	// Shutdown drains active requests.
 	Shutdown(ctx context.Context) error
+	// Close stops immediately, closing listeners and active connections.
+	Close() error
 }
 
 // Pattern identifies one route registration: an optional method, an optional

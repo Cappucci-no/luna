@@ -13,9 +13,7 @@ import (
 
 func TestHandlerPanicReturns500AndLogsStack(t *testing.T) {
 	var logs bytes.Buffer
-	mux := rest.New(rest.Options{Config: func(c *rest.Config) {
-		c.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
-	}})
+	mux := rest.New(rest.Options{Logger: slog.New(slog.NewJSONHandler(&logs, nil))})
 	mux.Get("/", func(c *rest.Context) error {
 		panic("boom")
 	})
@@ -35,9 +33,7 @@ func TestHandlerPanicReturns500AndLogsStack(t *testing.T) {
 
 func TestPanicAfterCommitKeepsCommittedResponse(t *testing.T) {
 	var logs bytes.Buffer
-	mux := rest.New(rest.Options{Config: func(c *rest.Config) {
-		c.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
-	}})
+	mux := rest.New(rest.Options{Logger: slog.New(slog.NewJSONHandler(&logs, nil))})
 	mux.Get("/", func(c *rest.Context) error {
 		c.WriteHeader(http.StatusAccepted)
 		panic("late boom")

@@ -19,6 +19,7 @@ type (
 	table struct {
 		mux    *Mux
 		routes []*Route
+		sealed bool
 	}
 
 	// scope holds the attributes inherited by new routes.
@@ -100,6 +101,10 @@ func (r *Router) Group(f func(*Router)) {
 // Method registers a route for method and pattern. An empty method matches every
 // method.
 func (r *Router) Method(method, pattern string, handler Handler) *Route {
+	if r.table.sealed {
+		panic("rest: routes must be registered before the engine is built")
+	}
+
 	route := &Route{
 		pattern: Pattern{Method: method, Host: r.scope.host, Path: r.scope.prefix + pattern},
 		names:   r.scope.names,

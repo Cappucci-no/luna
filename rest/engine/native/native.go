@@ -47,7 +47,7 @@ func (s *Standard) SetMaxBodyBytes(limit int64) {
 }
 
 // Handle registers ep for pattern on the underlying ServeMux.
-func (s *Standard) Handle(pattern engine.Pattern, ep engine.Endpoint) error {
+func (s *Standard) Handle(pattern engine.Pattern, ep engine.Endpoint) {
 	name := pattern.Host + pattern.Path
 	if pattern.Method != "" {
 		name = pattern.Method + " " + name
@@ -59,10 +59,8 @@ func (s *Standard) Handle(pattern engine.Pattern, ep engine.Endpoint) error {
 			r.Body = http.MaxBytesReader(w, r.Body, limit)
 		}
 
-		ep(writer{raw: w, request: r}, reader{request: r, raw: w})
+		ep(writer{raw: w, request: r}, reader{request: r})
 	}))
-
-	return nil
 }
 
 // Serve runs the engine on listener.
@@ -80,6 +78,11 @@ func (s *Standard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
 
+// Close immediately closes the underlying server's listeners and connections.
+func (s *Standard) Close() error {
+	return s.httpServer().Close()
+}
+
 // httpServer returns the http.Server, creating it on first use.
 func (s *Standard) httpServer() *http.Server {
 	if s.server == nil {
@@ -93,7 +96,6 @@ func (s *Standard) httpServer() *http.Server {
 // ServeMux filled with PathValue.
 type reader struct {
 	request *http.Request
-	raw     http.ResponseWriter
 }
 
 func (r reader) Context() context.Context { return r.request.Context() }
@@ -118,19 +120,14 @@ func (r reader) Scheme() string {
 }
 
 // ParseForm implements engine.FormParser through net/http, keeping its multipart
-// handling including temporary-file cleanup on request release. maxBytes wraps
-// the body before any parsing, so an oversized form fails with *http.MaxBytesError
-// (413 through the binder); maxMemory is the multipart in-memory threshold.
-// ParseForm runs first so a malformed url-encoded body surfaces:
-// ParseMultipartForm reports ErrNotMultipart for those bodies and would otherwise
-// hide the parse error. A url-encoded body reports ErrNotMultipart from
-// ParseMultipartForm; the parsed PostForm still feeds the binding, so that case
-// is not an error.
-func (r reader) ParseForm(maxBytes, maxMemory int64) (engine.Form, error) {
-	if maxBytes > 0 {
-		r.request.Body = http.MaxBytesReader(r.raw, r.request.Body, maxBytes)
-	}
-
+// handling including temporary-file cleanup on request release. The request body
+// was already bounded by the engine's MaxBytesReader, so parsing does not apply
+// the limit again; maxMemory is the multipart in-memory threshold. ParseForm runs
+// first so a malformed url-encoded body surfaces: ParseMultipartForm reports
+// ErrNotMultipart for those bodies and would otherwise hide the parse error. A
+// url-encoded body reports ErrNotMultipart from ParseMultipartForm; the parsed
+// PostForm still feeds the binding, so that case is not an error.
+func (r reader) ParseForm(maxMemory int64) (engine.Form, error) {
 	if err := r.request.ParseForm(); err != nil {
 		return engine.Form{}, err
 	}

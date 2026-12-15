@@ -42,16 +42,17 @@ type Form struct {
 
 // FormParser is an optional capability: an engine parses forms, since form and
 // multipart parsing depend on the engine's body representation. The core passes
-// the configured body limit and multipart memory threshold; the engine enforces
-// maxBytes while reading the body and maxMemory when buffering uploaded files.
-// A missing implementation reports ErrNotSupported through the core.
+// only maxMemory, the multipart in-memory threshold. The body limit is already
+// owned by the engine's request boundary through BodyLimiter, so parsing never
+// applies it a second time. A missing implementation reports ErrNotSupported
+// through the core.
 type FormParser interface {
-	ParseForm(maxBytes, maxMemory int64) (Form, error)
+	ParseForm(maxMemory int64) (Form, error)
 }
 
 // BodyLimiter is an optional engine capability. The core supplies the configured
-// request body limit before serving so engines that buffer entire request bodies
-// can enforce the limit while reading, before the body reaches a handler. Zero
+// request body limit once, before routes are registered and served. The engine
+// enforces it at its request boundary; the core never wraps the body again. Zero
 // disables the limit.
 type BodyLimiter interface {
 	SetMaxBodyBytes(limit int64)

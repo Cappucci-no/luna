@@ -15,7 +15,7 @@ import (
 
 func main() {
 	app := luna.New(luna.Options{
-		REST: rest.Options{Factory: fast.New},
+		REST: rest.Options{Engine: fast.New},
 	})
 
 	app.Get("/health", func(c *rest.Context) error { return c.Text("ok") })

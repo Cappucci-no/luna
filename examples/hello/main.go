@@ -46,7 +46,7 @@ type user struct {
 }
 
 func main() {
-	app := luna.New()
+	app := luna.New(luna.Options{})
 	users := map[string]user{}
 
 	// A liveness probe that returns plain text.

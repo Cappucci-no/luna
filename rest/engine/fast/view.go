@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"net/url"
 
 	"github.com/valyala/fasthttp"
@@ -20,13 +19,15 @@ import (
 type reader struct {
 	ctx    *fasthttp.RequestCtx
 	params []param
+	method string
+	path   string
 }
 
 // Context returns the request context. *fasthttp.RequestCtx implements
 // context.Context, so no extra allocation is needed.
 func (r reader) Context() context.Context { return r.ctx }
-func (r reader) Method() string           { return string(r.ctx.Method()) }
-func (r reader) Path() string             { return string(r.ctx.URI().Path()) }
+func (r reader) Method() string           { return r.method }
+func (r reader) Path() string             { return r.path }
 func (r reader) Host() string             { return string(r.ctx.Host()) }
 func (r reader) RawQuery() string         { return string(r.ctx.URI().QueryString()) }
 func (r reader) RemoteAddr() string       { return r.ctx.RemoteAddr().String() }
@@ -65,16 +66,10 @@ func (r reader) Scheme() string {
 }
 
 // ParseForm implements engine.FormParser. fasthttp owns its multipart memory
-// budget, so maxMemory only applies to engines built on net/http. maxBytes is
-// checked against the buffered request body before any parsing, since fasthttp
-// has already read it; an oversized body reports *http.MaxBytesError (413
-// through the binder). A urlencoded body reports ErrNoMultipartForm; PostArgs
-// still feeds the binding.
-func (r reader) ParseForm(maxBytes, _ int64) (engine.Form, error) {
-	if maxBytes > 0 && int64(len(r.ctx.Request.Body())) > maxBytes {
-		return engine.Form{}, &http.MaxBytesError{Limit: maxBytes}
-	}
-
+// budget and the server boundary enforces the body limit, so maxMemory is unused
+// here. A urlencoded body reports ErrNoMultipartForm; PostArgs still feeds the
+// binding.
+func (r reader) ParseForm(_ int64) (engine.Form, error) {
 	form, err := r.ctx.MultipartForm()
 	if err != nil && !errors.Is(err, fasthttp.ErrNoMultipartForm) {
 		return engine.Form{}, err
@@ -113,7 +108,7 @@ func (w writer) ServeFile(c *rest.Context, name string) error {
 	}
 
 	if c.Files() != nil {
-		return unsupported("file serving from fs.FS on fasthttp")
+		return fmt.Errorf("%w: file serving from fs.FS on fasthttp", rest.ErrNotSupported)
 	}
 
 	c.Response.PublishHeaders()
@@ -122,11 +117,6 @@ func (w writer) ServeFile(c *rest.Context, name string) error {
 	c.Response.Commit(w.ctx.Response.StatusCode(), int64(len(w.ctx.Response.Body())))
 
 	return nil
-}
-
-// unsupported wraps rest.ErrNotSupported with the missing capability.
-func unsupported(capability string) error {
-	return fmt.Errorf("%w: %s", rest.ErrNotSupported, capability)
 }
 
 var (

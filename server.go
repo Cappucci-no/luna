@@ -57,7 +57,7 @@ func (app *App) serve(ctx context.Context, target engine.Engine, listener net.Li
 
 		return app.Shutdown(context.Background())
 	case <-ctx.Done():
-		drainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), app.shutdownTimeout)
+		drainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), app.config.ShutdownTimeout)
 		defer cancel()
 
 		shutdownErr := app.Shutdown(drainCtx)
@@ -88,12 +88,12 @@ func (app *App) Shutdown(ctx context.Context) error {
 	return app.shutdownErr
 }
 
-// Close immediately closes the engine's listeners and connections.
+// Close immediately stops the engine, closing its listeners and connections.
 func (app *App) Close() error {
-	engine, err := app.Mux.Engine()
+	runner, err := app.Mux.Engine()
 	if err != nil {
 		return err
 	}
 
-	return engine.Shutdown(context.Background())
+	return runner.Close()
 }
