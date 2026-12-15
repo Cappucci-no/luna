@@ -29,6 +29,7 @@ type reply struct {
 	location    string
 	disposition string
 	body        []byte
+	text        string
 	produce     func(*Context) error
 }
 
@@ -175,7 +176,7 @@ func (r *Response) reset() {
 func (r *Response) declared() bool {
 	return r.status != 0 || r.pending.status != 0 || r.pending.contentType != "" ||
 		r.pending.location != "" || r.pending.disposition != "" ||
-		r.pending.body != nil || r.pending.produce != nil
+		r.pending.body != nil || r.pending.text != "" || r.pending.produce != nil
 }
 
 // skipsBody reports whether the final status forbids a body. Content methods
@@ -262,7 +263,7 @@ func (r *Response) Text(value string) error {
 	return r.set(reply{
 		status:      http.StatusOK,
 		contentType: "text/plain; charset=utf-8",
-		body:        []byte(value),
+		text:        value,
 	})
 }
 
@@ -271,7 +272,7 @@ func (r *Response) HTML(value string) error {
 	return r.set(reply{
 		status:      http.StatusOK,
 		contentType: "text/html; charset=utf-8",
-		body:        []byte(value),
+		text:        value,
 	})
 }
 
@@ -320,12 +321,12 @@ func (r *Response) Render(name string, data any) error {
 
 // renderTemplate renders the named template into the response.
 func renderTemplate(c *Context, name string, data any) error {
-	if c.services.renderer == nil {
+	if c.deps.renderer == nil {
 		return errors.New("rest: renderer is not configured")
 	}
 
 	var buf bytes.Buffer
-	if err := c.services.renderer.Render(c.Req.Context(), &buf, name, data); err != nil {
+	if err := c.deps.renderer.Render(c.Req.Context(), &buf, name, data); err != nil {
 		return err
 	}
 
@@ -487,6 +488,29 @@ func (r *Response) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// WriteString writes a string response body through the engine's string path.
+// It follows the same status, HEAD and body-forbidden rules as Write.
+func (r *Response) WriteString(s string) (int, error) {
+	status := r.StatusCode()
+	if len(s) != 0 && !bodyAllowed(status) {
+		return 0, http.ErrBodyNotAllowed
+	}
+
+	r.commit(status)
+
+	if len(s) == 0 {
+		return 0, nil
+	}
+	if r.head {
+		return len(s), nil
+	}
+
+	n, err := r.writer.WriteString(s)
+	r.size += int64(n)
+
+	return n, err
+}
+
 // produce runs a deferred reply producer and always clears the marker.
 func (r *Response) produce(c *Context, fn func(*Context) error) error {
 	r.producing = true
@@ -538,6 +562,14 @@ func (r *Response) write(c *Context) error {
 			if err := r.produce(c, response.produce); err != nil {
 				return err
 			}
+		} else if response.text != "" {
+			if r.head && r.header["Content-Length"] == nil {
+				r.headers().Set("Content-Length", strconv.Itoa(len(response.text)))
+			}
+
+			_, err := r.WriteString(response.text)
+
+			return err
 		} else if len(response.body) != 0 {
 			if r.head && r.header["Content-Length"] == nil {
 				r.headers().Set("Content-Length", strconv.Itoa(len(response.body)))
@@ -627,6 +659,9 @@ type httpWriter struct {
 func (w httpWriter) Header() http.Header         { return w.response.headers() }
 func (w httpWriter) WriteHeader(status int)      { w.response.WriteHeader(status) }
 func (w httpWriter) Write(p []byte) (int, error) { return w.response.Write(p) }
+func (w httpWriter) WriteString(s string) (int, error) {
+	return w.response.WriteString(s)
+}
 
 // flushWriter adds flush capabilities only when the engine's writer can flush.
 // Flush satisfies http.Flusher; FlushError lets http.ResponseController report

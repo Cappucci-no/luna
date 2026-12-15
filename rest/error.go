@@ -3,6 +3,7 @@ package rest
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 
 	"github.com/Cappucci-no/luna/validation"
@@ -61,6 +62,14 @@ type (
 	statusBody struct {
 		Message string `json:"message"`
 	}
+
+	// reportedError marks a failure the recovery boundary already recorded with its
+	// cause and stack. The reply path unwraps it for the status but does not record
+	// it a second time, so one failure produces one diagnostic record plus the
+	// access row that reports what the client received.
+	reportedError struct {
+		error
+	}
 )
 
 func (e *httpError) Error() string   { return http.StatusText(e.code) }
@@ -115,8 +124,14 @@ func delContentLength(c *Context) {
 	c.Response.header.Del("Content-Length")
 }
 
-// logError records err with the request method and path.
+// logError records err with the request method and path. A failure already reported
+// by the recovery boundary is not repeated: the cause and stack are known, and the
+// access row still reports the status the client received.
 func logError(c *Context, message string, err error) {
-	c.services.logger.ErrorContext(c.Req.Context(), message,
+	if _, reported := errors.AsType[reportedError](err); reported {
+		return
+	}
+
+	slog.ErrorContext(c.Req.Context(), message,
 		"method", c.Req.Method(), "path", c.Req.Path(), "error", err)
 }

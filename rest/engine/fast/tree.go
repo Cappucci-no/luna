@@ -145,38 +145,42 @@ func (t *tree) add(host, method, path string, ep engine.Endpoint) {
 // route looks up host, method and path. It returns one of: a matched endpoint
 // and params; a trailing-slash redirect target; or the methods allowed when the
 // path matches but the method does not.
-func (t *tree) route(host, method, path, decodedPath string) route {
-	entry, params, matched := t.match(host, method, path, decodedPath)
+func (t *tree) route(host, method, path, decodedPath string, params []param) route {
+	entry, matchedParams, matched := t.match(host, method, path, decodedPath, params)
 
 	// Like ServeMux, a path without a trailing slash redirects when adding one
 	// produces an exact match, even when a more general pattern already matches.
+	// The probe uses its own scratch because a successful redirect returns no
+	// params and a failed probe must not overwrite the matched route's captures.
 	if (!matched || !entry.exact(path)) && path != "" && !strings.HasSuffix(path, "/") {
 		target := path + "/"
-		if redirectEntry, _, ok := t.match(host, method, target, decodedPath+"/"); ok && redirectEntry.exact(target) {
+		var probe [4]param
+		if redirectEntry, _, ok := t.match(host, method, target, decodedPath+"/", probe[:0]); ok && redirectEntry.exact(target) {
 			return route{redirect: target}
 		}
 	}
 
 	if matched {
-		return route{ep: entry.ep, params: params}
+		return route{ep: entry.ep, params: matchedParams}
 	}
 
 	return route{allowed: t.allowedMethods(host, path, decodedPath)}
 }
 
 // match finds a route for host, method and path, trying a host-specific index
-// before falling back to the host-agnostic one.
-func (t *tree) match(host, method, path, decodedPath string) (*routeEntry, []param, bool) {
+// before falling back to the host-agnostic one. params is the scratch buffer
+// used to collect captures without an allocation per candidate.
+func (t *tree) match(host, method, path, decodedPath string, params []param) (*routeEntry, []param, bool) {
 	if host != "" {
 		if scope := t.hosts[host]; scope != nil {
-			if entry, params, ok := scope.lookup(method, path, decodedPath); ok {
-				return entry, params, true
+			if entry, captured, ok := scope.lookup(method, path, decodedPath, params); ok {
+				return entry, captured, true
 			}
 		}
 	}
 	if t.any != nil {
-		if entry, params, ok := t.any.lookup(method, path, decodedPath); ok {
-			return entry, params, true
+		if entry, captured, ok := t.any.lookup(method, path, decodedPath, params); ok {
+			return entry, captured, true
 		}
 	}
 
@@ -184,25 +188,25 @@ func (t *tree) match(host, method, path, decodedPath string) (*routeEntry, []par
 }
 
 // lookup prefers the exact method, then GET for HEAD, then a methodless route.
-func (h *hostIndex) lookup(method, path, decodedPath string) (*routeEntry, []param, bool) {
+func (h *hostIndex) lookup(method, path, decodedPath string, params []param) (*routeEntry, []param, bool) {
 	if index := h.methods[method]; index != nil {
-		if entry, params, ok := index.find(path, decodedPath); ok {
-			return entry, params, true
+		if entry, captured, ok := index.find(path, decodedPath, params); ok {
+			return entry, captured, true
 		}
 	}
 
 	if method == "HEAD" {
 		if index := h.methods["GET"]; index != nil {
-			if entry, params, ok := index.find(path, decodedPath); ok {
-				return entry, params, true
+			if entry, captured, ok := index.find(path, decodedPath, params); ok {
+				return entry, captured, true
 			}
 		}
 	}
 
 	if method != "" {
 		if index := h.methods[""]; index != nil {
-			if entry, params, ok := index.find(path, decodedPath); ok {
-				return entry, params, true
+			if entry, captured, ok := index.find(path, decodedPath, params); ok {
+				return entry, captured, true
 			}
 		}
 	}
@@ -213,19 +217,19 @@ func (h *hostIndex) lookup(method, path, decodedPath string) (*routeEntry, []par
 // find scans the candidates for one method. The global list and the list for
 // the request's three-byte prefix are merged in specificity order; the prefix
 // key only filters, every candidate still runs the full pattern match.
-func (m *methodIndex) find(path, decodedPath string) (*routeEntry, []param, bool) {
+func (m *methodIndex) find(path, decodedPath string, params []param) (*routeEntry, []param, bool) {
 	global := m.buckets[""]
 	key := requestBucket(decodedPath)
 	if key == "" {
-		return findIn(global, path)
+		return findIn(global, path, params)
 	}
 
 	specific := m.buckets[key]
 	switch {
 	case len(global) == 0:
-		return findIn(specific, path)
+		return findIn(specific, path, params)
 	case len(specific) == 0:
-		return findIn(global, path)
+		return findIn(global, path, params)
 	}
 
 	i, j := 0, 0
@@ -238,31 +242,32 @@ func (m *methodIndex) find(path, decodedPath string) (*routeEntry, []param, bool
 			candidate = specific[j]
 			j++
 		}
-		if params, ok := candidate.match(path); ok {
-			return candidate, params, true
+		if captured, ok := candidate.match(path, params[:0]); ok {
+			return candidate, captured, true
 		}
 	}
 
 	return nil, nil, false
 }
 
-func findIn(routes []*routeEntry, path string) (*routeEntry, []param, bool) {
+func findIn(routes []*routeEntry, path string, params []param) (*routeEntry, []param, bool) {
 	for _, route := range routes {
-		if params, ok := route.match(path); ok {
-			return route, params, true
+		if captured, ok := route.match(path, params[:0]); ok {
+			return route, captured, true
 		}
 	}
 
 	return nil, nil, false
 }
 
-// match reports whether r matches path and returns the captured wildcards.
-func (r *routeEntry) match(path string) ([]param, bool) {
+// match reports whether r matches path and returns the captured wildcards in
+// params. It resets params before filling it; the caller owns the backing array.
+func (r *routeEntry) match(path string, params []param) ([]param, bool) {
 	if path == "" || path[0] != '/' {
 		return nil, false
 	}
 
-	var params []param
+	params = params[:0]
 	rest := path
 	for _, seg := range r.segments {
 		if rest == "" {
@@ -365,7 +370,7 @@ func (h *hostIndex) collectAllowed(path, decodedPath string, set map[string]bool
 		if method == "" {
 			continue
 		}
-		if _, _, ok := index.find(path, decodedPath); ok {
+		if _, _, ok := index.find(path, decodedPath, nil); ok {
 			set[method] = true
 		}
 	}

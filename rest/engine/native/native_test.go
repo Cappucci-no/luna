@@ -15,9 +15,15 @@ import (
 	"github.com/Cappucci-no/luna/rest/engine/native"
 )
 
-// newMux builds a Mux with a quiet logger and optional extra options.
-func newMux(configure func(*rest.Options)) *rest.Mux {
-	opts := rest.Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+// newMux builds a Mux with quiet process logging and optional extra options.
+func newMux(t *testing.T, configure func(*rest.Options)) *rest.Mux {
+	t.Helper()
+
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	opts := rest.Options{}
 	if configure != nil {
 		configure(&opts)
 	}
@@ -54,7 +60,7 @@ func TestFileServesFromConfiguredFS(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	mux := newMux(func(o *rest.Options) { o.Files = os.DirFS(dir) })
+	mux := newMux(t, func(o *rest.Options) { o.Files = os.DirFS(dir) })
 	mux.Get("/", func(c *rest.Context) error { return c.File("hello.txt") })
 
 	response := serve(t, mux, "GET", "/", "", "")
@@ -86,7 +92,7 @@ func TestFileRejectsCommittedReply(t *testing.T) {
 	}
 
 	var fileErr error
-	mux := newMux(func(o *rest.Options) { o.Files = os.DirFS(dir) })
+	mux := newMux(t, func(o *rest.Options) { o.Files = os.DirFS(dir) })
 	mux.Get("/", func(c *rest.Context) error {
 		c.WriteHeader(http.StatusAccepted)
 		fileErr = c.File("hello.txt")
@@ -101,7 +107,7 @@ func TestFileRejectsCommittedReply(t *testing.T) {
 }
 
 func TestWrapHandlerTracksReply(t *testing.T) {
-	mux := newMux(nil)
+	mux := newMux(t, nil)
 	mux.Get("/", rest.WrapHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("X-Standard", "yes")
 		w.WriteHeader(http.StatusCreated)
@@ -119,7 +125,7 @@ func TestWrapHandlerTracksReply(t *testing.T) {
 }
 
 func TestFlushReachesWriter(t *testing.T) {
-	mux := newMux(nil)
+	mux := newMux(t, nil)
 	mux.Get("/", func(c *rest.Context) error { return c.Flush() })
 
 	engine, err := native.NewStandard()
@@ -138,7 +144,7 @@ func TestFlushReachesWriter(t *testing.T) {
 }
 
 func TestParseFormFeedsBinding(t *testing.T) {
-	mux := newMux(nil)
+	mux := newMux(t, nil)
 	mux.Post("/", func(c *rest.Context) error {
 		var input struct {
 			Name string `form:"name"`

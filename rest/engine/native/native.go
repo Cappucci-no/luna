@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/Cappucci-no/luna/rest"
@@ -125,12 +126,34 @@ func (s *Standard) Handle(pattern engine.Pattern, ep engine.Endpoint) {
 
 	limit := s.maxBodyBytes
 	s.mux.Handle(name, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if limit > 0 {
+		if limit > 0 && r.Body != nil && r.Body != http.NoBody {
 			r.Body = http.MaxBytesReader(w, r.Body, limit)
 		}
 
-		run(ep, writer{raw: w, request: r}, reader{request: r})
+		adapters := nativeAdaptersPool.Get().(*nativeAdapters)
+		adapters.writer.raw = w
+		adapters.writer.request = r
+		adapters.reader.request = r
+		defer func() {
+			adapters.writer = writer{}
+			adapters.reader = reader{}
+			nativeAdaptersPool.Put(adapters)
+		}()
+
+		run(ep, &adapters.writer, &adapters.reader)
 	}))
+}
+
+// nativeAdapters holds the per-request request and response views. Reusing the
+// pair keeps both interface values pointer-backed and avoids per-request
+// adapter allocations.
+type nativeAdapters struct {
+	writer writer
+	reader reader
+}
+
+var nativeAdaptersPool = sync.Pool{
+	New: func() any { return new(nativeAdapters) },
 }
 
 // run invokes ep and converts the framework abort signal into net/http's abort
@@ -242,6 +265,9 @@ func (w writer) AddHeader(key, value string) { w.raw.Header().Add(key, value) }
 func (w writer) DelHeader(key string)        { w.raw.Header().Del(key) }
 func (w writer) WriteHeader(status int)      { w.raw.WriteHeader(status) }
 func (w writer) Write(p []byte) (int, error) { return w.raw.Write(p) }
+func (w writer) WriteString(s string) (int, error) {
+	return io.WriteString(w.raw, s)
+}
 
 // CanFlush reports whether the underlying native writer supports flushing.
 func (w writer) CanFlush() bool {

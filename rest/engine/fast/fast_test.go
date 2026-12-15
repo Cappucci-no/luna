@@ -118,9 +118,15 @@ func serveHTTP(t *testing.T, mux *rest.Mux, method, target, contentType string, 
 	return reply{status: response.StatusCode(), body: string(response.Body()), header: header}
 }
 
-// newMux builds a Mux with a quiet logger and optional extra options.
+// TestMain silences the process logger: REST writes through slog.Default.
+func TestMain(m *testing.M) {
+	slog.SetDefault(quiet())
+	os.Exit(m.Run())
+}
+
+// newMux builds a Mux with optional extra options.
 func newMux(configure func(*rest.Options)) *rest.Mux {
-	opts := rest.Options{Logger: quiet()}
+	opts := rest.Options{}
 	if configure != nil {
 		configure(&opts)
 	}
@@ -173,6 +179,45 @@ func TestStaticWinsOverParam(t *testing.T) {
 
 	if got := dispatch(t, mux, "GET", "/users/42", "", nil); got.body != "param:42" {
 		t.Fatalf("param: %q", got.body)
+	}
+}
+
+func TestRequestValuesSurviveReuse(t *testing.T) {
+	mux := newMux(nil)
+
+	var path, param, method string
+	observe := false
+	mux.Get("/users/{id}", func(c *rest.Context) error {
+		if observe {
+			path = c.Req.Path()
+			param = c.Req.Param("id")
+			method = c.Req.Method()
+			observe = false
+		}
+
+		return c.NoContent()
+	})
+
+	engine := mustNewEngine(t)
+	mux.Handle(engine)
+
+	request := fasthttp.AcquireRequest()
+	defer fasthttp.ReleaseRequest(request)
+	request.Header.SetMethod("GET")
+
+	var ctx fasthttp.RequestCtx
+	ctx.Init(request, nil, nil)
+
+	for _, target := range []string{"/users/first", "/users/second", "/users/third"} {
+		ctx.Request.SetRequestURI(target)
+		if target == "/users/second" {
+			observe = true
+		}
+		engine.dispatch(&ctx)
+	}
+
+	if path != "/users/second" || param != "second" || method != "GET" {
+		t.Fatalf("values changed after reuse: path=%q param=%q method=%q", path, param, method)
 	}
 }
 

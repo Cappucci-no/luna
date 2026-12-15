@@ -15,7 +15,9 @@ type RequestReader interface {
 	Context() context.Context
 
 	Method() string
-	// Path is the decoded request path used for routing.
+	// Path is the decoded request path used for routing. The returned string is
+	// owned by the caller; engines may reuse their request buffers after the
+	// endpoint returns.
 	Path() string
 	Host() string
 	// RawQuery is the query string without the leading '?'.
@@ -29,6 +31,8 @@ type RequestReader interface {
 	HeaderValues(key string) []string
 
 	// Param returns a path parameter the Engine captured for the matched route.
+	// The returned string is owned by the caller; engines may reuse their request
+	// buffers after the endpoint returns.
 	Param(name string) string
 
 	Body() io.Reader
@@ -61,7 +65,8 @@ type BodyLimiter interface {
 
 // ResponseWriter is an engine's view of an outgoing response. It carries raw
 // header and body writes; status, size and commitment are tracked by the REST
-// core's Response.
+// core's Response. WriteString is the engine's allocation-free string path and
+// must produce the same body bytes and accounting as Write.
 type ResponseWriter interface {
 	SetHeader(key, value string)
 	AddHeader(key, value string)
@@ -69,6 +74,7 @@ type ResponseWriter interface {
 
 	WriteHeader(status int)
 	io.Writer
+	WriteString(string) (int, error)
 }
 
 // Flusher is an optional engine capability for sending buffered output to the

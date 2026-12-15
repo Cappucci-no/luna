@@ -67,7 +67,7 @@ func bindAs[T any](bind func(any) error) (T, error) {
 
 // BindInto binds the body according to Content-Type. It never merges query or
 // path parameters. Body decoders should be called once per request.
-func (r *Request) BindInto(dst any) error {
+func (r *Request) BindInto(v any) error {
 	contentType, err := r.contentType()
 	if err != nil {
 		return err
@@ -75,25 +75,25 @@ func (r *Request) BindInto(dst any) error {
 
 	switch {
 	case contentType == "application/json", strings.HasSuffix(contentType, "+json"):
-		return r.BindJSONInto(dst)
+		return r.BindJSONInto(v)
 	case contentType == "application/xml", contentType == "text/xml",
 		strings.HasSuffix(contentType, "+xml"):
-		return r.BindXMLInto(dst)
+		return r.BindXMLInto(v)
 	case contentType == "application/x-www-form-urlencoded", contentType == "multipart/form-data":
-		return r.BindFormInto(dst)
+		return r.BindFormInto(v)
 	default:
 		return errUnsupportedMediaType
 	}
 }
 
 // BindJSONInto decodes exactly one JSON value using encoding/json semantics.
-func (r *Request) BindJSONInto(dst any) error {
+func (r *Request) BindJSONInto(v any) error {
 	decoder := json.NewDecoder(r.Body())
-	if r.services.settings.disallowUnknownJSONFields {
+	if r.deps.settings.disallowUnknownJSONFields {
 		decoder.DisallowUnknownFields()
 	}
 
-	if err := decoder.Decode(dst); err != nil {
+	if err := decoder.Decode(v); err != nil {
 		return bindError(err)
 	}
 
@@ -112,9 +112,9 @@ func (r *Request) BindJSONInto(dst any) error {
 
 // BindXMLInto decodes one document and permits only whitespace and comments
 // after it.
-func (r *Request) BindXMLInto(dst any) error {
+func (r *Request) BindXMLInto(v any) error {
 	decoder := xml.NewDecoder(r.Body())
-	if err := decoder.Decode(dst); err != nil {
+	if err := decoder.Decode(v); err != nil {
 		return bindError(err)
 	}
 
@@ -141,35 +141,35 @@ func (r *Request) BindXMLInto(dst any) error {
 	}
 }
 
-// BindFormInto binds form fields and multipart uploads into dst. Only
+// BindFormInto binds form fields and multipart uploads into v. Only
 // application/x-www-form-urlencoded and multipart/form-data are accepted; any
 // other Content-Type reports 415 rather than silently binding nothing.
-func (r *Request) BindFormInto(dst any) error {
+func (r *Request) BindFormInto(v any) error {
 	form, err := r.form()
 	if err != nil {
 		return err
 	}
 
-	if err := bindValues(dst, "form", form.Values); err != nil {
+	if err := bindValues(v, "form", form.Values); err != nil {
 		return err
 	}
 
-	return bindUploads(dst, form.Files)
+	return bindUploads(v, form.Files)
 }
 
-// BindQueryInto binds query parameters into dst by their query tag.
-func (r *Request) BindQueryInto(dst any) error {
+// BindQueryInto binds query parameters into v by their query tag.
+func (r *Request) BindQueryInto(v any) error {
 	values, err := r.QueryValues()
 	if err != nil {
 		return err
 	}
 
-	return bindValues(dst, "query", values)
+	return bindValues(v, "query", values)
 }
 
-// BindPathInto binds path parameters into dst by their path tag.
-func (r *Request) BindPathInto(dst any) error {
-	return bindFields(dst, "path", func(name string) []string {
+// BindPathInto binds path parameters into v by their path tag.
+func (r *Request) BindPathInto(v any) error {
+	return bindFields(v, "path", func(name string) []string {
 		if value := r.Param(name); value != "" {
 			return []string{value}
 		}
@@ -178,19 +178,19 @@ func (r *Request) BindPathInto(dst any) error {
 	})
 }
 
-// BindHeaderInto binds request headers into dst by their header tag.
-func (r *Request) BindHeaderInto(dst any) error {
-	return bindFields(dst, "header", r.reader.HeaderValues)
+// BindHeaderInto binds request headers into v by their header tag.
+func (r *Request) BindHeaderInto(v any) error {
+	return bindFields(v, "header", r.reader.HeaderValues)
 }
 
-// BindCookieInto binds request cookies into dst by their cookie tag.
-func (r *Request) BindCookieInto(dst any) error {
+// BindCookieInto binds request cookies into v by their cookie tag.
+func (r *Request) BindCookieInto(v any) error {
 	values := make(url.Values)
 	for _, cookie := range r.cookies() {
 		values.Add(cookie.Name, cookie.Value)
 	}
 
-	return bindValues(dst, "cookie", values)
+	return bindValues(v, "cookie", values)
 }
 
 // The generic methods return the bound value directly. T is normally a struct
@@ -256,7 +256,7 @@ func (r *Request) form() (Form, error) {
 		return r.formBody, r.formState.err
 	}
 
-	r.formBody, r.formState.err = parser.ParseForm(r.services.settings.multipartMemory)
+	r.formBody, r.formState.err = parser.ParseForm(r.deps.settings.multipartMemory)
 	if r.formState.err != nil {
 		r.formState.err = bindError(r.formState.err)
 	}
@@ -295,16 +295,16 @@ func (r *Request) FormFile(name string) (multipart.File, *multipart.FileHeader, 
 }
 
 // bindValues binds each field tagged with tag from values.
-func bindValues(dst any, tag string, values url.Values) error {
-	return bindFields(dst, tag, func(name string) []string {
+func bindValues(v any, tag string, values url.Values) error {
+	return bindFields(v, tag, func(name string) []string {
 		return values[name]
 	})
 }
 
 // bindUploads fills *Upload and []*Upload fields from multipart file parts. The
 // field's form tag names the part, defaulting to the json tag.
-func bindUploads(dst any, files map[string][]*multipart.FileHeader) error {
-	rv := reflect.ValueOf(dst).Elem()
+func bindUploads(v any, files map[string][]*multipart.FileHeader) error {
+	rv := reflect.ValueOf(v).Elem()
 	typ := rv.Type()
 
 	for i := 0; i < rv.NumField(); i++ {
@@ -350,8 +350,8 @@ func bindUploads(dst any, files map[string][]*multipart.FileHeader) error {
 
 // bindFields binds each exported field tagged with tag using lookup. Unsupported
 // field types are programmer errors, not malformed client input.
-func bindFields(dst any, tag string, lookup func(string) []string) error {
-	rv := reflect.ValueOf(dst).Elem()
+func bindFields(v any, tag string, lookup func(string) []string) error {
+	rv := reflect.ValueOf(v).Elem()
 	typ := rv.Type()
 
 	for i := 0; i < rv.NumField(); i++ {

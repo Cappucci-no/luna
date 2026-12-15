@@ -13,12 +13,12 @@ import (
 //	if err := c.Req.ValidateInto(&input); err != nil {
 //		return err
 //	}
-func (r *Request) ValidateInto(dst any) error {
-	if err := r.BindInto(dst); err != nil {
+func (r *Request) ValidateInto(v any) error {
+	if err := r.BindInto(v); err != nil {
 		return err
 	}
 
-	failed, err := validation.Validator{}.Validate(r.Context(), validation.Input{Target: dst})
+	failed, err := validation.Validator{}.Validate(r.Context(), validation.Input{Target: v})
 	if err != nil {
 		return err
 	}

@@ -1,9 +1,6 @@
 package rest
 
-import (
-	"io/fs"
-	"log/slog"
-)
+import "io/fs"
 
 // Config holds serializable request-processing settings.
 type Config struct {
@@ -13,6 +10,23 @@ type Config struct {
 	MultipartMemory int64 `yaml:"multipart_memory"`
 	// DisallowUnknownJSONFields rejects input fields absent from the target.
 	DisallowUnknownJSONFields bool `yaml:"disallow_unknown_json_fields"`
+	// AccessLog records completed requests.
+	AccessLog AccessLog `yaml:"access_log"`
+}
+
+// AccessLog records one line per request once its reply is final. It is request
+// policy, so it belongs to Config: the REST core is the only layer that knows the
+// status a request actually sent, including a status an ErrorHandler produced.
+//
+// The record carries the request context's attributes, so a request id added by
+// middleware appears without this layer knowing the middleware. Requests the
+// engine answers before reaching a route are not logged; register a route for them
+// when they must appear.
+type AccessLog struct {
+	// Enabled records every completed request.
+	Enabled bool `yaml:"enabled"`
+	// SkipPaths are exact request paths left unrecorded, such as "/health".
+	SkipPaths []string `yaml:"skip_paths"`
 }
 
 // IPResolver maps a request's remote address to a client address. Forwarded
@@ -32,8 +46,6 @@ type Options struct {
 	Files fs.FS
 	// Renderer renders named templates for Render.
 	Renderer Renderer
-	// Logger records request errors. Nil uses slog.Default.
-	Logger *slog.Logger
 }
 
 // DefaultConfig returns the default request-processing settings.

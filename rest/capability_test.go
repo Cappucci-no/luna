@@ -66,6 +66,9 @@ func (w *bareWriter) WriteHeader(status int)      { w.status = status }
 func (w *bareWriter) Write(data []byte) (int, error) {
 	return w.body.Write(data)
 }
+func (w *bareWriter) WriteString(s string) (int, error) {
+	return w.body.WriteString(s)
+}
 
 // flushingWriter is a bareWriter with real flush support.
 type flushingWriter struct {

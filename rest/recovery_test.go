@@ -3,7 +3,6 @@ package rest_test
 import (
 	"bytes"
 	"errors"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,7 +13,8 @@ import (
 
 func TestHandlerPanicReturns500AndLogsStack(t *testing.T) {
 	var logs bytes.Buffer
-	mux := rest.New(rest.Options{Logger: slog.New(slog.NewJSONHandler(&logs, nil))})
+	captureLogs(t, &logs)
+	mux := rest.New(rest.Options{})
 	mux.Get("/", func(c *rest.Context) error {
 		panic("boom")
 	})
@@ -34,7 +34,8 @@ func TestHandlerPanicReturns500AndLogsStack(t *testing.T) {
 
 func TestPanicAfterCommitKeepsCommittedResponse(t *testing.T) {
 	var logs bytes.Buffer
-	mux := rest.New(rest.Options{Logger: slog.New(slog.NewJSONHandler(&logs, nil))})
+	captureLogs(t, &logs)
+	mux := rest.New(rest.Options{})
 	mux.Get("/", func(c *rest.Context) error {
 		c.WriteHeader(http.StatusAccepted)
 		panic("late boom")
@@ -113,5 +114,44 @@ func TestDeferredProducerPanicReturns500(t *testing.T) {
 	response := serve(serveStandard(t, mux), "GET", "/", "", "")
 	if response.Code != http.StatusInternalServerError || response.Body.String() != `{"message":"Internal Server Error"}` {
 		t.Fatalf("response: %d %s", response.Code, response.Body.String())
+	}
+}
+
+func TestPanicLogsOneDiagnosticRecord(t *testing.T) {
+	var logs bytes.Buffer
+	captureLogs(t, &logs)
+	mux := rest.New(rest.Options{})
+	mux.Get("/", func(c *rest.Context) error {
+		panic("boom")
+	})
+
+	if response := serve(serveStandard(t, mux), "GET", "/", "", ""); response.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d", response.Code)
+	}
+
+	records := strings.Split(strings.TrimSpace(logs.String()), "\n")
+	if len(records) != 1 {
+		t.Fatalf("records = %d, want 1:\n%s", len(records), logs.String())
+	}
+	if !strings.Contains(records[0], `"handler panic"`) || !strings.Contains(records[0], `"stack"`) {
+		t.Fatalf("record = %s", records[0])
+	}
+}
+
+func TestBusinessServerErrorStillLogsFailure(t *testing.T) {
+	var logs bytes.Buffer
+	captureLogs(t, &logs)
+	mux := rest.New(rest.Options{})
+	mux.Get("/", func(c *rest.Context) error {
+		return errors.New("database unavailable")
+	})
+
+	if response := serve(serveStandard(t, mux), "GET", "/", "", ""); response.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d", response.Code)
+	}
+
+	logged := logs.String()
+	if !strings.Contains(logged, `"request failed"`) || !strings.Contains(logged, "database unavailable") {
+		t.Fatalf("log = %s", logged)
 	}
 }

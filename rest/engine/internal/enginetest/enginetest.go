@@ -29,6 +29,11 @@ type New func() (engine.Engine, error)
 // Run executes the engine contract against newEngine. Each subtest owns its
 // server and listener, so failures do not leak between capabilities.
 func Run(t *testing.T, newEngine New) {
+	// The framework logs through slog.Default, so silence it for the suite.
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
 	t.Run("Response", func(t *testing.T) { testResponse(t, newEngine) })
 	t.Run("Request", func(t *testing.T) { testRequest(t, newEngine) })
 	t.Run("Recovery", func(t *testing.T) { testRecovery(t, newEngine) })
@@ -43,7 +48,6 @@ func startServer(t *testing.T, newEngine New, options rest.Options, configure fu
 	t.Helper()
 
 	options.Engine = newEngine
-	options.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	mux := rest.New(options)
 	if configure != nil {
 		configure(mux)

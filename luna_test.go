@@ -3,8 +3,6 @@ package luna
 import (
 	"context"
 	"errors"
-	"io"
-	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -16,9 +14,7 @@ import (
 )
 
 func applicationOptions() Options {
-	return Options{REST: rest.Options{
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	}}
+	return Options{}
 }
 
 // serve runs one request through the app's engine, which is Standard by default.

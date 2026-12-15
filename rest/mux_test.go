@@ -1,6 +1,7 @@
 package rest_test
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"log/slog"
@@ -16,19 +17,30 @@ import (
 	"github.com/Cappucci-no/luna/validation/rule"
 )
 
-// discard returns a logger that drops output, for quiet tests.
-func discard() *slog.Logger {
-	return slog.New(slog.NewTextHandler(io.Discard, nil))
+// quietLogs silences the process logger for one test. The framework logs through
+// slog.Default, so a test captures output by installing a handler here.
+func quietLogs(t *testing.T) {
+	t.Helper()
+
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
 }
 
-// newMux builds a Mux with a discard logger for route registration in a test.
+// captureLogs routes the process logger into buffer for one test.
+func captureLogs(t *testing.T, buffer *bytes.Buffer) {
+	t.Helper()
+
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(buffer, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+}
+
+// newMux builds a Mux with quiet logging for route registration in a test.
 func newMux(options ...rest.Options) *rest.Mux {
 	opts := rest.Options{}
 	if len(options) != 0 {
 		opts = options[0]
-	}
-	if opts.Logger == nil {
-		opts.Logger = discard()
 	}
 
 	return rest.New(opts)

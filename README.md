@@ -25,6 +25,7 @@ func Store(c *rest.Context) error {
 Request accessors:
 
 ```go
+c.Route() // pattern that matched, such as "/users/{id}"; empty when none did
 c.Req.Context()
 c.Req.Method()
 c.Req.Path()
@@ -38,6 +39,7 @@ c.Req.Header("Accept")
 c.Req.HeaderValues("Accept")
 c.Req.Cookie("token")
 c.Req.Body()
+c.Req.SetContext(ctx) // replaces the context Context returns; nil is ignored
 c.Req.FormValue("name")
 c.Req.FormFile("upload")
 c.Req.Bind[CreateUser]()
@@ -220,7 +222,6 @@ app := luna.New(luna.Options{
 			c.MaxBodyBytes = 8 << 20
 		},
 		Renderer: renderer,
-		Logger:   logger,
 	},
 })
 ```
@@ -235,7 +236,151 @@ type Config struct {
 
 `Config` receives `DefaultConfig()` and may set explicit zero values. A zero `MaxBodyBytes` disables the limit; a positive value limits every request body, including form and multipart uploads, and `MultipartMemory` is the in-memory threshold for multipart files.
 
-Runtime dependencies live directly on `rest.Options`: `IPResolver` maps a remote address to a client address, `Files` selects the `fs.FS` used by `File`/`Download` (otherwise the OS path is used), `Renderer` is required before `Render`, and a nil `Logger` falls back to `slog.Default`. `Options.Engine` selects the engine (see Engine).
+Runtime dependencies live directly on `rest.Options`: `IPResolver` maps a remote address to a client address, `Files` selects the `fs.FS` used by `File`/`Download` (otherwise the OS path is used), `Renderer` is required before `Render`. `Options.Engine` selects the engine (see Engine). REST carries no logger; see Logging.
+
+## Logging
+
+```go
+app := luna.New(luna.Options{
+	Config: func(c *luna.Config) {
+		c.Log.Level = slog.LevelDebug
+		c.Log.Format = "json"
+	},
+})
+```
+
+```go
+type LogConfig struct {
+	Level  slog.Level `yaml:"level"`
+	Format string     `yaml:"format"` // "text" (zero value), "json", or "pretty"
+}
+```
+
+| Format | Output | Use |
+| --- | --- | --- |
+| `text` | `level=INFO msg="…" key=value` | files and general environments, the zero value |
+| `json` | one JSON object per line | production, log pipelines, OpenTelemetry collectors |
+| `pretty` | aligned, colourised rows | a terminal during development |
+
+`pretty` renders one row per record for a person, aligned in columns and coloured only when the destination is a terminal and `NO_COLOR` is unset — no colour when the output is redirected to a file or a pipe:
+
+```
+17:10:01.000 INFO  GET    /health         200  128µs
+17:10:01.002 WARN  GET    /users/42       404   92µs route=/users/{id} request_id=01JH8K3X7M
+17:10:01.010 ERROR POST   /orders         500   1.42s request_id=01JH8K3X7M
+17:10:01.011 INFO  services: started addr=:8080
+```
+
+A record that carries a request's `method`, `path` and `status` renders as an access row: method, path, status and duration in columns, no message, because the request is the subject. Every other record renders its message followed by its attributes, and the path column widens as an application serves longer paths.
+
+`pretty` changes how a value is presented, never the value. A request id keeps its full length on every row, and a string that would be ambiguous to read — one containing a space, a quote or an `=` — is quoted:
+
+```
+17:10:01.010 ERROR request failed error="dial tcp: connection refused" request_id=01JH8K3X7M9Q
+```
+
+A value that spans lines, such as a panic stack, opens a block of its own: the key ends with a colon and the lines follow, indented under the message column and prefixed with a bar, so they read as one record rather than as loose text:
+
+```
+17:10:01.010 ERROR handler panic method=GET path=/orders error="unexpected nil pointer" request_id=01JH8K3X7M9Q stack:
+                   │ goroutine 38 [running]:
+                   │ runtime/debug.Stack()
+                   │ 	/runtime/debug/stack.go:26
+```
+
+One failure produces one diagnostic record plus the access row that reports what the client received: the recovery boundary logs the cause and stack, and the reply path does not log the same failure again. A business error, an `ErrorHandler` that fails, and a failed response write each still record their own cause, because each is reported in exactly one place.
+
+Logging belongs to the application, not to the HTTP layer. Luna writes through the standard library's `log/slog`, so a handler logs with `slog.InfoContext(c.Req.Context(), ...)` and no module carries its own logger: REST error and panic reports, the application services graph and any future database, cache or queue package all share the process logger.
+
+`luna.Options.Logger` overrides `Config.Log` outright when supplied; the two never both apply. `Run` installs the resulting logger as `slog.Default`, `New` and `Serve` leave the process logger untouched, and `rest.New` never changes it either. An application embedded through `Serve` therefore keeps its host's logging, while `luna.Runtime.Logger` still returns the application logger for code that runs outside a request.
+
+`Run` also logs its own failures — a failed listen or an abnormal engine exit — at error level before returning the error, so the application only has to choose an exit code. Note that `slog.SetDefault` routes the standard library `log` package through the same handler at info level, so `log.Fatal` would report a startup failure as an info record; use `slog.Error` or the returned error instead.
+
+### Access log
+
+The framework records each completed request itself, because only the REST core knows the status a request actually sent — including a status an `ErrorHandler` produced — and it also runs while a request aborts:
+
+```go
+REST: rest.Options{
+	Config: func(c *rest.Config) {
+		c.AccessLog.Enabled = true
+		c.AccessLog.SkipPaths = []string{"/health"}
+	},
+},
+```
+
+```go
+type AccessLog struct {
+	Enabled   bool     `yaml:"enabled"`
+	SkipPaths []string `yaml:"skip_paths"`
+}
+```
+
+The record is written once the reply is final, at `INFO` below 400, `WARN` for a 4xx and `ERROR` for a 5xx. It carries `method`, `path`, `status` and `duration_ms`, plus `route` when the matched pattern differs from the path, `size` when a body was sent, and every attribute the request context carries through `log.With` — so a request id added by middleware appears without the framework knowing that middleware. A request aborted before it declared a status is recorded as 500.
+
+Requests an engine answers before reaching a route — unmatched paths, wrong methods, redirects — never enter the pipeline and are not recorded; register a route for them when they must appear.
+
+### Request context
+
+`log` attaches key-value pairs to a request's context, and the logger's handler is wrapped so every record written with that context carries them — including the records REST writes when a handler fails or a panic is recovered:
+
+```go
+func Tenant(c *rest.Context, next rest.Handler) error {
+	tenant, _, _ := strings.Cut(c.Req.Host(), ".")
+	c.Req.SetContext(log.With(c.Req.Context(), "tenant", tenant))
+
+	return next(c)
+}
+```
+
+```go
+ctx := log.With(ctx, "tenant", "acme", slog.Int("plan", 2)) // replaces the same keys in place
+slog.InfoContext(ctx, "Order placed.", "order", 42)         // tenant=acme plan=2 order=42
+log.Handler(inner)                                          // wraps once; an already wrapped handler is returned as is
+log.Without(ctx, "plan")                                    // drops one key
+log.Value(ctx, "tenant")                                    // slog.Value, ok
+log.Attrs(ctx)                                              // copy, in first-added order
+```
+
+Context attributes always land at the top level of the record, so `slog.WithGroup("billing")` nests only the attributes of that call. Values that must travel with the context but never reach log output use `log.WithHidden(ctx, "impersonator", id)` and read back with `log.Hidden[int64](ctx, "impersonator")`; a value of another type converts through JSON, so an `int` stored by one layer reads as the `int64` another layer asks for.
+
+`luna.Options.Logger` overrides `Config.Log` outright when supplied; the two never both apply, and its handler is wrapped the same way so context attributes work either way.
+
+## Application services
+
+```go
+// services.New builds the application's own graph once, at startup.
+func New(runtime luna.Runtime) (*Services, error) {
+	graph, err := build(runtime.Config())
+	if err != nil {
+		return nil, err
+	}
+	runtime.OnShutdown(func(context.Context) error { return graph.Close() })
+
+	return graph, nil
+}
+
+// From hands a handler its dependencies with one type assertion.
+func From(c *rest.Context) *Services {
+	graph, ok := luna.ServicesOf[*Services](c)
+	if !ok {
+		panic("services are not configured")
+	}
+
+	return graph
+}
+
+app := luna.New(luna.Options{Services: luna.BuildServices(services.New)})
+app.Get("/users/{id}", func(c *rest.Context) error {
+	return c.JSON(services.From(c).Users.Find(c.Req.Param("id")))
+})
+```
+
+`Options.Services` builds an application value on the first `Run` or `Serve` and publishes it to every request through `Context.Business`, wrapped by the typed `ServicesOf`. Nothing is stored in a package variable and nothing is rebuilt per request: a handler pays one type assertion and, when the application does not use services, nothing at all.
+
+`luna.Runtime` is what a constructor may use while the graph is being built: `Logger` (the application logger), `Config` (the resolved `luna.Config`) and `OnShutdown`. Hooks run once, after the engine stops and in reverse registration order, so a service that depends on another is torn down first; `Shutdown` passes its context, and `Close` supplies a fresh one bounded by `Config.ShutdownTimeout`. A failing hook never hides the others, and every failure is joined into the shutdown result.
+
+A build failure is permanent: `Run` and `Serve` return it instead of serving a half-configured application. Keep the framework's serializable settings in `rest.Config` and the application's own configuration inside its services value; the two layers stay separate.
 
 ## Server lifecycle
 
@@ -247,12 +392,12 @@ app.Get("/health", health)
 return app.Run()
 ```
 
-`Run` listens and handles SIGINT/SIGTERM. `Serve(ctx, listener)` serves an existing listener and drains on context cancellation. `Shutdown(ctx)` performs one shared graceful drain; `Close` stops immediately by closing the engine's listeners and connections without waiting for active handlers. Construction performs no I/O.
+`luna.Run(opts)` is shorthand for `New(opts).Run()`, so a `main` only builds options. `Run` listens and handles SIGINT/SIGTERM. `Serve(ctx, listener)` serves an existing listener and drains on context cancellation. `Shutdown(ctx)` performs one shared graceful drain; `Close` stops immediately by closing the engine's listeners and connections without waiting for active handlers. Construction performs no I/O.
 
 ## Engine
 
 ```sh
-go.mod                core module: luna, rest, rest/engine, rest/engine/native, validation
+go.mod                core module: luna, log, rest, rest/engine, rest/engine/native, validation
 rest/engine/fast/     fasthttp + an owned routing tree, its own module
 examples/fast/        runnable fast example, its own module
 go.work               local workspace over the three modules
@@ -264,8 +409,15 @@ any one engine, and it is why `fast` can live outside the core module:
 
 ```
 fast ──▶ engine ◀── rest ◀── luna        (core, zero third-party dependencies)
-  └────▶ luna
+  └────▶ luna                                    │
+                                                 ▼
+                                           log (stdlib only)
 ```
+
+`log` depends on the standard library alone, and only the application layer imports
+it: `rest` writes through `slog` and the wrapped handler supplies the attributes a
+request carries, so the core HTTP layer stays free of the application's logging
+package.
 
 The core `go.mod` carries no `require` and no `replace`:
 
@@ -343,6 +495,11 @@ type Engine interface {
 
 type Endpoint func(w ResponseWriter, r RequestReader)
 ```
+
+`ResponseWriter` exposes both `Write([]byte)` and `WriteString(string)`, so string
+replies stay on the engine's string path instead of being copied into a byte
+slice. `RequestReader` returns owned strings from `Method`, `Path`, and `Param`;
+an engine may reuse its request buffers after the endpoint returns.
 
 `Options.Engine` is a plain callback, shaped like the other options: it builds the
 engine, and the Mux registers the routes on it, so an engine constructor takes no

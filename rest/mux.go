@@ -3,10 +3,12 @@ package rest
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"runtime/debug"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/Cappucci-no/luna/rest/engine"
 )
@@ -19,7 +21,7 @@ type Mux struct {
 	*Router
 
 	middleware   Chain
-	services     *Services
+	deps         *deps
 	errorHandler ErrorHandler
 
 	// builder builds the Engine on first use; nil reports ErrNoEngine.
@@ -39,7 +41,7 @@ func New(opts Options) *Mux {
 		opts.Config(&config)
 	}
 
-	m := &Mux{services: newServices(config, opts), builder: opts.Engine}
+	m := &Mux{deps: newDeps(config, opts), builder: opts.Engine}
 	m.Router = &Router{table: &table{mux: m}}
 	if opts.Middleware != nil {
 		opts.Middleware(&m.middleware)
@@ -47,6 +49,14 @@ func New(opts Options) *Mux {
 	m.SetErrorHandler(opts.ErrorHandler)
 
 	return m
+}
+
+// SetBusiness stores the application-owned value every request reaches through
+// Context.Business. The framework never interprets it, so an application builds
+// its services once and hands them over here instead of threading a global. Set it
+// before the Mux is served; the value is shared by all requests.
+func (m *Mux) SetBusiness(business any) {
+	m.deps.business = business
 }
 
 // SetErrorHandler replaces error handling. Nil restores the default. Configure it
@@ -117,7 +127,7 @@ func (m *Mux) Handle(target Engine) error {
 		return ErrNoEngine
 	}
 
-	limit := m.services.settings.maxBodyBytes
+	limit := m.deps.settings.maxBodyBytes
 	if limit < 0 {
 		return ErrInvalidBodyLimit
 	}
@@ -134,20 +144,63 @@ func (m *Mux) Handle(target Engine) error {
 	for _, route := range m.table.routes {
 		chain := slices.Concat(m.middleware, route.chain)
 		handler := route.handler.Through(chain...)
-		target.Handle(route.pattern, m.endpoint(handler))
+		target.Handle(route.pattern, m.endpoint(route.pattern.Path, handler))
 	}
 
 	return nil
 }
 
 // endpoint adapts a composed Handler into the Endpoint an Engine dispatches. The
-// Engine has already matched the route and captured params on r.
-func (m *Mux) endpoint(handler Handler) Endpoint {
+// Engine has already matched the route and captured params on r. The endpoint owns
+// the request's Context and records the access log line once the reply is final.
+func (m *Mux) endpoint(pattern string, handler Handler) Endpoint {
 	return func(w ResponseWriter, r RequestReader) {
-		c := acquire(r, w, m.services)
+		c := acquire(r, w, m.deps)
+		c.route = pattern
 		defer c.release()
+
+		start := time.Now()
+		defer m.record(c, start)
+
 		m.serve(c, handler)
 	}
+}
+
+// record writes the access log line for a finished request. It runs after the
+// reply is final and also while a request aborts, so status is whatever the engine
+// received or 500 when nothing was declared.
+func (m *Mux) record(c *Context, start time.Time) {
+	if !m.deps.settings.records(c.Req.Path()) {
+		return
+	}
+
+	status := c.StatusCode()
+	if status == 0 {
+		status = http.StatusInternalServerError
+	}
+
+	level := slog.LevelInfo
+	switch {
+	case status >= http.StatusInternalServerError:
+		level = slog.LevelError
+	case status >= http.StatusBadRequest:
+		level = slog.LevelWarn
+	}
+
+	attrs := []slog.Attr{
+		slog.String("method", c.Req.Method()),
+		slog.String("path", c.Req.Path()),
+		slog.Int("status", status),
+		slog.Float64("duration_ms", float64(time.Since(start).Microseconds())/1000),
+	}
+	if route := c.Route(); route != "" && route != c.Req.Path() {
+		attrs = append(attrs, slog.String("route", route))
+	}
+	if size := c.Size(); size > 0 {
+		attrs = append(attrs, slog.Int64("size", size))
+	}
+
+	slog.LogAttrs(c.Req.Context(), level, "request completed", attrs...)
 }
 
 // serve runs the handler and writes its reply behind one recovery boundary.
@@ -242,7 +295,7 @@ func (m *Mux) handleError(c *Context, err error) {
 
 // logRecovered records a recovered panic and its stack.
 func logRecovered(c *Context, stage string, cause error) {
-	c.services.logger.ErrorContext(c.Req.Context(), stage,
+	slog.ErrorContext(c.Req.Context(), stage,
 		"method", c.Req.Method(),
 		"path", c.Req.Path(),
 		"error", cause,
@@ -282,19 +335,21 @@ func panicCause(recovered any) error {
 	return fmt.Errorf("%v", recovered)
 }
 
-// panicError wraps a recovered panic as an internal server error.
+// panicError wraps a recovered panic as an internal server error. The recovery
+// boundary already recorded the cause and stack, so the wrapper carries that fact
+// and the reply path does not record it again.
 func panicError(cause error) error {
-	return &httpError{code: http.StatusInternalServerError, cause: fmt.Errorf("rest: panic: %w", cause)}
+	return reportedError{&httpError{code: http.StatusInternalServerError, cause: fmt.Errorf("rest: panic: %w", cause)}}
 }
 
 // acquire takes a Context from the pool for one request.
-func acquire(r RequestReader, w ResponseWriter, services *Services) *Context {
+func acquire(r RequestReader, w ResponseWriter, deps *deps) *Context {
 	c := contexts.Get().(*Context)
-	c.Req = Request{reader: r, services: services}
+	c.Req = Request{reader: r, deps: deps}
 	c.Response.writer = w
 	c.Response.head = r.Method() == http.MethodHead
 	c.Response.ctx = c
-	c.services = services
+	c.deps = deps
 
 	return c
 }

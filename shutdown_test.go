@@ -3,8 +3,6 @@ package luna
 import (
 	"context"
 	"errors"
-	"io"
-	"log/slog"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -52,7 +50,6 @@ func shutdownOptions(target engine.Engine, timeout time.Duration) Options {
 		Config: func(c *Config) { c.ShutdownTimeout = timeout },
 		REST: rest.Options{
 			Config: func(c *rest.Config) { c.MaxBodyBytes = 0 },
-			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 			Engine: func() (engine.Engine, error) { return target, nil },
 		},
 	}

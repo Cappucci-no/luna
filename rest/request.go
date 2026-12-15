@@ -12,8 +12,11 @@ import (
 // engine's RequestReader and parses the query lazily on first use. Do not copy it
 // or retain it after the handler returns.
 type Request struct {
-	reader   RequestReader
-	services *Services
+	reader RequestReader
+	deps   *deps
+
+	// ctx replaces the engine's context once middleware derives one.
+	ctx context.Context
 
 	query      url.Values
 	queryState inputState
@@ -28,8 +31,28 @@ type inputState struct {
 	err  error
 }
 
-// Context returns the standard context of the current request.
-func (r *Request) Context() context.Context { return r.reader.Context() }
+// Context returns the standard context of the current request. It is the
+// engine's context until middleware replaces it with SetContext.
+func (r *Request) Context() context.Context {
+	if r.ctx != nil {
+		return r.ctx
+	}
+
+	return r.reader.Context()
+}
+
+// SetContext replaces the context Context returns, so middleware can attach
+// request-scoped values: package log stores its attributes there, and the
+// records the framework writes for a failed handler or a recovered panic read
+// them too. Derive the new context from Context so the engine's cancellation
+// still applies. A nil context is ignored.
+func (r *Request) SetContext(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+
+	r.ctx = ctx
+}
 
 // Method returns the request method.
 func (r *Request) Method() string { return r.reader.Method() }
@@ -104,8 +127,8 @@ func (r *Request) cookies() []*http.Cookie {
 // ClientIP returns the client address, using the configured resolver when set.
 func (r *Request) ClientIP() string {
 	remote := r.reader.RemoteAddr()
-	if r.services.settings.ipResolver != nil {
-		return r.services.settings.ipResolver(remote)
+	if r.deps.settings.ipResolver != nil {
+		return r.deps.settings.ipResolver(remote)
 	}
 
 	host, _, err := net.SplitHostPort(remote)

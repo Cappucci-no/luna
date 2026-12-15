@@ -3,6 +3,7 @@ package luna
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -14,9 +15,19 @@ import (
 
 // Run builds the Engine, listens on the configured address, and shuts down on
 // SIGINT or SIGTERM. A normal shutdown returns nil. Applications are single-use.
+//
+// Run also installs the application logger as slog.Default, because logging
+// belongs to the process rather than to one module. New and Serve leave the
+// process logger alone, so an embedded application keeps its host's logging.
 func (app *App) Run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if err := app.prepare(); err != nil {
+		return err
+	}
+
+	slog.SetDefault(app.logger)
 
 	engine, err := app.Mux.Engine()
 	if err != nil {
@@ -25,6 +36,7 @@ func (app *App) Run() error {
 
 	listener, err := net.Listen("tcp", app.config.Addr)
 	if err != nil {
+		app.logger.Error("listen failed", "addr", app.config.Addr, "error", err)
 		return err
 	}
 
@@ -36,6 +48,10 @@ func (app *App) Run() error {
 // Shutdown with the configured timeout; an existing Shutdown keeps the first
 // caller's context.
 func (app *App) Serve(ctx context.Context, listener net.Listener) error {
+	if err := app.prepare(); err != nil {
+		return err
+	}
+
 	engine, err := app.Mux.Engine()
 	if err != nil {
 		return err
@@ -54,6 +70,7 @@ func (app *App) serve(ctx context.Context, target engine.Engine, listener net.Li
 	select {
 	case err := <-served:
 		if !normalServeExit(err) {
+			app.logger.Error("server failed", "error", err)
 			return errors.Join(err, app.Close())
 		}
 
@@ -130,7 +147,8 @@ func (app *App) drainServe(ctx context.Context, served <-chan error) error {
 }
 
 // Shutdown starts one shared drain. The first caller supplies its context;
-// concurrent and later callers wait for and receive the same result.
+// concurrent and later callers wait for and receive the same result. Service
+// shutdown hooks run after the drain, in reverse registration order.
 func (app *App) Shutdown(ctx context.Context) error {
 	app.shutdownOnce.Do(func() {
 		engine, err := app.Mux.Engine()
@@ -141,18 +159,26 @@ func (app *App) Shutdown(ctx context.Context) error {
 
 		if err := engine.Shutdown(ctx); err != nil {
 			app.shutdownErr = errors.Join(err, app.Close())
+			return
 		}
+
+		app.shutdownErr = app.runShutdownHooks(ctx)
 	})
 
 	return app.shutdownErr
 }
 
-// Close immediately stops the engine, closing its listeners and connections.
+// Close immediately stops the engine, closing its listeners and connections, and
+// tears the application services down. Hooks get their own deadline bounded by
+// Config.ShutdownTimeout because Close carries no context.
 func (app *App) Close() error {
 	runner, err := app.Mux.Engine()
-	if err != nil {
-		return err
+	if err == nil {
+		err = runner.Close()
 	}
 
-	return runner.Close()
+	hookCtx, cancel := context.WithTimeout(context.Background(), app.config.ShutdownTimeout)
+	defer cancel()
+
+	return errors.Join(err, app.runShutdownHooks(hookCtx))
 }
