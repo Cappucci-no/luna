@@ -38,8 +38,13 @@ func newMux(options ...rest.Options) *rest.Mux {
 func serveStandard(t *testing.T, mux *rest.Mux) *native.Standard {
 	t.Helper()
 
-	engine := native.NewStandard()
-	mux.Handle(engine)
+	engine, err := native.NewStandard()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mux.Handle(engine); err != nil {
+		t.Fatal(err)
+	}
 
 	return engine
 }

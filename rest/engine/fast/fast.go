@@ -1,28 +1,31 @@
-// Package fast implements the engine contract on fasthttp, trading net/http's
-// standard semantics for throughput. It owns a Fiber-style route index: routes
-// are grouped by method and by the first three bytes of their static path
-// prefix, with routes that cannot be bucketed kept in a global candidate list.
-// Pattern syntax follows http.ServeMux: {$}, {name}, {name...}, trailing-slash
-// subtrees, host fallback, and GET also matching HEAD.
+// Package fast implements the engine contract on fasthttp with the same route
+// syntax and matching rules as http.ServeMux: {$}, {name}, {name...},
+// trailing-slash subtrees, host fallback, and GET also matching HEAD. It owns a
+// Fiber-style route index: routes are grouped by method and by the first three
+// bytes of their static path prefix, with routes that cannot be bucketed kept
+// in a global candidate list.
 //
 // Capabilities the core cannot express on fasthttp return rest.ErrNotSupported
 // instead of degrading silently:
 //
-//   - FileServer is available for OS paths (fasthttp.ServeFile) but not for an
-//     fs.FS, because fasthttp serves files by path.
-//   - HandlerRunner is unavailable: fasthttp has no http.Handler.
+//   - FileServer and HandlerRunner are available through the core's constrained
+//     net/http Response adapter; fs.FS file serving uses the same path as native.
 //   - Flusher is unavailable: fasthttp sends the response when the handler
 //     returns; use a streamed body writer for incremental output.
 package fast
 
 import (
+	"errors"
 	"html"
 	"net"
+	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 
 	"github.com/valyala/fasthttp"
 
+	"github.com/Cappucci-no/luna/rest"
 	"github.com/Cappucci-no/luna/rest/engine"
 )
 
@@ -31,18 +34,33 @@ type Engine struct {
 	tree *tree
 	srv  *fasthttp.Server
 
-	maxBodyBytes int64
-
 	mu        sync.Mutex
+	stopping  bool
 	listeners map[*trackedListener]struct{}
 	conns     map[net.Conn]struct{}
+
+	shutdown chan struct{}
 }
 
 // SetMaxBodyBytes implements engine.BodyLimiter. The limit is placed on the
 // fasthttp server so oversized bodies are rejected while reading, before they
-// reach a handler. Zero disables the framework limit.
-func (e *Engine) SetMaxBodyBytes(limit int64) {
-	e.maxBodyBytes = limit
+// reach a handler. Zero disables the framework limit; the largest int keeps
+// fasthttp from imposing its own 4 MiB default.
+func (e *Engine) SetMaxBodyBytes(limit int64) error {
+	if limit < 0 {
+		return rest.ErrInvalidBodyLimit
+	}
+	if int64(int(limit)) != limit {
+		return errors.New("fast: request body limit is out of range")
+	}
+
+	if limit == 0 {
+		e.srv.MaxRequestBodySize = int(^uint(0) >> 1)
+	} else {
+		e.srv.MaxRequestBodySize = int(limit)
+	}
+
+	return nil
 }
 
 // New builds a fasthttp engine. The Mux registers routes on it, so construction
@@ -54,11 +72,18 @@ func New() (engine.Engine, error) {
 // NewEngine builds the concrete fasthttp engine, for tests and for callers that
 // need its route index directly.
 func NewEngine() *Engine {
-	return &Engine{
+	e := &Engine{
 		tree:      newTree(),
 		listeners: make(map[*trackedListener]struct{}),
 		conns:     make(map[net.Conn]struct{}),
+		shutdown:  make(chan struct{}, 1),
 	}
+	e.srv = &fasthttp.Server{
+		Handler:   e.dispatch,
+		ConnState: e.connState,
+	}
+
+	return e
 }
 
 // Handle registers ep for pattern. It panics on an invalid or conflicting
@@ -68,37 +93,64 @@ func (e *Engine) Handle(pattern engine.Pattern, ep engine.Endpoint) {
 }
 
 // dispatch matches one request and runs its Endpoint, or writes the engine's own
-// reply the way http.ServeMux does: a trailing-slash redirect, a 405 with Allow,
-// or a 404.
+// reply the way http.ServeMux does: a path-cleaning redirect, a trailing-slash
+// redirect, a 405 with Allow, or a 404.
 func (e *Engine) dispatch(ctx *fasthttp.RequestCtx) {
-	path := string(ctx.URI().Path())
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			if cause, ok := recovered.(error); ok &&
+				(errors.Is(cause, engine.ErrAbort) || cause == http.ErrAbortHandler) {
+				// fasthttp has no per-request abort sentinel. Hijacking with no
+				// response and closing the connection is its equivalent: the
+				// buffered reply is not sent and no further request is served.
+				ctx.HijackSetNoResponse(true)
+				ctx.Hijack(func(conn net.Conn) { _ = conn.Close() })
+				return
+			}
+			panic(recovered)
+		}
+	}()
+
 	method := string(ctx.Method())
+	rawPath := string(ctx.URI().PathOriginal())
+	if rawPath == "" {
+		rawPath = "/"
+	}
+	path := rawPath
+	if method != "CONNECT" {
+		path = cleanPath(rawPath)
+	}
+
+	// Routing works on the escaped path, so an escaped slash stays inside one
+	// segment. The decoded path is used for the public request view and as a
+	// bucket filter; matching itself still uses the escaped segments.
+	decodedPath := pathUnescape(path)
 
 	host := ""
 	if len(e.tree.hosts) != 0 {
 		host = hostOnly(string(ctx.Host()))
 	}
 
-	result := e.tree.route(host, method, path)
+	result := e.tree.route(host, method, path, decodedPath)
+
+	// Mirror ServeMux's order: a trailing-slash redirect on the cleaned path
+	// wins, then an unclean path redirect, then the matched endpoint.
+	if path != rawPath {
+		if result.redirect != "" {
+			e.redirect(ctx, result.redirect, method)
+			return
+		}
+		e.redirect(ctx, path, method)
+		return
+	}
+
 	if result.ep != nil {
-		result.ep(writer{ctx: ctx}, reader{ctx: ctx, params: result.params, method: method, path: path})
+		result.ep(writer{ctx: ctx}, reader{ctx: ctx, params: result.params, method: method, path: decodedPath})
 		return
 	}
 
 	if result.redirect != "" {
-		target := result.redirect
-		if query := string(ctx.URI().QueryString()); query != "" {
-			target += "?" + query
-		}
-		ctx.Response.Header.Set("Location", target)
-		if method == "GET" || method == "HEAD" {
-			ctx.Response.Header.SetContentType("text/html; charset=utf-8")
-		}
-		ctx.SetStatusCode(fasthttp.StatusTemporaryRedirect)
-		if method == "GET" {
-			ctx.SetBodyString("<a href=\"" + html.EscapeString(target) + "\">Temporary Redirect</a>.\n\n")
-		}
-
+		e.redirect(ctx, result.redirect, method)
 		return
 	}
 
@@ -115,6 +167,55 @@ func (e *Engine) dispatch(ctx *fasthttp.RequestCtx) {
 
 	ctx.SetStatusCode(fasthttp.StatusNotFound)
 	ctx.SetBodyString("404 page not found\n")
+}
+
+// redirect sends the ServeMux-style temporary redirect to target, which is an
+// escaped path. The query is appended unchanged.
+func (e *Engine) redirect(ctx *fasthttp.RequestCtx, target, method string) {
+	location := redirectLocation(target, string(ctx.URI().QueryString()))
+	ctx.Response.Header.Set("Location", location)
+	ctx.SetStatusCode(fasthttp.StatusTemporaryRedirect)
+	if method == "GET" {
+		ctx.Response.Header.SetContentType("text/html; charset=utf-8")
+		ctx.SetBodyString("<a href=\"" + html.EscapeString(location) + "\">Temporary Redirect</a>.\n\n")
+	}
+}
+
+// redirectLocation keeps the escaped path's segment boundaries while escaping
+// raw non-ASCII bytes the way http.Redirect does.
+func redirectLocation(target, query string) string {
+	decoded, err := url.PathUnescape(target)
+	if err != nil {
+		if query != "" {
+			target += "?" + query
+		}
+		return hexEscapeNonASCII(target)
+	}
+
+	location := (&url.URL{Path: decoded, RawPath: target, RawQuery: query}).String()
+	return hexEscapeNonASCII(location)
+}
+
+func hexEscapeNonASCII(s string) string {
+	hex := "0123456789ABCDEF"
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			var b strings.Builder
+			b.Grow(len(s) + 2)
+			b.WriteString(s[:i])
+			for ; i < len(s); i++ {
+				if s[i] < 0x80 {
+					b.WriteByte(s[i])
+					continue
+				}
+				b.WriteByte('%')
+				b.WriteByte(hex[s[i]>>4])
+				b.WriteByte(hex[s[i]&0x0f])
+			}
+			return b.String()
+		}
+	}
+	return s
 }
 
 // hostOnly drops the port from a Host header so patterns match by name.

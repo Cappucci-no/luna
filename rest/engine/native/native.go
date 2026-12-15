@@ -10,14 +10,57 @@ package native
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"time"
 
 	"github.com/Cappucci-no/luna/rest"
 	"github.com/Cappucci-no/luna/rest/engine"
 )
+
+// Config holds the net/http server timeouts and header limit. Zero disables a
+// timeout or leaves the net/http default for MaxHeaderBytes.
+type Config struct {
+	ReadTimeout       time.Duration
+	ReadHeaderTimeout time.Duration
+	WriteTimeout      time.Duration
+	IdleTimeout       time.Duration
+	MaxHeaderBytes    int
+}
+
+// DefaultConfig returns the native engine defaults.
+func DefaultConfig() Config {
+	return Config{
+		ReadTimeout:       30 * time.Second,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       time.Minute,
+		MaxHeaderBytes:    1 << 20,
+	}
+}
+
+// validate rejects negative durations and header limits.
+func (c Config) validate() error {
+	if c.ReadTimeout < 0 {
+		return fmt.Errorf("native: ReadTimeout must not be negative")
+	}
+	if c.ReadHeaderTimeout < 0 {
+		return fmt.Errorf("native: ReadHeaderTimeout must not be negative")
+	}
+	if c.WriteTimeout < 0 {
+		return fmt.Errorf("native: WriteTimeout must not be negative")
+	}
+	if c.IdleTimeout < 0 {
+		return fmt.Errorf("native: IdleTimeout must not be negative")
+	}
+	if c.MaxHeaderBytes < 0 {
+		return fmt.Errorf("native: MaxHeaderBytes must not be negative")
+	}
+
+	return nil
+}
 
 // Standard is the built-in engine on net/http and http.ServeMux.
 type Standard struct {
@@ -27,23 +70,50 @@ type Standard struct {
 	maxBodyBytes int64
 }
 
-// New builds a Standard engine. The Mux registers routes on it, so construction
-// takes no arguments and cannot fail.
+// New builds a Standard engine with the default configuration.
 func New() (engine.Engine, error) {
-	return NewStandard(), nil
+	return NewStandard()
 }
 
 // NewStandard builds the concrete Standard engine, for tests and for callers that
-// use its http.Handler form directly.
-func NewStandard() *Standard {
-	return &Standard{mux: http.NewServeMux()}
+// use its http.Handler form directly. The http.Server is constructed with the
+// engine, so serving and draining always share one configured instance.
+func NewStandard(configure ...func(*Config)) (*Standard, error) {
+	config := DefaultConfig()
+	for _, apply := range configure {
+		if apply != nil {
+			apply(&config)
+		}
+	}
+	if err := config.validate(); err != nil {
+		return nil, err
+	}
+
+	mux := http.NewServeMux()
+	return &Standard{
+		mux: mux,
+		server: &http.Server{
+			Handler:           mux,
+			ReadTimeout:       config.ReadTimeout,
+			ReadHeaderTimeout: config.ReadHeaderTimeout,
+			WriteTimeout:      config.WriteTimeout,
+			IdleTimeout:       config.IdleTimeout,
+			MaxHeaderBytes:    config.MaxHeaderBytes,
+		},
+	}, nil
 }
 
 // SetMaxBodyBytes implements engine.BodyLimiter. A positive limit wraps each
 // request body with http.MaxBytesReader before the handler runs; zero disables
 // the limit.
-func (s *Standard) SetMaxBodyBytes(limit int64) {
+func (s *Standard) SetMaxBodyBytes(limit int64) error {
+	if limit < 0 {
+		return rest.ErrInvalidBodyLimit
+	}
+
 	s.maxBodyBytes = limit
+
+	return nil
 }
 
 // Handle registers ep for pattern on the underlying ServeMux.
@@ -59,18 +129,33 @@ func (s *Standard) Handle(pattern engine.Pattern, ep engine.Endpoint) {
 			r.Body = http.MaxBytesReader(w, r.Body, limit)
 		}
 
-		ep(writer{raw: w, request: r}, reader{request: r})
+		run(ep, writer{raw: w, request: r}, reader{request: r})
 	}))
+}
+
+// run invokes ep and converts the framework abort signal into net/http's abort
+// sentinel. Other panics, including http.ErrAbortHandler itself, pass through.
+func run(ep engine.Endpoint, w engine.ResponseWriter, r engine.RequestReader) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			if cause, ok := recovered.(error); ok && errors.Is(cause, engine.ErrAbort) {
+				panic(http.ErrAbortHandler)
+			}
+			panic(recovered)
+		}
+	}()
+
+	ep(w, r)
 }
 
 // Serve runs the engine on listener.
 func (s *Standard) Serve(listener net.Listener) error {
-	return s.httpServer().Serve(listener)
+	return s.server.Serve(listener)
 }
 
 // Shutdown drains the engine.
 func (s *Standard) Shutdown(ctx context.Context) error {
-	return s.httpServer().Shutdown(ctx)
+	return s.server.Shutdown(ctx)
 }
 
 // ServeHTTP implements http.Handler for tests and standard-library use.
@@ -80,16 +165,7 @@ func (s *Standard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // Close immediately closes the underlying server's listeners and connections.
 func (s *Standard) Close() error {
-	return s.httpServer().Close()
-}
-
-// httpServer returns the http.Server, creating it on first use.
-func (s *Standard) httpServer() *http.Server {
-	if s.server == nil {
-		s.server = &http.Server{Handler: s.mux}
-	}
-
-	return s.server
+	return s.server.Close()
 }
 
 // reader adapts *http.Request to engine.RequestReader, reading params that
@@ -160,103 +236,59 @@ func (w writer) DelHeader(key string)        { w.raw.Header().Del(key) }
 func (w writer) WriteHeader(status int)      { w.raw.WriteHeader(status) }
 func (w writer) Write(p []byte) (int, error) { return w.raw.Write(p) }
 
+// CanFlush reports whether the underlying native writer supports flushing.
+func (w writer) CanFlush() bool {
+	if _, ok := w.raw.(http.Flusher); ok {
+		return true
+	}
+	_, ok := w.raw.(interface{ FlushError() error })
+
+	return ok
+}
+
+// Flush sends buffered output through the underlying native writer, including
+// any flush error surfaced by net/http.
+func (w writer) Flush() error {
+	return http.NewResponseController(w.raw).Flush()
+}
+
 // ServeFile implements rest.FileServer through net/http, keeping its conditional
-// requests, ranges and HEAD handling. The reply is tracked as committed once
-// net/http starts writing.
+// requests, ranges and HEAD handling. Status, size and commitment stay owned by
+// the core Response through the http.ResponseWriter adapter.
 func (w writer) ServeFile(c *rest.Context, name string) error {
 	if c.Committed() {
 		return rest.ErrResponseCommitted
 	}
 
-	c.Response.PublishHeaders()
-
-	recorder := newRecorder(w.raw)
+	target := c.Response.HTTPWriter()
 	if files := c.Files(); files != nil {
-		http.ServeFileFS(recorder, w.request, files, name)
+		http.ServeFileFS(target, w.request, files, name)
 	} else {
-		http.ServeFile(recorder, w.request, name)
+		http.ServeFile(target, w.request, name)
 	}
 
-	c.Response.Commit(recorder.status(), recorder.written)
+	if !c.Committed() {
+		c.Response.WriteHeader(http.StatusOK)
+	}
 
 	return nil
 }
 
-// ServeHTTP implements rest.HandlerRunner: it runs handler on the native request
-// and writer, then reports the status and size it produced so the reply stays
-// tracked. A handler that writes nothing is still treated as the final reply.
+// ServeHTTP implements rest.HandlerRunner: it runs handler through the core
+// Response adapter. A handler that finishes without writing still produces a
+// committed 200 reply.
 func (w writer) ServeHTTP(c *rest.Context, handler http.Handler) error {
 	if c.Committed() {
 		return rest.ErrResponseCommitted
 	}
 
-	c.Response.PublishHeaders()
+	handler.ServeHTTP(c.Response.HTTPWriter(), w.request)
 
-	recorder := newRecorder(w.raw)
-	handler.ServeHTTP(recorder, w.request)
-
-	c.Response.Commit(recorder.status(), recorder.written)
+	if !c.Committed() {
+		c.Response.WriteHeader(http.StatusOK)
+	}
 
 	return nil
-}
-
-// Flush implements rest.Flusher when the underlying writer supports flushing.
-func (w writer) Flush() {
-	if flusher, ok := w.raw.(http.Flusher); ok {
-		flusher.Flush()
-	}
-}
-
-// recorder observes what net/http or a wrapped handler writes.
-type recorder struct {
-	http.ResponseWriter
-
-	code    int
-	written int64
-}
-
-// newRecorder wraps raw so net/http helpers and standard handlers keep their
-// optional interfaces through Unwrap.
-func newRecorder(raw http.ResponseWriter) *recorder {
-	return &recorder{ResponseWriter: raw}
-}
-
-func (w *recorder) WriteHeader(status int) {
-	if w.code == 0 {
-		w.code = status
-	}
-
-	w.ResponseWriter.WriteHeader(status)
-}
-
-func (w *recorder) Write(data []byte) (int, error) {
-	if w.code == 0 {
-		w.code = http.StatusOK
-	}
-
-	n, err := w.ResponseWriter.Write(data)
-	w.written += int64(n)
-
-	return n, err
-}
-
-// Flush forwards to the wrapped writer so streaming stays intact.
-func (w *recorder) Flush() {
-	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
-		flusher.Flush()
-	}
-}
-
-// Unwrap exposes the wrapped writer to http.ResponseController.
-func (w *recorder) Unwrap() http.ResponseWriter { return w.ResponseWriter }
-
-// status reports the written status, defaulting to 200 as net/http does.
-func (w *recorder) status() int {
-	if w.code == 0 {
-		return http.StatusOK
-	}
-
-	return w.code
 }
 
 // ensure the adapters satisfy the contracts they mirror.

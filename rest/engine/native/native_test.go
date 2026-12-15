@@ -29,8 +29,13 @@ func newMux(configure func(*rest.Options)) *rest.Mux {
 func serve(t *testing.T, mux *rest.Mux, method, target, contentType, body string) *httptest.ResponseRecorder {
 	t.Helper()
 
-	engine := native.NewStandard()
-	mux.Handle(engine)
+	engine, err := native.NewStandard()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mux.Handle(engine); err != nil {
+		t.Fatal(err)
+	}
 
 	request := httptest.NewRequest(method, target, strings.NewReader(body))
 	if contentType != "" {
@@ -61,8 +66,13 @@ func TestFileServesFromConfiguredFS(t *testing.T) {
 	request.Header.Set("Range", "bytes=0-1")
 	recorder := httptest.NewRecorder()
 
-	engine := native.NewStandard()
-	mux.Handle(engine)
+	engine, err := native.NewStandard()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mux.Handle(engine); err != nil {
+		t.Fatal(err)
+	}
 	engine.ServeHTTP(recorder, request)
 	if recorder.Code != http.StatusPartialContent || recorder.Body.String() != "he" {
 		t.Fatalf("range: %d %q", recorder.Code, recorder.Body.String())
@@ -112,8 +122,13 @@ func TestFlushReachesWriter(t *testing.T) {
 	mux := newMux(nil)
 	mux.Get("/", func(c *rest.Context) error { return c.Flush() })
 
-	engine := native.NewStandard()
-	mux.Handle(engine)
+	engine, err := native.NewStandard()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mux.Handle(engine); err != nil {
+		t.Fatal(err)
+	}
 
 	recorder := httptest.NewRecorder()
 	engine.ServeHTTP(recorder, httptest.NewRequest("GET", "/", nil))

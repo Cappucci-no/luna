@@ -11,10 +11,17 @@ import (
 // ErrResponseCommitted reports an attempt to change a reply that was already sent.
 var ErrResponseCommitted = errors.New("rest: response already committed")
 
+// ErrResponseFinalizing reports an attempt to declare a new reply while
+// OnResponse callbacks are running or after settlement has completed.
+var ErrResponseFinalizing = errors.New("rest: response is finalizing")
+
 // ErrNoEngine reports that a Mux has no engine builder, so it cannot be served.
 // The application layer supplies the default engine; a Mux used on its own must
 // pass one.
 var ErrNoEngine = errors.New("rest: no engine configured")
+
+// ErrInvalidBodyLimit reports a negative request body limit.
+var ErrInvalidBodyLimit = errors.New("rest: invalid request body limit")
 
 // ErrNotSupported reports that the serving Engine lacks a requested capability.
 // Wrapped failures name the capability, so errors.Is matches this sentinel.
@@ -105,8 +112,7 @@ func statusOf(err error) (int, error) {
 
 // delContentLength drops any stale length before a new error body is written.
 func delContentLength(c *Context) {
-	c.Response.writer.DelHeader("Content-Length")
-	delete(c.Response.explicit, "Content-Length")
+	c.Response.header.Del("Content-Length")
 }
 
 // logError records err with the request method and path.

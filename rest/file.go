@@ -1,8 +1,8 @@
 package rest
 
-// FileServer is an optional capability: an Engine serves files from its own
-// request and writer, so conditional requests, ranges and HEAD keep their native
-// semantics. The Engine stays responsible for marking the reply committed.
+// FileServer is an optional capability: an Engine serves files through the core
+// Response adapter, so conditional requests, ranges and HEAD keep their native
+// semantics and commitment stays in Response.
 type FileServer interface {
 	ServeFile(c *Context, name string) error
 }
@@ -17,10 +17,6 @@ func (c *Context) File(name string) error {
 	server, ok := c.Response.writer.(FileServer)
 	if !ok {
 		return unsupported("file serving")
-	}
-
-	if c.Response.pending.disposition != "" {
-		c.Response.publish("Content-Disposition", c.Response.pending.disposition)
 	}
 
 	return server.ServeFile(c, name)

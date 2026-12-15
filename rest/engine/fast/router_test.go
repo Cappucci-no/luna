@@ -376,8 +376,10 @@ func TestFastMatchesServeMux(t *testing.T) {
 	for _, route := range routes {
 		body := route.body
 		mux.Method(route.method, route.path, textHandler(body))
-		native.HandleFunc(route.method+" "+route.path, func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = w.Write([]byte(body))
+		native.HandleFunc(route.method+" "+route.path, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodHead {
+				_, _ = w.Write([]byte(body))
+			}
 		})
 	}
 
@@ -407,6 +409,17 @@ func TestFastMatchesServeMux(t *testing.T) {
 		{"GET", "/missing"},
 		{"GET", "/g/h/i"},
 		{"GET", "/g/h/j"},
+		{"GET", "/a//b"},
+		{"GET", "/a/../a/b"},
+		{"GET", "/a/%2e%2e/a/b"},
+		{"GET", "/a/%2e/b"},
+		{"GET", "/a/b%2Fc"},
+		{"GET", "/a%2Fb"},
+		{"GET", "/docs%2Fa"},
+		{"GET", "/ab%2Fc"},
+		{"HEAD", "/a"},
+		{"HEAD", "/docs"},
+		{"GET", "/a/b?x=%2F"},
 	} {
 		got := dispatch(t, mux, test.method, test.target, "", nil)
 
@@ -423,6 +436,17 @@ func TestFastMatchesServeMux(t *testing.T) {
 				test.method, test.target,
 				got.status, got.body, got.header.Get("Allow"), got.header.Get("Location"),
 				rec.Code, rec.Body.String(), result.Header.Get("Allow"), result.Header.Get("Location"))
+		}
+		if rec.Code == http.StatusTemporaryRedirect ||
+			rec.Code == http.StatusNotFound ||
+			rec.Code == http.StatusMethodNotAllowed {
+			if got.header.Get("Content-Type") != result.Header.Get("Content-Type") ||
+				got.header.Get("X-Content-Type-Options") != result.Header.Get("X-Content-Type-Options") {
+				t.Fatalf("%s %s headers: fast=(%q %q) native=(%q %q)",
+					test.method, test.target,
+					got.header.Get("Content-Type"), got.header.Get("X-Content-Type-Options"),
+					result.Header.Get("Content-Type"), result.Header.Get("X-Content-Type-Options"))
+			}
 		}
 	}
 }

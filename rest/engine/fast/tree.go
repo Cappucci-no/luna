@@ -145,35 +145,37 @@ func (t *tree) add(host, method, path string, ep engine.Endpoint) {
 // route looks up host, method and path. It returns one of: a matched endpoint
 // and params; a trailing-slash redirect target; or the methods allowed when the
 // path matches but the method does not.
-func (t *tree) route(host, method, path string) route {
-	if entry, params, ok := t.match(host, method, path); ok {
-		return route{ep: entry.ep, params: params}
-	}
+func (t *tree) route(host, method, path, decodedPath string) route {
+	entry, params, matched := t.match(host, method, path, decodedPath)
 
 	// Like ServeMux, a path without a trailing slash redirects when adding one
-	// produces an exact match (a trailing-slash subtree or a {$} pattern).
-	if path != "" && !strings.HasSuffix(path, "/") {
+	// produces an exact match, even when a more general pattern already matches.
+	if (!matched || !entry.exact(path)) && path != "" && !strings.HasSuffix(path, "/") {
 		target := path + "/"
-		if entry, _, ok := t.match(host, method, target); ok && entry.exact(target) {
+		if redirectEntry, _, ok := t.match(host, method, target, decodedPath+"/"); ok && redirectEntry.exact(target) {
 			return route{redirect: target}
 		}
 	}
 
-	return route{allowed: t.allowedMethods(host, path)}
+	if matched {
+		return route{ep: entry.ep, params: params}
+	}
+
+	return route{allowed: t.allowedMethods(host, path, decodedPath)}
 }
 
 // match finds a route for host, method and path, trying a host-specific index
 // before falling back to the host-agnostic one.
-func (t *tree) match(host, method, path string) (*routeEntry, []param, bool) {
+func (t *tree) match(host, method, path, decodedPath string) (*routeEntry, []param, bool) {
 	if host != "" {
 		if scope := t.hosts[host]; scope != nil {
-			if entry, params, ok := scope.lookup(method, path); ok {
+			if entry, params, ok := scope.lookup(method, path, decodedPath); ok {
 				return entry, params, true
 			}
 		}
 	}
 	if t.any != nil {
-		if entry, params, ok := t.any.lookup(method, path); ok {
+		if entry, params, ok := t.any.lookup(method, path, decodedPath); ok {
 			return entry, params, true
 		}
 	}
@@ -182,16 +184,16 @@ func (t *tree) match(host, method, path string) (*routeEntry, []param, bool) {
 }
 
 // lookup prefers the exact method, then GET for HEAD, then a methodless route.
-func (h *hostIndex) lookup(method, path string) (*routeEntry, []param, bool) {
+func (h *hostIndex) lookup(method, path, decodedPath string) (*routeEntry, []param, bool) {
 	if index := h.methods[method]; index != nil {
-		if entry, params, ok := index.find(path); ok {
+		if entry, params, ok := index.find(path, decodedPath); ok {
 			return entry, params, true
 		}
 	}
 
 	if method == "HEAD" {
 		if index := h.methods["GET"]; index != nil {
-			if entry, params, ok := index.find(path); ok {
+			if entry, params, ok := index.find(path, decodedPath); ok {
 				return entry, params, true
 			}
 		}
@@ -199,7 +201,7 @@ func (h *hostIndex) lookup(method, path string) (*routeEntry, []param, bool) {
 
 	if method != "" {
 		if index := h.methods[""]; index != nil {
-			if entry, params, ok := index.find(path); ok {
+			if entry, params, ok := index.find(path, decodedPath); ok {
 				return entry, params, true
 			}
 		}
@@ -211,9 +213,9 @@ func (h *hostIndex) lookup(method, path string) (*routeEntry, []param, bool) {
 // find scans the candidates for one method. The global list and the list for
 // the request's three-byte prefix are merged in specificity order; the prefix
 // key only filters, every candidate still runs the full pattern match.
-func (m *methodIndex) find(path string) (*routeEntry, []param, bool) {
+func (m *methodIndex) find(path, decodedPath string) (*routeEntry, []param, bool) {
 	global := m.buckets[""]
-	key := requestBucket(path)
+	key := requestBucket(decodedPath)
 	if key == "" {
 		return findIn(global, path)
 	}
@@ -271,19 +273,23 @@ func (r *routeEntry) match(path string) ([]param, bool) {
 		first, next := firstSegment(rest)
 		switch seg.kind {
 		case segmentLiteral:
-			if first != seg.literal {
+			if seg.literal == "/" {
+				if rest != "/" {
+					return nil, false
+				}
+			} else if first != seg.literal {
 				return nil, false
 			}
 			rest = next
 		case segmentSingle:
-			if first == "/" {
+			if rest == "/" {
 				return nil, false
 			}
 			params = append(params, param{name: seg.name, value: first})
 			rest = next
 		case segmentMulti:
 			if seg.name != "" {
-				params = append(params, param{name: seg.name, value: rest[1:]})
+				params = append(params, param{name: seg.name, value: pathUnescape(rest[1:])})
 			}
 			return params, true
 		default:
@@ -294,10 +300,16 @@ func (r *routeEntry) match(path string) ([]param, bool) {
 	return params, rest == ""
 }
 
-// exact reports whether r is the exact pattern for path rather than a subtree
-// match. It mirrors ServeMux's exactMatch check used for trailing-slash
-// redirects: the pattern has one segment per slash in path.
+// exact reports whether r is an exact match for path rather than a non-empty
+// multi-wildcard subtree match. It mirrors ServeMux's exactMatch.
 func (r *routeEntry) exact(path string) bool {
+	if r.segments[len(r.segments)-1].kind != segmentMulti {
+		return true
+	}
+	if len(path) > 0 && path[len(path)-1] != '/' {
+		return false
+	}
+
 	return len(r.segments) == strings.Count(path, "/")
 }
 
@@ -313,16 +325,16 @@ func firstSegment(path string) (seg, rest string) {
 		i = len(path)
 	}
 
-	return path[:i], path[i:]
+	return pathUnescape(path[:i]), path[i:]
 }
 
 // allowedMethods collects the methods that would match path (and path+"/", as
 // ServeMux does for redirects) across the host-specific and hostless indexes.
-func (t *tree) allowedMethods(host, path string) []string {
+func (t *tree) allowedMethods(host, path, decodedPath string) []string {
 	set := map[string]bool{}
-	t.collectAllowed(host, path, set)
+	t.collectAllowed(host, path, decodedPath, set)
 	if path != "" && !strings.HasSuffix(path, "/") {
-		t.collectAllowed(host, path+"/", set)
+		t.collectAllowed(host, path+"/", decodedPath+"/", set)
 	}
 	if set["GET"] {
 		set["HEAD"] = true
@@ -337,23 +349,23 @@ func (t *tree) allowedMethods(host, path string) []string {
 	return allowed
 }
 
-func (t *tree) collectAllowed(host, path string, set map[string]bool) {
+func (t *tree) collectAllowed(host, path, decodedPath string, set map[string]bool) {
 	if host != "" {
 		if scope := t.hosts[host]; scope != nil {
-			scope.collectAllowed(path, set)
+			scope.collectAllowed(path, decodedPath, set)
 		}
 	}
 	if t.any != nil {
-		t.any.collectAllowed(path, set)
+		t.any.collectAllowed(path, decodedPath, set)
 	}
 }
 
-func (h *hostIndex) collectAllowed(path string, set map[string]bool) {
+func (h *hostIndex) collectAllowed(path, decodedPath string, set map[string]bool) {
 	for method, index := range h.methods {
 		if method == "" {
 			continue
 		}
-		if _, _, ok := index.find(path); ok {
+		if _, _, ok := index.find(path, decodedPath); ok {
 			set[method] = true
 		}
 	}

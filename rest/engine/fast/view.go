@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 
 	"github.com/valyala/fasthttp"
@@ -100,21 +100,64 @@ func (w writer) Write(data []byte) (int, error) {
 	return w.ctx.Write(data)
 }
 
-// ServeFile implements rest.FileServer for OS paths. fasthttp serves files by
-// path, so an fs.FS reply reports rest.ErrNotSupported instead.
+// request builds the synthetic net/http request used by native capabilities.
+// fasthttp has already buffered the body, so a snapshot reader is sufficient.
+func (w writer) request(c *rest.Context) *http.Request {
+	body := w.ctx.Request.Body()
+	request := &http.Request{
+		Method:     string(w.ctx.Method()),
+		URL:        &url.URL{Path: c.Req.Path(), RawQuery: string(w.ctx.URI().QueryString())},
+		Proto:      "HTTP/1.1",
+		ProtoMajor: 1,
+		ProtoMinor: 1,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(bytes.NewReader(body)),
+		Host:       string(w.ctx.Host()),
+		RequestURI: string(w.ctx.RequestURI()),
+		RemoteAddr: w.ctx.RemoteAddr().String(),
+	}
+	w.ctx.Request.Header.VisitAll(func(key, value []byte) {
+		request.Header.Add(string(key), string(value))
+	})
+
+	return request
+}
+
+// ServeFile implements rest.FileServer through net/http's file serving on the
+// core Response adapter, so conditional requests, ranges, HEAD, fs.FS and the
+// response state machine behave identically to the native engine.
 func (w writer) ServeFile(c *rest.Context, name string) error {
 	if c.Committed() {
 		return rest.ErrResponseCommitted
 	}
 
-	if c.Files() != nil {
-		return fmt.Errorf("%w: file serving from fs.FS on fasthttp", rest.ErrNotSupported)
+	target := c.Response.HTTPWriter()
+	if files := c.Files(); files != nil {
+		http.ServeFileFS(target, w.request(c), files, name)
+	} else {
+		http.ServeFile(target, w.request(c), name)
 	}
 
-	c.Response.PublishHeaders()
+	if !c.Committed() {
+		c.Response.WriteHeader(http.StatusOK)
+	}
 
-	fasthttp.ServeFile(w.ctx, name)
-	c.Response.Commit(w.ctx.Response.StatusCode(), int64(len(w.ctx.Response.Body())))
+	return nil
+}
+
+// ServeHTTP implements rest.HandlerRunner through the same constrained Response
+// adapter. A handler that finishes without writing still produces a committed
+// 200 reply.
+func (w writer) ServeHTTP(c *rest.Context, handler http.Handler) error {
+	if c.Committed() {
+		return rest.ErrResponseCommitted
+	}
+
+	handler.ServeHTTP(c.Response.HTTPWriter(), w.request(c))
+
+	if !c.Committed() {
+		c.Response.WriteHeader(http.StatusOK)
+	}
 
 	return nil
 }
@@ -125,5 +168,6 @@ var (
 	_ engine.FormParser     = reader{}
 	_ engine.BodyLimiter    = (*Engine)(nil)
 	_ rest.FileServer       = writer{}
+	_ rest.HandlerRunner    = writer{}
 	_ engine.Engine         = (*Engine)(nil)
 )

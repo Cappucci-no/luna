@@ -53,14 +53,15 @@ type FormParser interface {
 // BodyLimiter is an optional engine capability. The core supplies the configured
 // request body limit once, before routes are registered and served. The engine
 // enforces it at its request boundary; the core never wraps the body again. Zero
-// disables the limit.
+// disables the limit. An invalid or unrepresentable limit is a configuration
+// error returned before any route is registered.
 type BodyLimiter interface {
-	SetMaxBodyBytes(limit int64)
+	SetMaxBodyBytes(limit int64) error
 }
 
 // ResponseWriter is an engine's view of an outgoing response. It carries raw
 // header and body writes; status, size and commitment are tracked by the REST
-// core's Response, so no extra wrapper type is needed.
+// core's Response.
 type ResponseWriter interface {
 	SetHeader(key, value string)
 	AddHeader(key, value string)
@@ -68,4 +69,12 @@ type ResponseWriter interface {
 
 	WriteHeader(status int)
 	io.Writer
+}
+
+// Flusher is an optional engine capability for sending buffered output to the
+// client before the handler returns. CanFlush reports whether this connection
+// actually supports flushing; Flush propagates transport failures.
+type Flusher interface {
+	CanFlush() bool
+	Flush() error
 }

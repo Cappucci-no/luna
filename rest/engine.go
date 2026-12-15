@@ -15,4 +15,5 @@ type (
 	Form           = engine.Form
 	FormParser     = engine.FormParser
 	BodyLimiter    = engine.BodyLimiter
+	Flusher        = engine.Flusher
 )

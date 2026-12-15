@@ -7,8 +7,13 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"net"
 )
+
+// ErrAbort is the response abort signal. Engine boundaries turn it into a
+// connection abort in their native protocol rather than writing another reply.
+var ErrAbort = errors.New("engine: abort response")
 
 // Endpoint is what the REST core hands an Engine: a fully composed handler that
 // reads through r and writes through w. The Engine owns routing, captures path

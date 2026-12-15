@@ -126,6 +126,7 @@ func (e *recordingEngine) Close() error                   { return nil }
 func TestAppSelectsRESTEngine(t *testing.T) {
 	engine := &recordingEngine{}
 	opts := applicationOptions()
+	opts.REST.Config = func(c *rest.Config) { c.MaxBodyBytes = 0 }
 	// The builder only creates the engine; the Mux registers the routes on it.
 	opts.REST.Engine = func() (rest.Engine, error) { return engine, nil }
 	app := New(opts)

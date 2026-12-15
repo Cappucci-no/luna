@@ -38,8 +38,8 @@ func (h Handler) Through(middleware ...Middleware) Handler {
 }
 
 // HandlerRunner is an optional capability: an Engine runs a standard http.Handler
-// on its own native request and writer, then reports the resulting status and
-// size back to Response so commitment tracking stays intact.
+// through the core Response adapter, so status, header and size tracking stay in
+// Response.
 type HandlerRunner interface {
 	ServeHTTP(c *Context, handler http.Handler) error
 }

@@ -71,9 +71,9 @@ func serveHTTP(t *testing.T, mux *rest.Mux, method, target, contentType string, 
 	}
 
 	served := make(chan error, 1)
-	go func() { served <- engine.server().Serve(listener) }()
+	go func() { served <- engine.srv.Serve(listener) }()
 	defer func() {
-		_ = engine.server().ShutdownWithContext(context.Background())
+		_ = engine.srv.ShutdownWithContext(context.Background())
 		<-served
 	}()
 
@@ -220,15 +220,15 @@ func TestFormParsing(t *testing.T) {
 	}
 }
 
-func TestFileFromFSIsUnsupported(t *testing.T) {
+func TestFileFromFS(t *testing.T) {
 	mux := newMux(func(o *rest.Options) {
 		o.Files = fstest.MapFS{"hello.txt": &fstest.MapFile{Data: []byte("hello")}}
 	})
 	mux.Get("/", func(c *rest.Context) error { return c.File("hello.txt") })
 
 	got := dispatch(t, mux, "GET", "/", "", nil)
-	if got.status != 500 {
-		t.Fatalf("expected framework error reply, got %d %q", got.status, got.body)
+	if got.status != 200 || got.body != "hello" {
+		t.Fatalf("file: %d %q", got.status, got.body)
 	}
 }
 
@@ -266,7 +266,7 @@ func TestMuxConfiguresFastServerBodyLimit(t *testing.T) {
 	engine := NewEngine()
 	mux.Handle(engine)
 
-	if got := engine.server().MaxRequestBodySize; got != 1234 {
+	if got := engine.srv.MaxRequestBodySize; got != 1234 {
 		t.Fatalf("server body limit: %d", got)
 	}
 }

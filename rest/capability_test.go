@@ -72,7 +72,10 @@ func stubMux(t *testing.T, handler rest.Handler) *stubEngine {
 	t.Helper()
 
 	stub := &stubEngine{}
-	mux := newMux(rest.Options{Engine: func() (engine.Engine, error) { return stub, nil }})
+	mux := newMux(rest.Options{
+		Config: func(c *rest.Config) { c.MaxBodyBytes = 0 },
+		Engine: func() (engine.Engine, error) { return stub, nil },
+	})
 	mux.Get("/", handler)
 
 	if _, err := mux.Engine(); err != nil {
@@ -114,11 +117,14 @@ func TestEngineIsRequired(t *testing.T) {
 func TestEngineRunsOnce(t *testing.T) {
 	calls := 0
 	stub := &stubEngine{}
-	mux := newMux(rest.Options{Engine: func() (engine.Engine, error) {
-		calls++
+	mux := newMux(rest.Options{
+		Config: func(c *rest.Config) { c.MaxBodyBytes = 0 },
+		Engine: func() (engine.Engine, error) {
+			calls++
 
-		return stub, nil
-	}})
+			return stub, nil
+		},
+	})
 	mux.Get("/", func(c *rest.Context) error { return c.NoContent() })
 
 	first, err := mux.Engine()

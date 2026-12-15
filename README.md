@@ -52,12 +52,12 @@ maps that failure to 413. Anything an
 engine offers beyond this surface is reached through an optional capability (see
 Engine capabilities), never through a native request accessor.
 
-Response builders. Property methods return `*Context` so they chain before a content method; content methods return `error` so a handler can `return` the result:
+Response builders. Property methods return `*rest.Response` (reached through the embedded response) so they chain before a content method; content methods return `error` so a handler can `return` the result:
 
 ```go
-c.Status(code) *Context
-c.Header(name, value) *Context
-c.Cookie(cookie) *Context
+c.Status(code) *rest.Response
+c.Header(name, value) *rest.Response
+c.Cookie(cookie) *rest.Response
 
 c.JSON(v) error
 c.XML(v) error
@@ -68,11 +68,13 @@ c.Render(name, data) error
 c.NoContent() error
 c.Redirect(location) error
 c.Stream(reader, contentType) error
-c.StreamFunc(fn) error
+c.StreamFunc(func(*rest.Response) error) error
+c.Flush() error
 c.File(name) error
 c.Download(name, filename) error
-c.ServeHTTP(handler) error
 ```
+
+Standard-library handlers adapt through `rest.WrapHandler(http.Handler)` or `rest.WrapHandlerFunc(http.HandlerFunc)`; `Router.Handle` and `Router.HandleFunc` register them directly. The serving engine must implement `HandlerRunner`. `StreamFunc` receives the `Response` itself and writes through it; `Flush` sends buffered output when the engine implements `Flusher` and otherwise returns `rest.ErrNotSupported`.
 
 ```go
 return c.Status(201).
@@ -81,12 +83,11 @@ return c.Status(201).
 	JSON(user)
 ```
 
-Property methods set the pending response. Content methods replace its body or deferred producer while keeping the status and headers already set, so `c.Status(201).JSON(v)` yields a 201 JSON reply.
+Property methods set the pending response. Content methods declare a complete reply (default status, media metadata, body or deferred producer) and replace the previous declaration while keeping an explicit status set with `Status`, so `c.Status(201).JSON(v)` yields a 201 JSON reply. Replacing a declaration clears representation metadata from the old reply (`Content-Type`, `Content-Length`, `Location`, validators and related entity headers); ordinary explicit headers and cookies survive. An explicit header set after the replacement wins over the declaration's framework default.
 
 `c.Header` and `c.Cookie` set explicit fields that survive into the final reply, including an error reply, so middleware can add them even after `next` returns. Framework-generated fields (`Content-Type`, `Location`, `Content-Disposition`) belong to the current declaration and are replaced along with it.
 
-Encoding and device writes happen after the middleware returns; each matched request
-goes through the handler, error handling, `OnResponse` finalizers, and the final write. `JSON`, `XML`, and `Render` encode before the first byte is written, so an encoding failure becomes a clean error response. `204`, `205`, and `304` skip the body and its encoding. Register `c.OnResponse(func(*rest.Response))` to observe the final status or add a header right before commit.
+Declared output is written after the handler and error handling complete; each matched request goes through the handler, error handling, `OnResponse` finalizers, and the final write. `JSON` and `XML` encode at declaration time, so an encoding failure becomes a clean error reply. `Render` and `StreamFunc` run when the reply is written, except for `HEAD` and statuses that forbid a body. `204`, `205`, and `304` suppress the body and skip JSON/XML encoding. Register `c.OnResponse(func(*rest.Response))` to observe the final status or add a header right before commit.
 
 ## Errors
 
@@ -116,8 +117,9 @@ app.SetErrorHandler(func(c *rest.Context, err error) {
 `SetErrorHandler(nil)` restores the default. Handler, middleware, response-write and
 error-handler panics are recovered and logged with the panic value and stack; while
 the response is uncommitted the default error handler renders a 500. `http.ErrAbortHandler`
-is forwarded to the server so it aborts the connection. Errors and panics that occur
-after a response is committed are logged only.
+is forwarded to the server so it aborts the connection. A business error after a
+response is committed is logged without replacing the reply; a panic or write
+failure after commitment aborts the connection so a partial reply cannot continue.
 
 ## Routing
 
@@ -353,7 +355,9 @@ app := luna.New(luna.Options{
 ```
 
 The Mux calls the engine builder once, on the first `Engine()` request, then hands
-every registered route to `Handle`. A Mux without an engine builder reports `rest.ErrNoEngine`;
+every registered route to `Handle`. Engine construction and route registration
+failures are reported once and retained; a failed engine is closed and never
+published. A Mux without an engine builder reports `rest.ErrNoEngine`;
 `luna.New` fills in `native.New`, so an application gets the standard engine
 without configuring anything.
 
@@ -365,17 +369,18 @@ reader or response writer it was handed, never a native accessor in the public A
 
 | Capability      | Core method   | `native`      | `fast`           | Missing |
 | --------------- | ------------- | ------------- | ---------------- | ------- |
-| `FileServer`    | `c.File`      | full (ranges) | OS paths only    | `ErrNotSupported` |
-| `HandlerRunner` | `WrapHandler` | yes           | no               | `ErrNotSupported` |
+| `FileServer`    | `c.File`      | full (ranges) | full via adapter | `ErrNotSupported` |
+| `HandlerRunner` | `WrapHandler` | yes           | yes via adapter  | `ErrNotSupported` |
 | `Flusher`       | `c.Flush`     | yes           | no               | `ErrNotSupported` |
 | `FormParser`    | form binding  | yes           | yes              | `ErrNotSupported` |
-| `BodyLimiter`   | `Config.MaxBodyBytes` | yes  | yes (server pre-read) | limit not applied |
+| `BodyLimiter`   | `Config.MaxBodyBytes` | yes  | yes (server pre-read) | initialization error |
 
 A capability implementation owns its native handling — ranges, conditional
 requests and HEAD for files, status and size tracking for wrapped handlers — while
-`Response` keeps ownership of `committed`, `status` and `size`. Capabilities that
-produce the reply call `c.Response.PublishHeaders()` first and finish with
-`c.Response.Commit(status, size)`.
+`Response` keeps ownership of the response phase, status and size. Native
+handlers and file serving receive `Response.HTTPWriter()`, a constrained
+`http.ResponseWriter` that mutates the pending header map and routes status,
+body and flush operations through `Response`.
 
 `fast` routes with the same `http.ServeMux` pattern syntax, precedence and
 conflict rules as `native`, including trailing-slash redirects and GET/HEAD

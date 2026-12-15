@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -39,9 +40,19 @@ func TestPanicAfterCommitKeepsCommittedResponse(t *testing.T) {
 		panic("late boom")
 	})
 
-	response := serve(serveStandard(t, mux), "GET", "/", "", "")
-	if response.Code != http.StatusAccepted || response.Body.String() != "" {
-		t.Fatalf("response: %d %q", response.Code, response.Body.String())
+	engine := serveStandard(t, mux)
+	recorder := httptest.NewRecorder()
+	func() {
+		defer func() {
+			if recovered := recover(); recovered != http.ErrAbortHandler {
+				t.Fatalf("recovered: %v", recovered)
+			}
+		}()
+		engine.ServeHTTP(recorder, httptest.NewRequest("GET", "/", nil))
+	}()
+
+	if recorder.Code != http.StatusAccepted || recorder.Body.String() != "" {
+		t.Fatalf("response: %d %q", recorder.Code, recorder.Body.String())
 	}
 
 	if logged := logs.String(); !strings.Contains(logged, "late boom") || !strings.Contains(logged, `"stack"`) {
@@ -94,7 +105,7 @@ func TestErrorHandlerPanicBecomes500(t *testing.T) {
 func TestDeferredProducerPanicReturns500(t *testing.T) {
 	mux := newMux()
 	mux.Get("/", func(c *rest.Context) error {
-		return c.StreamFunc(func(rest.ResponseWriter) error {
+		return c.StreamFunc(func(*rest.Response) error {
 			panic("stream boom")
 		})
 	})
