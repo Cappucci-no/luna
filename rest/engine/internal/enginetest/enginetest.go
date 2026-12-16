@@ -24,7 +24,9 @@ import (
 )
 
 // New builds an engine for one contract run.
-type New func() (engine.Engine, error)
+// New is the engine factory a contract test supplies, the same shape an
+// application passes to rest.Options.Engine or luna.NewWithEngine.
+type New = engine.Factory
 
 // Run executes the engine contract against newEngine. Each subtest owns its
 // server and listener, so failures do not leak between capabilities.

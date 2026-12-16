@@ -3,6 +3,7 @@ package luna
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -45,12 +46,11 @@ func (e *lifecycleEngine) Close() error {
 	return nil
 }
 
-func shutdownOptions(target engine.Engine, timeout time.Duration) Options {
-	return Options{
-		Config: func(c *Config) { c.ShutdownTimeout = timeout },
-		REST: rest.Options{
-			Config: func(c *rest.Config) { c.MaxBodyBytes = 0 },
-			Engine: func() (engine.Engine, error) { return target, nil },
+func shutdownOptions(target engine.Engine, timeout time.Duration) (engine.Factory, Options) {
+	return func() (engine.Engine, error) { return target, nil }, Options{
+		Config: func(c *Config) {
+			c.Server.ShutdownTimeout = timeout
+			c.HTTP.MaxBodyBytes = 0
 		},
 	}
 }
@@ -62,7 +62,8 @@ func TestServeNormalNilDrainsWithoutClosing(t *testing.T) {
 		shutdown: func(context.Context) error { shutdownCalls.Add(1); return nil },
 		close:    func() error { closeCalls.Add(1); return nil },
 	}
-	app := New(shutdownOptions(target, time.Second))
+	factory, options := shutdownOptions(target, time.Second)
+	app := NewWithEngine(factory, options)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -95,7 +96,8 @@ func TestServeNormalExitHonorsShutdownTimeout(t *testing.T) {
 		},
 		close: func() error { unblock(); return nil },
 	}
-	app := New(shutdownOptions(target, 30*time.Millisecond))
+	factory, options := shutdownOptions(target, 30*time.Millisecond)
+	app := NewWithEngine(factory, options)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -138,7 +140,8 @@ func TestServeCancellationForcesBlockedClose(t *testing.T) {
 			return nil
 		},
 	}
-	app := New(shutdownOptions(target, 30*time.Millisecond))
+	factory, options := shutdownOptions(target, 30*time.Millisecond)
+	app := NewWithEngine(factory, options)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -165,5 +168,35 @@ func TestServeCancellationForcesBlockedClose(t *testing.T) {
 	}
 	if shutdownCalls.Load() != 1 || closeCalls.Load() == 0 {
 		t.Fatalf("lifecycle: shutdown=%d close=%d", shutdownCalls.Load(), closeCalls.Load())
+	}
+}
+
+func TestServeLeavesProcessLogger(t *testing.T) {
+	previous := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	factory, options := shutdownOptions(&lifecycleEngine{}, DefaultConfig().Server.ShutdownTimeout)
+	// One Config callback owns every setting, so composing options chains the
+	// callbacks instead of layering two of them.
+	configure := options.Config
+	options.Config = func(c *Config) {
+		configure(c)
+		c.Log.Format = "json"
+	}
+	app := NewWithEngine(factory, options)
+	app.Get("/", func(c *rest.Context) error { return c.NoContent() })
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer listener.Close()
+
+	if err := app.Serve(context.Background(), listener); err != nil {
+		t.Fatal(err)
+	}
+	if slog.Default() != previous {
+		t.Fatal("Serve changed the process logger")
 	}
 }

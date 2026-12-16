@@ -193,6 +193,12 @@ func (s *Standard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
 
+// Handler exposes the registered routes as an http.Handler, so a caller that
+// owns its own net/http server serves the same route set without Engine.Serve.
+func (s *Standard) Handler() http.Handler {
+	return s
+}
+
 // Close immediately closes the underlying server's listeners and connections.
 func (s *Standard) Close() error {
 	return s.server.Close()

@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"mime/multipart"
+	"net/http"
 	"net/url"
 )
 
@@ -83,4 +84,13 @@ type ResponseWriter interface {
 type Flusher interface {
 	CanFlush() bool
 	Flush() error
+}
+
+// HTTPServer is an optional engine capability: the engine exposes the routes it
+// registered through net/http's Handler interface, so a caller can serve them
+// with any net/http based server instead of Engine.Serve. An engine that cannot
+// produce such a handler omits this method, and the core reports the missing
+// capability.
+type HTTPServer interface {
+	Handler() http.Handler
 }

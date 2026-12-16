@@ -3,11 +3,13 @@ package luna
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Cappucci-no/luna/rest"
 	"github.com/Cappucci-no/luna/rest/engine/native"
@@ -39,7 +41,7 @@ func serve(t *testing.T, app *App, request *http.Request) *httptest.ResponseReco
 
 func TestAppRoutingAndMiddleware(t *testing.T) {
 	options := applicationOptions()
-	options.REST.Middleware = func(chain *rest.Chain) {
+	options.Middleware = func(chain *rest.Chain) {
 		chain.Append(func(c *rest.Context, next rest.Handler) error {
 			c.Header("X-Global", "yes")
 			return next(c)
@@ -75,8 +77,8 @@ func TestAppUsesCopiedRESTConfig(t *testing.T) {
 	config := rest.DefaultConfig()
 	config.MaxBodyBytes = 4
 	options := applicationOptions()
-	options.REST.Config = func(c *rest.Config) {
-		*c = config
+	options.Config = func(c *Config) {
+		c.HTTP = config
 	}
 	app := New(options)
 	config.MaxBodyBytes = 0
@@ -122,10 +124,9 @@ func (e *recordingEngine) Close() error                   { return nil }
 func TestAppSelectsRESTEngine(t *testing.T) {
 	engine := &recordingEngine{}
 	opts := applicationOptions()
-	opts.REST.Config = func(c *rest.Config) { c.MaxBodyBytes = 0 }
+	opts.Config = func(c *Config) { c.HTTP.MaxBodyBytes = 0 }
 	// The builder only creates the engine; the Mux registers the routes on it.
-	opts.REST.Engine = func() (rest.Engine, error) { return engine, nil }
-	app := New(opts)
+	app := NewWithEngine(func() (rest.Engine, error) { return engine, nil }, opts)
 	app.Get("/health", func(c *rest.Context) error { return c.Text("healthy") })
 
 	built, err := app.Mux.Engine()
@@ -160,5 +161,81 @@ func TestAppMiddlewareCreatesRouteScope(t *testing.T) {
 		if response.Code != 204 || response.Header().Get("X-Auth") != test.auth {
 			t.Fatalf("%s: status=%d auth=%q", test.path, response.Code, response.Header().Get("X-Auth"))
 		}
+	}
+}
+
+func TestRunInstallsProcessLogger(t *testing.T) {
+	previous := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	options := applicationOptions()
+	options.Config = func(c *Config) { c.Server.Addr = "not-an-address" }
+	options.Logger = slog.New(slog.NewJSONHandler(nopWriter{}, nil))
+	app := New(options)
+
+	// Run installs the logger before it listens, so a listen failure still proves
+	// the process was handed the application logger.
+	if err := app.Run(); err == nil {
+		t.Fatal("listen should fail")
+	}
+	if slog.Default() != app.Logger() {
+		t.Fatal("Run did not install the application logger")
+	}
+}
+
+// TestNewRegistersOptionRoutes proves Routes runs while the App is built, so a
+// module's own router function composes without a second wiring step.
+func TestNewRegistersOptionRoutes(t *testing.T) {
+	app := New(Options{Routes: func(r *rest.Router) {
+		r.Get("/ping", func(c *rest.Context) error { return c.Text("pong") })
+	}})
+
+	response := serve(t, app, httptest.NewRequest(http.MethodGet, "/ping", nil))
+	if response.Code != http.StatusOK || response.Body.String() != "pong" {
+		t.Fatalf("ping: %d %q", response.Code, response.Body.String())
+	}
+}
+
+// TestNewWithoutOptionsBuildsUsableApp proves the minimal entry point: no
+// Options, the default engine, routes registered directly on the app.
+func TestNewWithoutOptionsBuildsUsableApp(t *testing.T) {
+	app := New()
+	app.Get("/", func(c *rest.Context) error { return c.NoContent() })
+
+	if code := serve(t, app, httptest.NewRequest(http.MethodGet, "/", nil)).Code; code != http.StatusNoContent {
+		t.Fatalf("code %d", code)
+	}
+}
+
+// TestNewRejectsSecondOptions keeps configuration a single declaration: two
+// Options would need a merge policy the framework does not have.
+func TestNewRejectsSecondOptions(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("expected panic for a second Options")
+		}
+	}()
+
+	New(Options{}, Options{})
+}
+
+// TestRunContextStopsWhenCancelled proves the host's context owns the lifetime.
+func TestRunContextStopsWhenCancelled(t *testing.T) {
+	options := applicationOptions()
+	options.Config = func(config *Config) { config.Server.Addr = "127.0.0.1:0" }
+	app := New(options)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- app.RunContext(ctx) }()
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RunContext: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("RunContext did not return after cancellation")
 	}
 }

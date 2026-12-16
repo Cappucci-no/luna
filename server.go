@@ -23,24 +23,31 @@ func (app *App) Run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	return app.RunContext(ctx)
+}
+
+// RunContext is Run with the caller's cancellation instead of the process
+// signals, so a host that already manages signals or deadlines owns them. It
+// serves until ctx is cancelled and returns the same errors Run does.
+func (app *App) RunContext(ctx context.Context) error {
 	if err := app.prepare(); err != nil {
 		return err
 	}
 
 	slog.SetDefault(app.logger)
 
-	engine, err := app.Mux.Engine()
+	target, err := app.Mux.Engine()
 	if err != nil {
 		return err
 	}
 
-	listener, err := net.Listen("tcp", app.config.Addr)
+	listener, err := net.Listen("tcp", app.config.Server.Addr)
 	if err != nil {
-		app.logger.Error("listen failed", "addr", app.config.Addr, "error", err)
+		app.logger.Error("listen failed", "addr", app.config.Server.Addr, "error", err)
 		return err
 	}
 
-	return app.serve(ctx, engine, listener)
+	return app.serve(ctx, target, listener)
 }
 
 // Serve builds the Engine and serves on an existing listener until ctx is
@@ -95,7 +102,7 @@ func normalServeExit(err error) bool {
 // shutdownContext gives a normal shutdown the configured deadline while keeping
 // values from the caller's context.
 func (app *App) shutdownContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(ctx), app.config.ShutdownTimeout)
+	return context.WithTimeout(context.WithoutCancel(ctx), app.config.Server.ShutdownTimeout)
 }
 
 // shutdownWithin starts or joins the shared shutdown and returns when it
@@ -177,7 +184,7 @@ func (app *App) Close() error {
 		err = runner.Close()
 	}
 
-	hookCtx, cancel := context.WithTimeout(context.Background(), app.config.ShutdownTimeout)
+	hookCtx, cancel := context.WithTimeout(context.Background(), app.config.Server.ShutdownTimeout)
 	defer cancel()
 
 	return errors.Join(err, app.runShutdownHooks(hookCtx))

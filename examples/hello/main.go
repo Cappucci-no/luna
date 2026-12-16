@@ -4,7 +4,6 @@
 package main
 
 import (
-	"log"
 	"net/http"
 
 	"github.com/Cappucci-no/luna"
@@ -46,7 +45,7 @@ type user struct {
 }
 
 func main() {
-	app := luna.New(luna.Options{})
+	app := luna.New()
 	users := map[string]user{}
 
 	// A liveness probe that returns plain text.
@@ -107,7 +106,7 @@ func main() {
 	// Register a grouped router scope.
 	app.Prefix("/v1").Group(routes.V1)
 
-	log.Fatal(app.Run())
+	app.Run()
 }
 
 // avatarForm is a multipart form with an uploaded image.

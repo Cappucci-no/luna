@@ -1,4 +1,4 @@
-package native_test
+package native
 
 import (
 	"errors"
@@ -10,9 +10,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Cappucci-no/luna/rest"
-	"github.com/Cappucci-no/luna/rest/engine/native"
+	"github.com/Cappucci-no/luna/rest/engine/internal/enginetest"
 )
 
 // newMux builds a Mux with quiet process logging and optional extra options.
@@ -35,7 +36,7 @@ func newMux(t *testing.T, configure func(*rest.Options)) *rest.Mux {
 func serve(t *testing.T, mux *rest.Mux, method, target, contentType, body string) *httptest.ResponseRecorder {
 	t.Helper()
 
-	engine, err := native.NewStandard()
+	engine, err := NewStandard()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +73,7 @@ func TestFileServesFromConfiguredFS(t *testing.T) {
 	request.Header.Set("Range", "bytes=0-1")
 	recorder := httptest.NewRecorder()
 
-	engine, err := native.NewStandard()
+	engine, err := NewStandard()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +129,7 @@ func TestFlushReachesWriter(t *testing.T) {
 	mux := newMux(t, nil)
 	mux.Get("/", func(c *rest.Context) error { return c.Flush() })
 
-	engine, err := native.NewStandard()
+	engine, err := NewStandard()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,5 +160,78 @@ func TestParseFormFeedsBinding(t *testing.T) {
 	response := serve(t, mux, "POST", "/", "application/x-www-form-urlencoded", "name=Luna")
 	if response.Code != 200 || response.Body.String() != "Luna" {
 		t.Fatalf("form: %d %q", response.Code, response.Body.String())
+	}
+}
+
+func TestNewStandardAppliesConfig(t *testing.T) {
+	engine, err := NewStandard(func(c *Config) {
+		c.ReadTimeout = 3 * time.Second
+		c.ReadHeaderTimeout = 2 * time.Second
+		c.WriteTimeout = time.Minute
+		c.IdleTimeout = 4 * time.Second
+		c.MaxHeaderBytes = 4096
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	server := engine.server
+	if server.ReadTimeout != 3*time.Second ||
+		server.ReadHeaderTimeout != 2*time.Second ||
+		server.WriteTimeout != time.Minute ||
+		server.IdleTimeout != 4*time.Second ||
+		server.MaxHeaderBytes != 4096 {
+		t.Fatalf("server config was not applied: %+v", server)
+	}
+}
+
+func TestNewStandardRejectsNegativeConfig(t *testing.T) {
+	for name, configure := range map[string]func(*Config){
+		"ReadTimeout":       func(c *Config) { c.ReadTimeout = -1 },
+		"ReadHeaderTimeout": func(c *Config) { c.ReadHeaderTimeout = -1 },
+		"WriteTimeout":      func(c *Config) { c.WriteTimeout = -1 },
+		"IdleTimeout":       func(c *Config) { c.IdleTimeout = -1 },
+		"MaxHeaderBytes":    func(c *Config) { c.MaxHeaderBytes = -1 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := NewStandard(configure); err == nil {
+				t.Fatal("expected an error")
+			}
+		})
+	}
+}
+
+func TestContract(t *testing.T) {
+	enginetest.Run(t, New)
+}
+
+// TestMuxHTTPHandlerServesRoutes proves the standard engine can hand its route
+// set to a caller that owns the net/http server instead of Engine.Serve.
+func TestMuxHTTPHandlerServesRoutes(t *testing.T) {
+	mux := rest.New(rest.Options{Engine: New})
+	mux.Get("/greet/{name}", func(c *rest.Context) error {
+		return c.Text("hello " + c.Req.Param("name"))
+	})
+
+	handler, err := mux.HTTPHandler()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(handler)
+	defer server.Close()
+
+	response, err := http.Get(server.URL + "/greet/luna")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusOK || string(body) != "hello luna" {
+		t.Fatalf("greet: %d %q", response.StatusCode, body)
 	}
 }

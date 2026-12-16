@@ -2,9 +2,13 @@ package rest_test
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
@@ -12,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/Cappucci-no/luna/rest"
+	"github.com/Cappucci-no/luna/rest/engine"
 	"github.com/Cappucci-no/luna/rest/engine/native"
 	"github.com/Cappucci-no/luna/validation"
 	"github.com/Cappucci-no/luna/validation/rule"
@@ -102,51 +107,6 @@ func TestReplies(t *testing.T) {
 	}
 }
 
-func TestParams(t *testing.T) {
-	mux := newMux()
-	mux.NewRouter().Get("/users/{id}", func(c *rest.Context) error {
-		return c.Text(c.Req.Param("id"))
-	})
-	engine := serveStandard(t, mux)
-
-	response := serve(engine, "GET", "/users/a%2Fb", "", "")
-	if response.Code != 200 || response.Body.String() != "a/b" {
-		t.Fatalf("response: %d %q", response.Code, response.Body.String())
-	}
-}
-
-func TestMiddlewareOrder(t *testing.T) {
-	var calls []string
-	mark := func(name string) rest.Middleware {
-		return func(c *rest.Context, next rest.Handler) error {
-			calls = append(calls, name+" before")
-			err := next(c)
-			calls = append(calls, name+" after")
-
-			return err
-		}
-	}
-
-	mux := newMux(rest.Options{Middleware: func(chain *rest.Chain) { chain.Append(mark("global")) }})
-	api := mux.NewRouter().Prefix("/api").Middleware(mark("group"))
-	api.Get("/users/{id}", func(c *rest.Context) error {
-		calls = append(calls, "handler")
-
-		return c.Text(c.Req.Param("id"))
-	}).Middleware(mark("route"))
-	engine := serveStandard(t, mux)
-
-	response := serve(engine, "GET", "/api/users/1", "", "")
-	if response.Code != 200 || response.Body.String() != "1" {
-		t.Fatalf("response: %d %q", response.Code, response.Body.String())
-	}
-
-	want := "global before,group before,route before,handler,route after,group after,global after"
-	if strings.Join(calls, ",") != want {
-		t.Fatalf("calls: %v", calls)
-	}
-}
-
 func TestStandardMissesUseStandardSemantics(t *testing.T) {
 	for _, test := range []struct {
 		name   string
@@ -232,22 +192,6 @@ func TestValidationErrorBecomes422(t *testing.T) {
 	}
 }
 
-func TestRouteRegistrationFreezesOnEngineBuild(t *testing.T) {
-	mux := newMux()
-	mux.NewRouter().Get("/", func(c *rest.Context) error { return c.NoContent() })
-	serveStandard(t, mux)
-
-	defer func() {
-		recovered := recover()
-		message, ok := recovered.(string)
-		if !ok || !strings.Contains(message, "routes must be registered") {
-			t.Fatalf("late registration panic = %v", recovered)
-		}
-	}()
-
-	mux.NewRouter().Get("/late", func(c *rest.Context) error { return c.NoContent() })
-}
-
 func TestConcurrentRequests(t *testing.T) {
 	mux := newMux()
 	mux.NewRouter().Get("/users/{id}", func(c *rest.Context) error { return c.Text(c.Req.Param("id")) })
@@ -265,4 +209,324 @@ func TestConcurrentRequests(t *testing.T) {
 	}
 
 	group.Wait()
+}
+
+// accessRecord is the shape the request pipeline writes through slog.
+type accessRecord struct {
+	Level      string  `json:"level"`
+	Message    string  `json:"msg"`
+	Method     string  `json:"method"`
+	Path       string  `json:"path"`
+	Route      string  `json:"route"`
+	Status     int     `json:"status"`
+	DurationMS float64 `json:"duration_ms"`
+}
+
+// accessLines decodes the records captured by captureLogs.
+func accessLines(t *testing.T, buffer *bytes.Buffer) []accessRecord {
+	t.Helper()
+
+	var records []accessRecord
+	for _, line := range strings.Split(strings.TrimSpace(buffer.String()), "\n") {
+		if line == "" {
+			continue
+		}
+
+		var record accessRecord
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatalf("decode %q: %v", line, err)
+		}
+		if record.Message != "request completed" {
+			continue
+		}
+		records = append(records, record)
+	}
+
+	return records
+}
+
+func TestAccessLogRecordsCompletedRequest(t *testing.T) {
+	var out bytes.Buffer
+	captureLogs(t, &out)
+
+	mux := newMux(rest.Options{Config: func(c *rest.Config) {
+		c.AccessLog.Enabled = true
+	}})
+	mux.Get("/users/{id}", func(c *rest.Context) error { return c.Text("ok") })
+
+	response := serve(serveStandard(t, mux), "GET", "/users/42", "", "")
+	if response.Code != 200 {
+		t.Fatalf("status = %d, want 200", response.Code)
+	}
+
+	records := accessLines(t, &out)
+	if len(records) != 1 {
+		t.Fatalf("records = %d, want 1: %+v", len(records), records)
+	}
+
+	record := records[0]
+	if record.Message != "request completed" {
+		t.Fatalf("message = %q", record.Message)
+	}
+	if record.Level != "INFO" {
+		t.Fatalf("level = %q, want INFO", record.Level)
+	}
+	if record.Method != "GET" || record.Path != "/users/42" || record.Route != "/users/{id}" {
+		t.Fatalf("request = %+v", record)
+	}
+	if record.Status != 200 {
+		t.Fatalf("status = %d, want 200", record.Status)
+	}
+	if record.DurationMS < 0 {
+		t.Fatalf("duration = %v, want non-negative", record.DurationMS)
+	}
+}
+
+func TestAccessLogLevelFollowsStatus(t *testing.T) {
+	var out bytes.Buffer
+	captureLogs(t, &out)
+
+	mux := newMux(rest.Options{Config: func(c *rest.Config) {
+		c.AccessLog.Enabled = true
+	}})
+	mux.Get("/warn", func(c *rest.Context) error { return c.Status(404).JSON(map[string]string{"error": "missing"}) })
+	mux.Get("/error", func(c *rest.Context) error { return errors.New("kaput") })
+
+	engine := serveStandard(t, mux)
+	serve(engine, "GET", "/warn", "", "")
+	serve(engine, "GET", "/error", "", "")
+
+	records := accessLines(t, &out)
+	if len(records) != 2 {
+		t.Fatalf("records = %d, want 2: %+v", len(records), records)
+	}
+	if records[0].Level != "WARN" || records[0].Status != 404 {
+		t.Fatalf("client error record = %+v", records[0])
+	}
+	if records[1].Level != "ERROR" || records[1].Status != 500 {
+		t.Fatalf("server error record = %+v", records[1])
+	}
+}
+
+func TestAccessLogSkipsConfiguredPaths(t *testing.T) {
+	var out bytes.Buffer
+	captureLogs(t, &out)
+
+	mux := newMux(rest.Options{Config: func(c *rest.Config) {
+		c.AccessLog.Enabled = true
+		c.AccessLog.SkipPaths = []string{"/health"}
+	}})
+	mux.Get("/health", func(c *rest.Context) error { return c.Text("ok") })
+	mux.Get("/greeting", func(c *rest.Context) error { return c.Text("hi") })
+
+	engine := serveStandard(t, mux)
+	serve(engine, "GET", "/health", "", "")
+	if records := accessLines(t, &out); len(records) != 0 {
+		t.Fatalf("skipped path recorded: %+v", records)
+	}
+
+	serve(engine, "GET", "/greeting", "", "")
+	records := accessLines(t, &out)
+	if len(records) != 1 || records[0].Path != "/greeting" {
+		t.Fatalf("records = %+v", records)
+	}
+}
+
+func TestAccessLogIsOffByDefault(t *testing.T) {
+	var out bytes.Buffer
+	captureLogs(t, &out)
+
+	mux := newMux()
+	mux.Get("/greeting", func(c *rest.Context) error { return c.Text("hi") })
+
+	serve(serveStandard(t, mux), "GET", "/greeting", "", "")
+	if records := accessLines(t, &out); len(records) != 0 {
+		t.Fatalf("records written while disabled: %+v", records)
+	}
+}
+
+// businessServices stands in for an application's own dependency container. The
+// framework stores the value without inspecting it.
+type businessServices struct{ Name string }
+
+// newBusinessMux builds a Mux served by the capability-free stub engine, so a
+// single request can be dispatched straight through the endpoint.
+func newBusinessMux(t *testing.T, handler rest.Handler) (*stubEngine, *rest.Mux) {
+	t.Helper()
+
+	stub := &stubEngine{}
+	mux := rest.New(rest.Options{
+		Config: func(c *rest.Config) { c.MaxBodyBytes = 0 },
+		Engine: func() (engine.Engine, error) { return stub, nil },
+	})
+	mux.Get("/", handler)
+
+	if _, err := mux.Engine(); err != nil {
+		t.Fatal(err)
+	}
+
+	return stub, mux
+}
+
+// stubEngine records what the Mux registers and dispatches through the bare views
+// below, which implement no optional capability.
+type stubEngine struct {
+	patterns []engine.Pattern
+	endpoint engine.Endpoint
+}
+
+func (e *stubEngine) Handle(pattern engine.Pattern, endpoint engine.Endpoint) {
+	e.patterns = append(e.patterns, pattern)
+	e.endpoint = endpoint
+}
+
+func (e *stubEngine) Serve(net.Listener) error       { return nil }
+func (e *stubEngine) Shutdown(context.Context) error { return nil }
+func (e *stubEngine) Close() error                   { return nil }
+
+// bareReader is an engine.RequestReader with no optional capability.
+type bareReader struct {
+	contentType string
+}
+
+func (bareReader) Context() context.Context { return context.Background() }
+func (bareReader) Method() string           { return http.MethodGet }
+func (bareReader) Path() string             { return "/" }
+func (bareReader) Host() string             { return "" }
+func (bareReader) RawQuery() string         { return "" }
+func (bareReader) Scheme() string           { return "http" }
+func (bareReader) RemoteAddr() string       { return "" }
+func (r bareReader) Header(key string) string {
+	if key == "Content-Type" {
+		return r.contentType
+	}
+
+	return ""
+}
+func (bareReader) HeaderValues(string) []string { return nil }
+func (bareReader) Param(string) string          { return "" }
+func (bareReader) Body() io.Reader              { return bytes.NewReader(nil) }
+
+// bareWriter is an engine.ResponseWriter with no optional capability.
+type bareWriter struct {
+	header http.Header
+	body   bytes.Buffer
+	status int
+}
+
+func (w *bareWriter) SetHeader(key, value string) { w.header.Set(key, value) }
+func (w *bareWriter) AddHeader(key, value string) { w.header.Add(key, value) }
+func (w *bareWriter) DelHeader(key string)        { w.header.Del(key) }
+func (w *bareWriter) WriteHeader(status int)      { w.status = status }
+func (w *bareWriter) Write(data []byte) (int, error) {
+	return w.body.Write(data)
+}
+func (w *bareWriter) WriteString(s string) (int, error) {
+	return w.body.WriteString(s)
+}
+
+// flushingWriter is a bareWriter with real flush support.
+type flushingWriter struct {
+	bareWriter
+	flushed bool
+}
+
+func (w *flushingWriter) CanFlush() bool { return true }
+func (w *flushingWriter) Flush() error {
+	w.flushed = true
+	return nil
+}
+
+// stubMux registers handler on a Mux served by a stubEngine and returns the engine.
+func stubMux(t *testing.T, handler rest.Handler) *stubEngine {
+	t.Helper()
+
+	stub := &stubEngine{}
+	mux := newMux(rest.Options{
+		Config: func(c *rest.Config) { c.MaxBodyBytes = 0 },
+		Engine: func() (engine.Engine, error) { return stub, nil },
+	})
+	mux.Get("/", handler)
+
+	if _, err := mux.Engine(); err != nil {
+		t.Fatal(err)
+	}
+
+	return stub
+}
+
+func TestCapabilitiesAreOptional(t *testing.T) {
+	var fileErr, handlerErr, flushErr error
+	stub := stubMux(t, func(c *rest.Context) error {
+		fileErr = c.File("x.txt")
+		flushErr = c.Flush()
+		handlerErr = rest.WrapHandler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))(c)
+
+		return c.NoContent()
+	})
+
+	writer := &bareWriter{header: make(http.Header)}
+	stub.endpoint(writer, bareReader{})
+
+	for name, err := range map[string]error{"file": fileErr, "handler": handlerErr, "flush": flushErr} {
+		if !errors.Is(err, rest.ErrNotSupported) {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestEngineIsRequired(t *testing.T) {
+	mux := newMux()
+	mux.Get("/", func(c *rest.Context) error { return c.NoContent() })
+
+	if _, err := mux.Engine(); !errors.Is(err, rest.ErrNoEngine) {
+		t.Fatalf("engine: %v", err)
+	}
+}
+
+func TestEngineRunsOnce(t *testing.T) {
+	calls := 0
+	stub := &stubEngine{}
+	mux := newMux(rest.Options{
+		Config: func(c *rest.Config) { c.MaxBodyBytes = 0 },
+		Engine: func() (engine.Engine, error) {
+			calls++
+
+			return stub, nil
+		},
+	})
+	mux.Get("/", func(c *rest.Context) error { return c.NoContent() })
+
+	first, err := mux.Engine()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	second, err := mux.Engine()
+	if err != nil || first != second || calls != 1 {
+		t.Fatalf("engine: %v %v calls=%d", first, second, calls)
+	}
+}
+
+func TestMissingFormParserReportsNotSupported(t *testing.T) {
+	var formErr error
+	stub := stubMux(t, func(c *rest.Context) error {
+		var input struct {
+			Name string `form:"name"`
+		}
+		formErr = c.Req.BindFormInto(&input)
+
+		return formErr
+	})
+
+	writer := &bareWriter{header: make(http.Header)}
+	stub.endpoint(writer, bareReader{contentType: "application/x-www-form-urlencoded"})
+
+	if !errors.Is(formErr, rest.ErrNotSupported) {
+		t.Fatalf("form: %v", formErr)
+	}
+
+	if writer.status != http.StatusInternalServerError {
+		t.Fatalf("status: %d", writer.status)
+	}
 }

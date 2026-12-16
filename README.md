@@ -126,7 +126,7 @@ failure after commitment aborts the connection so a partial reply cannot continu
 ## Routing
 
 ```go
-app := luna.New(luna.Options{}) // embeds *rest.Mux
+app := luna.New() // embeds *rest.Mux
 
 app.Prefix("/api").Middleware(auth).Group(func(api *rest.Router) {
 	api.Get("/users/{id}", showUser).Name("users.show")
@@ -138,6 +138,19 @@ Patterns follow `http.ServeMux`: `/{$}` matches only the root, `/docs/` matches 
 
 - `Options.Middleware` applies to every matched route; engine-owned 404/405 replies do not run middleware.
 - `Router.Middleware` returns an independent scope; only routes registered through it receive those middleware. Discarding the return value registers nothing.
+- `Options.Routes` registers a module's routes while the `App` is built, so a `func(*rest.Router)` composes from `luna.New` without a second wiring step.
+
+```go
+app := luna.New(luna.Options{Routes: func(r *rest.Router) {
+	r.Prefix("/api/v1").Group(api.Register)
+}})
+
+app.Get("/users", func(c *rest.Context) error { return c.JSON(listUsers(c)) })
+
+if err := app.Run(); err != nil {
+	return err
+}
+```
 - `Route.Middleware` adds middleware to a single route.
 - Derived scopes share the route table and keep their own `Prefix`, `Host`, and `Name` attributes.
 - Register routes before the first `Engine()` call (or before serving); registering after the route set is frozen panics.
@@ -214,15 +227,10 @@ handler. `Bind[T]()`/`BindInto` remain available when validation is not wanted.
 ```go
 app := luna.New(luna.Options{
 	Config: func(c *luna.Config) {
-		c.Addr = ":9090"
+		c.Server.Addr = ":9090"
+		c.HTTP.MaxBodyBytes = 8 << 20
 	},
-	REST: rest.Options{
-		Engine: fast.New,
-		Config: func(c *rest.Config) {
-			c.MaxBodyBytes = 8 << 20
-		},
-		Renderer: renderer,
-	},
+	Renderer: renderer,
 })
 ```
 
@@ -234,9 +242,12 @@ type Config struct {
 }
 ```
 
-`Config` receives `DefaultConfig()` and may set explicit zero values. A zero `MaxBodyBytes` disables the limit; a positive value limits every request body, including form and multipart uploads, and `MultipartMemory` is the in-memory threshold for multipart files.
+`Config` is `{Server ServerConfig; HTTP rest.Config; Log LogConfig}` and receives
+`DefaultConfig()`, so one callback owns the server address, the whole request
+policy and logging; `Config.HTTP` is the only source of `rest.Config`, which keeps
+request policy out of the composition options. It may set explicit zero values. A zero `MaxBodyBytes` disables the limit; a positive value limits every request body, including form and multipart uploads, and `MultipartMemory` is the in-memory threshold for multipart files.
 
-Runtime dependencies live directly on `rest.Options`: `IPResolver` maps a remote address to a client address, `Files` selects the `fs.FS` used by `File`/`Download` (otherwise the OS path is used), `Renderer` is required before `Render`. `Options.Engine` selects the engine (see Engine). REST carries no logger; see Logging.
+Runtime dependencies are flat fields of `luna.Options` and of the `rest.Options` a standalone core builds: `IPResolver` maps a remote address to a client address, `Files` selects the `fs.FS` used by `File`/`Download` (otherwise the OS path is used), and `Renderer` is required before `Render`. `rest.Options.Engine` is the engine factory for a core used without `luna`; an application never sets it, because its constructor carries the engine (see Engine). REST carries no logger; see Logging.
 
 ## Logging
 
@@ -301,11 +312,9 @@ Logging belongs to the application, not to the HTTP layer. Luna writes through t
 The framework records each completed request itself, because only the REST core knows the status a request actually sent — including a status an `ErrorHandler` produced — and it also runs while a request aborts:
 
 ```go
-REST: rest.Options{
-	Config: func(c *rest.Config) {
-		c.AccessLog.Enabled = true
-		c.AccessLog.SkipPaths = []string{"/health"}
-	},
+Config: func(c *luna.Config) {
+	c.HTTP.AccessLog.Enabled = true
+	c.HTTP.AccessLog.SkipPaths = []string{"/health"}
 },
 ```
 
@@ -386,102 +395,60 @@ A build failure is permanent: `Run` and `Serve` return it instead of serving a h
 
 ```go
 app := luna.New(luna.Options{
-	Config: func(c *luna.Config) { c.Addr = ":9090" },
+	Config: func(c *luna.Config) { c.Server.Addr = ":9090" },
 })
 app.Get("/health", health)
 return app.Run()
 ```
 
-`luna.Run(opts)` is shorthand for `New(opts).Run()`, so a `main` only builds options. `Run` listens and handles SIGINT/SIGTERM. `Serve(ctx, listener)` serves an existing listener and drains on context cancellation. `Shutdown(ctx)` performs one shared graceful drain; `Close` stops immediately by closing the engine's listeners and connections without waiting for active handlers. Construction performs no I/O.
+`luna.Run(options...)` is shorthand for `New(options...).Run()`, so a `main` only builds options. Both accept zero or one `Options`; a second is a programming error and panics, because configuration callbacks are never merged.
+
+| Entry point | Lifetime |
+| --- | --- |
+| `luna.Main(options...)` | runs and exits the process, logs the failure; the name carries the ownership |
+| `luna.Run(options...) error` | runs until SIGINT/SIGTERM and returns the error |
+| `New(options...).Run() error` | same, on an `App` that is already built |
+| `New(options...).RunContext(ctx) error` | runs until `ctx` is cancelled, for a host that owns signals or deadlines |
+| `New(options...).Serve(ctx, listener) error` | serves an existing listener and drains on cancellation |
+
+`Run` listens on `Config.Server.Addr` and handles SIGINT/SIGTERM. `Shutdown(ctx)` performs one shared graceful drain; `Close` stops immediately by closing the engine's listeners and connections without waiting for active handlers. Construction performs no I/O. A library never calls `os.Exit`, so `Run` returns its error and `Main` — the function that says it exits — is the only thing that terminates the process.
 
 ## Engine
 
+One engine ships: `native`, on `net/http`. The core module therefore has no
+`require` and no `replace`, and the whole repository builds as one module:
+
 ```sh
 go.mod                core module: luna, log, rest, rest/engine, rest/engine/native, validation
-rest/engine/fast/     fasthttp + an owned routing tree, its own module
-examples/fast/        runnable fast example, its own module
-go.work               local workspace over the three modules
+go.work               local workspace over the single module
 ```
 
-`rest/engine` imports nothing from `rest`; `rest` imports `rest/engine`; each
-implementation imports both. That direction is what keeps the core independent of
-any one engine, and it is why `fast` can live outside the core module:
+`rest/engine` imports nothing from `rest`; `rest` imports `rest/engine`; the
+implementation imports both. That direction is what keeps the contract independent
+of any one implementation, and it is the seam a third-party engine attaches to —
+one that carries its own `go.mod` and its own transport dependency:
 
 ```
-fast ──▶ engine ◀── rest ◀── luna        (core, zero third-party dependencies)
-  └────▶ luna                                    │
-                                                 ▼
-                                           log (stdlib only)
+native ──▶ engine ◀── rest ◀── luna        (zero third-party dependencies)
+              │                  │
+              └────▶ log ◀───────┘ (stdlib only)
 ```
 
-`log` depends on the standard library alone, and only the application layer imports
-it: `rest` writes through `slog` and the wrapped handler supplies the attributes a
-request carries, so the core HTTP layer stays free of the application's logging
-package.
-
-The core `go.mod` carries no `require` and no `replace`:
+Because the core requires nothing, the repository needs no nested modules:
 
 ```sh
-# go.mod
-module github.com/Cappucci-no/luna
-
-go 1.27
+go test ./...                 # everything, from the root
+go build ./examples/hello
 ```
 
-`fast` declares its own dependencies and names the core it builds against:
+Release check: close the workspace and prove the module stands alone.
 
 ```sh
-# rest/engine/fast/go.mod
-require (
-	github.com/Cappucci-no/luna v0.1.0        # the released core
-	github.com/valyala/fasthttp v1.83.0
-)
-```
-
-Local paths live only in `go.work`, never in a `go.mod`:
-
-```sh
-# go.work
-use (
-	.
-	./rest/engine/fast
-	./examples/fast
-)
-
-replace (
-	github.com/Cappucci-no/luna v0.1.0 => .
-	github.com/Cappucci-no/luna/rest/engine/fast v0.1.0 => ./rest/engine/fast
-)
-```
-
-The versioned `replace` entries are required, not cosmetic: a workspace `use`
-does not satisfy a versioned `require` by itself. As soon as a module has a
-third-party dependency, Go builds the full module graph and asks for the
-`go.mod` of `github.com/Cappucci-no/luna@v0.1.0`; with only `use`, that lookup
-goes to the network and fails for an unpublished version. Pointing the published
-version at the working copy in `go.work` keeps every `go.mod` clean and gives one
-place to update.
-
-Each module is built and tested on its own:
-
-```sh
-go test ./...                      # core module; skips the nested modules
-go test -C rest/engine/fast ./...  # engine module
-go build -C examples/fast ./...    # example module
-```
-
-Release check: close the workspace and prove the core really stands alone.
-
-```sh
-GOWORK=off go list -m all          # only github.com/Cappucci-no/luna
+GOWORK=off go list -m all     # only github.com/Cappucci-no/luna
 GOWORK=off go test ./...
 ```
 
-`go mod tidy` inside a nested module needs the released version to exist; while
-unreleased, run it with a temporary local `replace` and drop the line afterwards.
-
-`examples/fast` runs the whole application on the fast engine; the wiring is the
-same one line shown under Engine below.
+`examples/hello` runs the whole application on the default engine.
 
 ```go
 package engine
@@ -501,64 +468,76 @@ replies stay on the engine's string path instead of being copied into a byte
 slice. `RequestReader` returns owned strings from `Method`, `Path`, and `Param`;
 an engine may reuse its request buffers after the endpoint returns.
 
-`Options.Engine` is a plain callback, shaped like the other options: it builds the
-engine, and the Mux registers the routes on it, so an engine constructor takes no
-arguments and a package's `New` drops straight into the field:
+An application never selects an engine: `luna.New` carries `native.New`, so
+`luna.New()` and `luna.Run(...)` serve on `net/http` with no configuration.
+`luna.NewWithEngine(factory engine.Factory, options ...luna.Options)` is the
+extension point for an engine that lives in its own module:
 
 ```go
-app := luna.New(luna.Options{
-	REST: rest.Options{Engine: fast.New}, // native.New is the default
+app := luna.NewWithEngine(func() (engine.Engine, error) {
+	return myengine.New() // a module with its own go.mod
 })
 ```
 
-The Mux calls the engine builder once, on the first `Engine()` request, then hands
-every registered route to `Handle`. Engine construction and route registration
-failures are reported once and retained; a failed engine is closed and never
-published. A Mux without an engine builder reports `rest.ErrNoEngine`;
-`luna.New` fills in `native.New`, so an application gets the standard engine
-without configuring anything.
+Keeping the contract that narrow is deliberate: it costs one interface hop on the
+request path and buys the ability to replace the transport without touching the
+REST core, while the shipped default stays a plain `net/http` server. The work a
+second engine implies — protocol parity, uploads, cancellation, streaming,
+`http.Handler` compatibility, HTTP/2 — is real, so it stays opt-in rather than
+being maintained in parallel by default.
+
+The Mux calls the factory once, on the first `Engine()` request, then hands every
+registered route to `Handle`. Engine construction and route registration failures
+are reported once and retained; a failed engine is closed and never published. A
+Mux without an engine builder reports `rest.ErrNoEngine`.
+
+A REST core used without `luna` selects its own engine and may serve through the
+standard library instead of `Engine.Serve`:
+
+```go
+mux := rest.New(rest.Options{Engine: native.New})
+mux.Get("/health", health)
+
+handler, err := mux.HTTPHandler()
+if err != nil {
+	return err
+}
+
+return http.ListenAndServe(":8080", handler)
+```
+
+`rest.New` accepts zero or one `Options`; a second is a programming error and
+panics. `Mux.HTTPHandler` reports `rest.ErrNotSupported` unless the engine
+implements `engine.HTTPServer`, and the handler serves exactly the routes
+`Engine.Serve` would, so a caller uses one path or the other, never both.
 
 ## Engine capabilities
 
 The core contracts only cover what every engine must do: read a request, write a
 response. Everything else is an optional capability the core asserts on the request
-reader or response writer it was handed, never a native accessor in the public API:
+reader or response writer it was handed, never a native accessor in the public API.
+`native` implements all of them:
 
-| Capability      | Core method   | `native`      | `fast`           | Missing |
-| --------------- | ------------- | ------------- | ---------------- | ------- |
-| `FileServer`    | `c.File`      | full (ranges) | full via adapter | `ErrNotSupported` |
-| `HandlerRunner` | `WrapHandler` | yes           | yes via adapter  | `ErrNotSupported` |
-| `Flusher`       | `c.Flush`     | yes           | no               | `ErrNotSupported` |
-| `FormParser`    | form binding  | yes           | yes              | `ErrNotSupported` |
-| `BodyLimiter`   | `Config.MaxBodyBytes` | yes  | yes (server pre-read) | initialization error |
+| Capability      | Core method          | `native`          | Missing             |
+| --------------- | -------------------- | ----------------- | ------------------- |
+| `FileServer`    | `c.File`             | full (ranges)     | `ErrNotSupported`   |
+| `HandlerRunner` | `WrapHandler`        | yes               | `ErrNotSupported`   |
+| `Flusher`       | `c.Flush`            | yes               | `ErrNotSupported`   |
+| `FormParser`    | form binding         | yes               | `ErrNotSupported`   |
+| `BodyLimiter`   | `Config.MaxBodyBytes`| yes               | initialization error|
+| `HTTPServer`    | `mux.HTTPHandler()`  | yes               | `ErrNotSupported`   |
 
 A capability implementation owns its native handling — ranges, conditional
 requests and HEAD for files, status and size tracking for wrapped handlers — while
-`Response` keeps ownership of the response phase, status and size. Native
-handlers and file serving receive `Response.HTTPWriter()`, a constrained
-`http.ResponseWriter` that mutates the pending header map and routes status,
-body and flush operations through `Response`.
+`Response` keeps ownership of the response phase, status and size. Native handlers
+and file serving receive `Response.HTTPWriter()`, a constrained
+`http.ResponseWriter` that mutates the pending header map and routes status, body
+and flush operations through `Response`.
 
-`fast` routes with the same `http.ServeMux` pattern syntax, precedence and
-conflict rules as `native`, including trailing-slash redirects and GET/HEAD
-handling. Internally it uses a Fiber-style lookup index — per-method buckets
-keyed by the first three bytes of the static path prefix, with global-route
-fallback — instead of the core router's tree. Fast multipart parsing honors
-`rest.Config.MultipartMemory` and removes temporary upload files when the
-request finishes.
+An engine that lacks a capability reports it as an error at the call site; nothing
+is emulated and nothing is silently downgraded, which is the property that lets
+another engine be added later without changing the meaning of an existing call.
 
-`fast.New` uses the default transport settings. `fast.NewEngine` also accepts
-`func(*fast.Config)` options for `ReadTimeout`, `WriteTimeout`, `IdleTimeout`,
-and `ReadBufferSize`; negative values are rejected. Use it directly as an
-engine factory when those transport settings are needed:
-
-```go
-Engine: func() (engine.Engine, error) {
-	return fast.NewEngine(func(c *fast.Config) {
-		c.IdleTimeout = 2 * time.Minute
-	})
-},
-```
 
 ## Check
 

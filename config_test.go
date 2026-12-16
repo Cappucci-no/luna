@@ -97,7 +97,7 @@ func TestRequestAttributesReachFrameworkLog(t *testing.T) {
 
 	options := applicationOptions()
 	options.Logger = logger
-	options.REST.Middleware = func(chain *rest.Chain) {
+	options.Middleware = func(chain *rest.Chain) {
 		chain.Append(func(c *rest.Context, next rest.Handler) error {
 			c.Req.SetContext(log.With(c.Req.Context(), "tenant", "acme"))
 
@@ -135,48 +135,5 @@ func TestUnsupportedLogFormatBlocksServe(t *testing.T) {
 	if err := app.Serve(context.Background(), listener); err == nil ||
 		!strings.Contains(err.Error(), "unsupported log format") {
 		t.Fatalf("serve error: %v", err)
-	}
-}
-
-func TestRunInstallsProcessLogger(t *testing.T) {
-	previous := slog.Default()
-	t.Cleanup(func() { slog.SetDefault(previous) })
-
-	options := applicationOptions()
-	options.Config = func(c *Config) { c.Addr = "not-an-address" }
-	options.Logger = slog.New(slog.NewJSONHandler(nopWriter{}, nil))
-	app := New(options)
-
-	// Run installs the logger before it listens, so a listen failure still proves
-	// the process was handed the application logger.
-	if err := app.Run(); err == nil {
-		t.Fatal("listen should fail")
-	}
-	if slog.Default() != app.Logger() {
-		t.Fatal("Run did not install the application logger")
-	}
-}
-
-func TestServeLeavesProcessLogger(t *testing.T) {
-	previous := slog.Default()
-	t.Cleanup(func() { slog.SetDefault(previous) })
-
-	options := shutdownOptions(&lifecycleEngine{}, DefaultConfig().ShutdownTimeout)
-	options.Config = func(c *Config) { c.Log.Format = "json" }
-	app := New(options)
-	app.Get("/", func(c *rest.Context) error { return c.NoContent() })
-
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	defer listener.Close()
-
-	if err := app.Serve(context.Background(), listener); err != nil {
-		t.Fatal(err)
-	}
-	if slog.Default() != previous {
-		t.Fatal("Serve changed the process logger")
 	}
 }

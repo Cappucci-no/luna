@@ -20,6 +20,12 @@ var ErrAbort = errors.New("engine: abort response")
 // parameters, and calls this once per matched request.
 type Endpoint func(w ResponseWriter, r RequestReader)
 
+// Factory builds the Engine that serves a route set. It runs once, on the first
+// Engine call of the Mux, so construction and route registration failures are
+// reported before anything serves. An application picks its engine by choosing
+// the constructor that carries the factory, never by editing request policy.
+type Factory func() (Engine, error)
+
 // Engine runs the HTTP protocol and routes requests. It registers patterns at
 // build time and dispatches at serve time on its own shortest path. Each Engine
 // owns its routing and parameter storage; the REST core never sees either.

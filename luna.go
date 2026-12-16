@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"sync"
 
 	"github.com/Cappucci-no/luna/log"
 	"github.com/Cappucci-no/luna/rest"
+	"github.com/Cappucci-no/luna/rest/engine"
 	"github.com/Cappucci-no/luna/rest/engine/native"
 )
 
@@ -36,15 +38,21 @@ type App struct {
 	hooks     []func(context.Context) error
 }
 
-// Options combines application settings with REST runtime dependencies.
+// Options describes how an application is composed: its settings, routes,
+// middleware, error handling, and the services handlers reach. The engine is not
+// here: the constructor that carries it decides, so an application never has two
+// ways to select one.
 type Options struct {
 	// Config adjusts DefaultConfig before the server is created.
 	Config func(*Config)
-	// REST configures the Mux: request settings, middleware, error handler and
-	// engine. Selecting a non-default engine is a REST decision, so it stays in
-	// rest.Options rather than in the application layer; luna fills in the
-	// standard net/http engine when Engine is nil.
-	REST rest.Options
+	// Middleware applies to every matched route.
+	Middleware func(*rest.Chain)
+	// ErrorHandler converts an unhandled error to a reply.
+	ErrorHandler rest.ErrorHandler
+	// Routes registers the application's routes while the App is built. It runs
+	// after the Mux exists and before anything serves, so a module's own
+	// func(*rest.Router) composes here unchanged.
+	Routes func(*rest.Router)
 	// Services builds the application services once, on the first Run or Serve,
 	// and hands them to every request. Handlers reach them with ServicesOf.
 	Services ServicesBuilder
@@ -52,13 +60,38 @@ type Options struct {
 	// two settings never both apply; the installed logger becomes slog.Default
 	// for the process when Run starts.
 	Logger *slog.Logger
+	// IPResolver maps a remote address to the client address the core reports.
+	IPResolver rest.IPResolver
+	// Files backs File and Download when non-nil; otherwise the OS path is used.
+	Files fs.FS
+	// Renderer renders named templates for Render.
+	Renderer rest.Renderer
 }
 
-// New builds an App without performing external I/O. Supplied configuration is
-// copied; startup I/O failures reach Run or Serve.
-func New(opts Options) *App {
-	if opts.REST.Engine == nil {
-		opts.REST.Engine = native.New
+// New builds an App on the standard-library engine without performing external
+// I/O. It is the default: no third-party dependency, net/http protocol handling.
+func New(options ...Options) *App {
+	return NewWithEngine(native.New, options...)
+}
+
+// NewWithEngine builds an App on factory. An engine that lives in its own module
+// calls it to offer its own constructor; an application chooses an engine by
+// choosing a constructor, so engine selection never appears in Options.
+//
+// Supplied configuration is copied and Routes runs now, because registering
+// routes touches no external resource; startup I/O failures reach Run or Serve.
+// At most one Options is accepted; a second is a programming error and panics.
+func NewWithEngine(factory engine.Factory, options ...Options) *App {
+	if len(options) > 1 {
+		panic("luna: New accepts at most one Options")
+	}
+	if factory == nil {
+		panic("luna: NewWithEngine requires an engine factory")
+	}
+
+	var opts Options
+	if len(options) == 1 {
+		opts = options[0]
 	}
 
 	config := DefaultConfig()
@@ -76,18 +109,48 @@ func New(opts Options) *App {
 		logger = slog.New(log.Handler(logger.Handler()))
 	}
 
-	return &App{
-		Mux:     rest.New(opts.REST),
+	// Config.HTTP is the single source of request policy: the copy is handed to
+	// the Mux wholesale, so a mutation after New cannot reach the running app.
+	request := config.HTTP
+	app := &App{
+		Mux: rest.New(rest.Options{
+			Config: func(target *rest.Config) {
+				*target = request
+			},
+			Engine:       factory,
+			Middleware:   opts.Middleware,
+			ErrorHandler: opts.ErrorHandler,
+			IPResolver:   opts.IPResolver,
+			Files:        opts.Files,
+			Renderer:     opts.Renderer,
+		}),
 		config:  config,
 		logger:  logger,
 		logErr:  logErr,
 		builder: opts.Services,
 	}
+	if opts.Routes != nil {
+		opts.Routes(app.Mux.Router)
+	}
+
+	return app
 }
 
-// Run builds an App from opts and serves it until SIGINT or SIGTERM.
-func Run(opts Options) error {
-	return New(opts).Run()
+// Run builds an App from the optional Options and serves it until SIGINT or
+// SIGTERM. The error is returned rather than terminating the process, because a
+// library does not own the caller's exit path or its deferred cleanup.
+func Run(options ...Options) error {
+	return New(options...).Run()
+}
+
+// Main runs the application and terminates the process when Run reports an error.
+// The name states the ownership: Main alone decides to exit, so a caller that
+// wants cleanup in its own hands calls Run instead.
+func Main(options ...Options) {
+	if err := Run(options...); err != nil {
+		slog.Default().Error("luna: application stopped", "error", err)
+		os.Exit(1)
+	}
 }
 
 // Logger returns the application logger: Options.Logger when supplied, otherwise

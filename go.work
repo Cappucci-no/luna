@@ -1,15 +1,3 @@
 go 1.27
 
-use (
-	.
-	./rest/engine/fast
-	./examples/fast
-)
-
-// Local development only: the modules above require published versions, and a
-// workspace replace points those versions at the working copies. Remove these
-// lines before validating a release build with GOWORK=off.
-replace (
-	github.com/Cappucci-no/luna v0.1.0 => .
-	github.com/Cappucci-no/luna/rest/engine/fast v0.1.0 => ./rest/engine/fast
-)
+use .

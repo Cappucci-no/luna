@@ -34,8 +34,19 @@ type Mux struct {
 // contexts recycles Context values between requests.
 var contexts = sync.Pool{New: func() any { return new(Context) }}
 
-// New builds a Mux from options without performing I/O.
-func New(opts Options) *Mux {
+// New builds a Mux from an optional Options without performing I/O. New accepts
+// at most one Options; configuration callbacks are not merged, so a second
+// Options is a programming error and panics.
+func New(options ...Options) *Mux {
+	if len(options) > 1 {
+		panic("rest: New accepts at most one Options")
+	}
+
+	var opts Options
+	if len(options) == 1 {
+		opts = options[0]
+	}
+
 	config := DefaultConfig()
 	if opts.Config != nil {
 		opts.Config(&config)
@@ -99,6 +110,25 @@ func (m *Mux) Engine() (Engine, error) {
 	})
 
 	return m.engine, m.err
+}
+
+// HTTPHandler exposes the route set as a standard http.Handler for a caller that
+// owns its own net/http server. The serving Engine must implement
+// engine.HTTPServer; one that does not reports ErrNotSupported. The returned
+// handler serves the same routes as Engine.Serve, so a caller uses one path or the
+// other, never both.
+func (m *Mux) HTTPHandler() (http.Handler, error) {
+	target, err := m.Engine()
+	if err != nil {
+		return nil, err
+	}
+
+	server, ok := target.(engine.HTTPServer)
+	if !ok {
+		return nil, unsupported("http.Handler serving")
+	}
+
+	return server.Handler(), nil
 }
 
 // attach registers routes on target. A registration panic releases target and
@@ -359,3 +389,19 @@ func (c *Context) release() {
 	*c = Context{}
 	contexts.Put(c)
 }
+
+// The HTTP contracts live in rest/engine, which imports nothing from this
+// package. These aliases keep them reachable through the core and document the
+// single dependency direction: implementations depend on core + engine, the core
+// depends on engine, and engine depends on neither.
+type (
+	Engine         = engine.Engine
+	Endpoint       = engine.Endpoint
+	Pattern        = engine.Pattern
+	RequestReader  = engine.RequestReader
+	ResponseWriter = engine.ResponseWriter
+	Form           = engine.Form
+	FormParser     = engine.FormParser
+	BodyLimiter    = engine.BodyLimiter
+	Flusher        = engine.Flusher
+)

@@ -22,8 +22,8 @@ func TestServicesBuildOnceAndReachHandler(t *testing.T) {
 		if runtime.Logger() == nil {
 			t.Error("runtime logger is nil")
 		}
-		if runtime.Config().Addr != DefaultConfig().Addr {
-			t.Errorf("runtime config address: %q", runtime.Config().Addr)
+		if runtime.Config().Server.Addr != DefaultConfig().Server.Addr {
+			t.Errorf("runtime config address: %q", runtime.Config().Server.Addr)
 		}
 
 		return &appServices{Name: "luna"}, nil

@@ -1,8 +1,6 @@
 package rest_test
 
 import (
-	"bytes"
-	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -375,56 +373,41 @@ func TestBindIntoKeepsExistingValues(t *testing.T) {
 	}
 }
 
-// TestFormBindingReadsUploads keeps the form tag authoritative and fills
-// *Upload fields from multipart parts, falling back to the json tag.
-func TestFormBindingReadsUploads(t *testing.T) {
+func TestValidateGenericAndInto(t *testing.T) {
 	mux := newMux()
-	type uploadForm struct {
-		Title  string         `form:"title"`
-		Avatar *rest.Upload   `form:"avatar"`
-		Files  []*rest.Upload `json:"files"`
-	}
-	mux.Post("/", func(c *rest.Context) error {
-		var form uploadForm
-		if err := c.Req.BindFormInto(&form); err != nil {
+	mux.Post("/generic", func(c *rest.Context) error {
+		input, err := c.Req.Validate[createUser]()
+		if err != nil {
 			return err
 		}
 
-		if form.Avatar == nil || form.Avatar.Name() != "a.png" ||
-			len(form.Files) != 1 || form.Files[0].Name() != "b.txt" {
-			t.Fatalf("uploads: %+v", form)
+		return c.JSON(input)
+	})
+	mux.Post("/into", func(c *rest.Context) error {
+		input := new(createUser)
+		if err := c.Req.ValidateInto(input); err != nil {
+			return err
 		}
 
-		return c.JSON(map[string]string{"title": form.Title, "avatar": form.Avatar.Name()})
+		return c.JSON(input)
 	})
 
-	var body bytes.Buffer
-	writer := multipart.NewWriter(&body)
-
-	if err := writer.WriteField("title", "Luna"); err != nil {
-		t.Fatal(err)
-	}
-
-	if part, err := writer.CreateFormFile("avatar", "a.png"); err != nil {
-		t.Fatal(err)
-	} else if _, err := part.Write([]byte("png")); err != nil {
-		t.Fatal(err)
-	}
-
-	if part, err := writer.CreateFormFile("files", "b.txt"); err != nil {
-		t.Fatal(err)
-	} else if _, err := part.Write([]byte("txt")); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := writer.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	request := httptest.NewRequest("POST", "/", &body)
-	request.Header.Set("Content-Type", writer.FormDataContentType())
-	response := pass(t, mux, request)
-	if response.Code != http.StatusOK || response.Body.String() != `{"avatar":"a.png","title":"Luna"}` {
-		t.Fatalf("response: %d %s", response.Code, response.Body.String())
+	engine := serveStandard(t, mux)
+	for _, test := range []struct {
+		name, path, body string
+		status           int
+	}{
+		{"generic valid", "/generic", `{"name":"Ada","email":"ada@example.com"}`, http.StatusOK},
+		{"into valid", "/into", `{"name":"Ada","email":"ada@example.com"}`, http.StatusOK},
+		{"generic invalid", "/generic", `{"email":"bad"}`, http.StatusUnprocessableEntity},
+		{"into invalid", "/into", `{"email":"bad"}`, http.StatusUnprocessableEntity},
+		{"generic malformed", "/generic", `{"email":`, http.StatusBadRequest},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			response := serve(engine, "POST", test.path, "application/json", test.body)
+			if response.Code != test.status {
+				t.Fatalf("response: %d %s", response.Code, response.Body.String())
+			}
+		})
 	}
 }

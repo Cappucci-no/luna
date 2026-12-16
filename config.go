@@ -7,15 +7,24 @@ import (
 	"time"
 
 	"github.com/Cappucci-no/luna/log"
+	"github.com/Cappucci-no/luna/rest"
 )
 
-// Config contains the listening address, lifecycle settings and log configuration
-// of an App.
+// Config holds the application settings: the server, the request policy the REST
+// core applies, and logging. Request policy lives in HTTP, so an application has
+// one config callback instead of one per module.
 type Config struct {
+	Server ServerConfig `yaml:"server"`
+	HTTP   rest.Config  `yaml:"http"`
+	Log    LogConfig    `yaml:"log"`
+}
+
+// ServerConfig holds the listening address and the lifecycle settings of an App.
+type ServerConfig struct {
+	// Addr is what net.Listen receives, such as ":8080" or "127.0.0.1:0".
 	Addr string `yaml:"addr"`
 	// ShutdownTimeout limits automatic draining. Non-positive values do not wait.
 	ShutdownTimeout time.Duration `yaml:"shutdown_timeout"`
-	Log             LogConfig     `yaml:"log"`
 }
 
 // LogConfig selects the logger the application installs for the whole process.
@@ -31,8 +40,11 @@ type LogConfig struct {
 // DefaultConfig returns the default application settings.
 func DefaultConfig() Config {
 	return Config{
-		Addr:            ":8080",
-		ShutdownTimeout: 10 * time.Second,
+		Server: ServerConfig{
+			Addr:            ":8080",
+			ShutdownTimeout: 10 * time.Second,
+		},
+		HTTP: rest.DefaultConfig(),
 		Log: LogConfig{
 			Level:  slog.LevelInfo,
 			Format: "text",
