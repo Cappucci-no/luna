@@ -25,9 +25,9 @@ func TestResponseReplacementRestoresStatusAndMetadata(t *testing.T) {
 
 		return nil
 	})
-	engine := serveStandard(t, mux)
+	handler := serveStandard(t, mux)
 
-	response := serve(engine, http.MethodGet, "/redirect", "", "")
+	response := serve(handler, http.MethodGet, "/redirect", "", "")
 	if response.Code != http.StatusOK || response.Body.String() != `"ok"` {
 		t.Fatalf("redirect replacement: %d %q", response.Code, response.Body.String())
 	}
@@ -38,7 +38,7 @@ func TestResponseReplacementRestoresStatusAndMetadata(t *testing.T) {
 		t.Fatalf("Content-Type: %q", got)
 	}
 
-	response = serve(engine, http.MethodGet, "/custom-type", "", "")
+	response = serve(handler, http.MethodGet, "/custom-type", "", "")
 	if got := response.Header().Get("Content-Type"); got != "application/custom" {
 		t.Fatalf("explicit Content-Type: %q", got)
 	}
@@ -53,9 +53,9 @@ func TestResponseReplacementUsesNewDefaultStatus(t *testing.T) {
 
 		return c.JSON(map[string]string{"message": "ok"})
 	})
-	engine := serveStandard(t, mux)
+	handler := serveStandard(t, mux)
 
-	response := serve(engine, http.MethodGet, "/", "", "")
+	response := serve(handler, http.MethodGet, "/", "", "")
 	if response.Code != http.StatusOK || response.Body.String() != `{"message":"ok"}` {
 		t.Fatalf("replacement: code=%d body=%q", response.Code, response.Body.String())
 	}
@@ -69,9 +69,9 @@ func TestResponseExplicitStatusStillSkipsBody(t *testing.T) {
 	mux.Get("/", func(c *rest.Context) error {
 		return c.Status(http.StatusNoContent).JSON(map[string]string{"message": "ignored"})
 	})
-	engine := serveStandard(t, mux)
+	handler := serveStandard(t, mux)
 
-	response := serve(engine, http.MethodGet, "/", "", "")
+	response := serve(handler, http.MethodGet, "/", "", "")
 	if response.Code != http.StatusNoContent || response.Body.Len() != 0 {
 		t.Fatalf("explicit status: code=%d body=%q", response.Code, response.Body.String())
 	}
@@ -98,19 +98,19 @@ func TestResponseHeadAndBodylessStatuses(t *testing.T) {
 
 		return nil
 	})
-	engine := serveStandard(t, mux)
+	handler := serveStandard(t, mux)
 
-	response := serve(engine, http.MethodHead, "/text", "", "")
+	response := serve(handler, http.MethodHead, "/text", "", "")
 	if response.Code != http.StatusOK || response.Body.Len() != 0 || response.Header().Get("Content-Length") != "5" {
 		t.Fatalf("HEAD text: code=%d body=%q length=%q", response.Code, response.Body.String(), response.Header().Get("Content-Length"))
 	}
 
-	response = serve(engine, http.MethodHead, "/stream", "", "")
+	response = serve(handler, http.MethodHead, "/stream", "", "")
 	if response.Code != http.StatusOK || response.Body.Len() != 0 || produced {
 		t.Fatalf("HEAD stream: code=%d body=%q produced=%v", response.Code, response.Body.String(), produced)
 	}
 
-	response = serve(engine, http.MethodGet, "/no-content", "", "")
+	response = serve(handler, http.MethodGet, "/no-content", "", "")
 	if response.Code != http.StatusNoContent || response.Body.Len() != 0 {
 		t.Fatalf("204 write: code=%d body=%q", response.Code, response.Body.String())
 	}

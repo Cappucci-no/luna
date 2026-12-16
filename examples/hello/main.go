@@ -1,13 +1,16 @@
 // Command example is a Luna application that demonstrates request binding,
-// validation, routing groups, and the response API. It listens on :8080 and
-// stores users in memory.
+// validation, domain error mapping, routing groups, and the response API. It
+// listens on :8080 and stores users in memory.
 package main
 
 import (
+	"log"
 	"net/http"
+	"strconv"
 
 	"github.com/Cappucci-no/luna"
 	"github.com/Cappucci-no/luna/examples/hello/routes"
+	"github.com/Cappucci-no/luna/examples/hello/user"
 	"github.com/Cappucci-no/luna/rest"
 	"github.com/Cappucci-no/luna/validation"
 	"github.com/Cappucci-no/luna/validation/rule"
@@ -38,15 +41,22 @@ func (f *createUser) Rules() validation.Rules {
 	)
 }
 
-type user struct {
-	ID    string `json:"id"`
-	Name  string `json:"name"`
-	Email string `json:"email"`
+func main() {
+	if err := newApp().Run(); err != nil {
+		log.Fatal(err)
+	}
 }
 
-func main() {
-	app := luna.New()
-	users := map[string]user{}
+// newApp assembles the application without starting a listener, so both the
+// runnable example and its tests use the same routes and error mapping.
+func newApp() *luna.App {
+	app := luna.New(luna.Options{
+		Errors: func(errors *rest.Errors) {
+			errors.Map(user.ErrNotFound, http.StatusNotFound)
+			errors.Map(user.ErrDuplicate, http.StatusConflict)
+		},
+	})
+	users := map[string]user.User{}
 
 	// A liveness probe that returns plain text.
 	app.Get("/health", func(c *rest.Context) error {
@@ -57,7 +67,7 @@ func main() {
 	app.Get("/users/{id}", func(c *rest.Context) error {
 		found, ok := users[c.Req.Param("id")]
 		if !ok {
-			return c.Status(http.StatusNotFound).JSON(map[string]string{"message": "user not found"})
+			return user.ErrNotFound
 		}
 		return c.JSON(found)
 	})
@@ -70,7 +80,12 @@ func main() {
 		if err != nil {
 			return err
 		}
-		created := user{ID: "1", Name: input.Name, Email: input.Email}
+		for _, existing := range users {
+			if existing.Email == input.Email {
+				return user.ErrDuplicate
+			}
+		}
+		created := user.User{ID: strconv.Itoa(len(users) + 1), Name: input.Name, Email: input.Email}
 		users[created.ID] = created
 		return c.Status(http.StatusCreated).Header("X-Created", "true").JSON(created)
 	})
@@ -106,7 +121,7 @@ func main() {
 	// Register a grouped router scope.
 	app.Prefix("/v1").Group(routes.V1)
 
-	app.Run()
+	return app
 }
 
 // avatarForm is a multipart form with an uploaded image.

@@ -6,6 +6,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 
 	"github.com/Cappucci-no/luna/rest"
@@ -110,5 +111,63 @@ func TestUploadDetectsTypeFromBytes(t *testing.T) {
 	want := `{"contentType":"image/png","extension":"png","name":"picture.dat","size":16}`
 	if response.Code != http.StatusOK || response.Body.String() != want {
 		t.Fatalf("response: %d %s, want %s", response.Code, response.Body.String(), want)
+	}
+}
+
+// TestMultipartTempFilesRemovedAfterRequest proves the request owns the parsed
+// multipart form: a part above MultipartMemory spills to disk and is gone once the
+// response is final, so a long-lived process never accumulates upload files.
+func TestMultipartTempFilesRemovedAfterRequest(t *testing.T) {
+	directory := t.TempDir()
+	t.Setenv("TMPDIR", directory)
+
+	mux := newMux(rest.Options{Config: func(c *rest.Config) {
+		c.Limits.Body = 1 << 20
+		c.MultipartMemory = 1
+	}})
+
+	var spilled int
+	mux.Post("/upload", func(c *rest.Context) error {
+		if _, _, err := c.Req.FormFile("avatar"); err != nil {
+			return err
+		}
+
+		entries, err := os.ReadDir(directory)
+		if err != nil {
+			return err
+		}
+		spilled = len(entries)
+
+		return c.NoContent()
+	})
+
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, err := writer.CreateFormFile("avatar", "picture.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := part.Write(bytes.Repeat([]byte("x"), 1<<10)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	request := httptest.NewRequest("POST", "/upload", &body)
+	request.Header.Set("Content-Type", writer.FormDataContentType())
+	if response := pass(t, mux, request); response.Code != http.StatusNoContent {
+		t.Fatalf("response: %d %s", response.Code, response.Body.String())
+	}
+
+	if spilled == 0 {
+		t.Fatal("upload stayed in memory; the memory threshold was not applied")
+	}
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("temporary files remain: %v", entries)
 	}
 }

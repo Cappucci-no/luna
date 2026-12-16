@@ -21,40 +21,40 @@ func TestContextRouteReportsPattern(t *testing.T) {
 	}
 }
 
+// businessServices stands in for an application's own dependency container. The
+// framework stores the value without inspecting it.
+type businessServices struct{ Name string }
+
 func TestSetBusinessReachesHandler(t *testing.T) {
-	var observed any
-	stub, mux := newBusinessMux(t, func(c *rest.Context) error {
-		observed = c.Business()
-
-		return c.Text("ok")
-	})
+	mux := newMux()
 	mux.SetBusiness(&businessServices{Name: "luna"})
+	mux.Get("/", func(c *rest.Context) error {
+		services, ok := c.Business().(*businessServices)
+		if !ok {
+			return errors.New("business value missing")
+		}
 
-	writer := &bareWriter{header: make(http.Header)}
-	stub.endpoint(writer, bareReader{})
+		return c.Text(services.Name)
+	})
 
-	services, ok := observed.(*businessServices)
-	if !ok || services.Name != "luna" {
-		t.Fatalf("business: %#v", observed)
-	}
-	if writer.status != http.StatusOK || writer.body.String() != "ok" {
-		t.Fatalf("response: %d %q", writer.status, writer.body.String())
+	response := serve(serveStandard(t, mux), "GET", "/", "", "")
+	if response.Code != http.StatusOK || response.Body.String() != "luna" {
+		t.Fatalf("response: %d %q", response.Code, response.Body.String())
 	}
 }
 
 func TestBusinessDefaultsToNil(t *testing.T) {
-	var observed any
-	stub, _ := newBusinessMux(t, func(c *rest.Context) error {
-		observed = c.Business()
+	mux := newMux()
+	mux.Get("/", func(c *rest.Context) error {
+		if c.Business() != nil {
+			return errors.New("unexpected business value")
+		}
 
 		return c.NoContent()
 	})
 
-	writer := &bareWriter{header: make(http.Header)}
-	stub.endpoint(writer, bareReader{})
-
-	if observed != nil {
-		t.Fatalf("absent business: %#v", observed)
+	if response := serve(serveStandard(t, mux), "GET", "/", "", ""); response.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, want %d", response.Code, http.StatusNoContent)
 	}
 }
 

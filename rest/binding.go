@@ -35,6 +35,10 @@ func bindError(err error) error {
 		return &httpError{code: http.StatusRequestEntityTooLarge, cause: err}
 	}
 
+	if errors.Is(err, ErrTooManyFields) || errors.Is(err, ErrTooManyFiles) || errors.Is(err, ErrUploadsTooLarge) {
+		return &httpError{code: http.StatusRequestEntityTooLarge, cause: err}
+	}
+
 	var network net.Error
 	if errors.As(err, &network) {
 		if network.Timeout() {
@@ -49,7 +53,7 @@ func bindError(err error) error {
 
 // contentType returns the parsed media type of the request body.
 func (r *Request) contentType() (string, error) {
-	value, _, err := mime.ParseMediaType(r.reader.Header("Content-Type"))
+	value, _, err := mime.ParseMediaType(r.raw.Header.Get("Content-Type"))
 	if err != nil {
 		return "", &httpError{code: http.StatusUnsupportedMediaType, cause: err}
 	}
@@ -57,7 +61,7 @@ func (r *Request) contentType() (string, error) {
 	return value, nil
 }
 
-// bindAs is the single engine behind the generic Bind methods. It allocates T,
+// bindAs is the single implementation behind the generic Bind methods. It allocates T,
 // hands its address to the matching *Into method, and returns the value or the
 // zero T alongside the error.
 func bindAs[T any](bind func(any) error) (T, error) {
@@ -182,13 +186,13 @@ func (r *Request) BindPathInto(v any) error {
 
 // BindHeaderInto binds request headers into v by their header tag.
 func (r *Request) BindHeaderInto(v any) error {
-	return bindFields(v, "header", r.reader.HeaderValues)
+	return bindFields(v, "header", r.raw.Header.Values)
 }
 
 // BindCookieInto binds request cookies into v by their cookie tag.
 func (r *Request) BindCookieInto(v any) error {
 	values := make(url.Values)
-	for _, cookie := range r.cookies() {
+	for _, cookie := range r.raw.Cookies() {
 		values.Add(cookie.Name, cookie.Value)
 	}
 
@@ -231,7 +235,7 @@ func (r *Request) BindCookie[T any]() (T, error) {
 	return bindAs[T](r.BindCookieInto)
 }
 
-// form parses and caches the request form through the engine's FormParser.
+// form parses and caches the request form through net/http.
 func (r *Request) form() (Form, error) {
 	if r.formState.done {
 		return r.formBody, r.formState.err
@@ -252,13 +256,9 @@ func (r *Request) form() (Form, error) {
 		return r.formBody, r.formState.err
 	}
 
-	parser, ok := r.reader.(FormParser)
-	if !ok {
-		r.formState.err = unsupported("form parsing")
-		return r.formBody, r.formState.err
-	}
+	r.armReadDeadline()
 
-	r.formBody, r.formState.err = parser.ParseForm(r.deps.settings.multipartMemory)
+	r.formBody, r.formState.err = parseForm(r.raw, r.deps.settings.multipartMemory, r.limits)
 	if r.formState.err != nil {
 		r.formState.err = bindError(r.formState.err)
 	}

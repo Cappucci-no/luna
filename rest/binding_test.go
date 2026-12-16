@@ -10,7 +10,7 @@ import (
 	"github.com/Cappucci-no/luna/rest"
 )
 
-// pass sends request through a fresh standard engine and records the reply, for
+// pass sends request through a fresh standard handler and records the reply, for
 // cases that need headers, cookies, or a path parameter.
 func pass(t *testing.T, mux *rest.Mux, request *http.Request) *httptest.ResponseRecorder {
 	t.Helper()
@@ -47,7 +47,7 @@ func TestBodyBindingBoundaries(t *testing.T) {
 		{"missing content type", "", "Luna", 1024, http.StatusUnsupportedMediaType},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			mux := newMux(rest.Options{Config: func(c *rest.Config) { c.MaxBodyBytes = test.limit }})
+			mux := newMux(rest.Options{Config: func(c *rest.Config) { c.Limits.Body = test.limit }})
 			mux.Post("/", func(c *rest.Context) error {
 				var input struct {
 					Name string `json:"name" xml:"name" form:"name"`
@@ -100,9 +100,9 @@ func TestBindFormRejectsOtherContentTypes(t *testing.T) {
 				return c.Text(input.Name)
 			})
 
-			engine := serveStandard(t, mux)
+			handler := serveStandard(t, mux)
 			for _, path := range []string{"/into", "/generic"} {
-				response := serve(engine, "POST", path, test.contentType, test.body)
+				response := serve(handler, "POST", path, test.contentType, test.body)
 				if response.Code != http.StatusUnsupportedMediaType {
 					t.Fatalf("%s: %d %s", path, response.Code, response.Body.String())
 				}
@@ -259,7 +259,7 @@ func TestGenericBindKeepsStatusMapping(t *testing.T) {
 		{"oversized", `{"name":"Luna"}`, 4, http.StatusRequestEntityTooLarge},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			mux := newMux(rest.Options{Config: func(c *rest.Config) { c.MaxBodyBytes = test.limit }})
+			mux := newMux(rest.Options{Config: func(c *rest.Config) { c.Limits.Body = test.limit }})
 			mux.Post("/", func(c *rest.Context) error {
 				_, err := c.Req.BindJSON[genericUser]()
 
@@ -323,7 +323,7 @@ func TestGenericBindTextSources(t *testing.T) {
 }
 
 func TestBindIntoMatchesGeneric(t *testing.T) {
-	// Both forms must use one binding engine and produce the same result.
+	// Both forms must use one binding handler and produce the same result.
 	mux := newMux()
 	mux.Post("/into", func(c *rest.Context) error {
 		var input genericUser
@@ -342,9 +342,9 @@ func TestBindIntoMatchesGeneric(t *testing.T) {
 		return c.JSON(input)
 	})
 
-	engine := serveStandard(t, mux)
+	handler := serveStandard(t, mux)
 	for _, path := range []string{"/into", "/generic"} {
-		response := serve(engine, "POST", path, "application/json", `{"name":"Luna"}`)
+		response := serve(handler, "POST", path, "application/json", `{"name":"Luna"}`)
 		if response.Code != http.StatusOK || response.Body.String() != `{"name":"Luna"}` {
 			t.Fatalf("%s: %d %s", path, response.Code, response.Body.String())
 		}
@@ -392,7 +392,7 @@ func TestValidateGenericAndInto(t *testing.T) {
 		return c.JSON(input)
 	})
 
-	engine := serveStandard(t, mux)
+	handler := serveStandard(t, mux)
 	for _, test := range []struct {
 		name, path, body string
 		status           int
@@ -404,7 +404,7 @@ func TestValidateGenericAndInto(t *testing.T) {
 		{"generic malformed", "/generic", `{"email":`, http.StatusBadRequest},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			response := serve(engine, "POST", test.path, "application/json", test.body)
+			response := serve(handler, "POST", test.path, "application/json", test.body)
 			if response.Code != test.status {
 				t.Fatalf("response: %d %s", response.Code, response.Body.String())
 			}

@@ -28,9 +28,9 @@ func TestMiddlewareOrder(t *testing.T) {
 
 		return c.Text(c.Req.Param("id"))
 	}).Middleware(mark("route"))
-	engine := serveStandard(t, mux)
+	handler := serveStandard(t, mux)
 
-	response := serve(engine, "GET", "/api/users/1", "", "")
+	response := serve(handler, "GET", "/api/users/1", "", "")
 	if response.Code != 200 || response.Body.String() != "1" {
 		t.Fatalf("response: %d %q", response.Code, response.Body.String())
 	}

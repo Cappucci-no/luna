@@ -9,12 +9,21 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
-
-	"github.com/Cappucci-no/luna/rest/engine"
+	"time"
 )
 
-// Run builds the Engine, listens on the configured address, and shuts down on
-// SIGINT or SIGTERM. A normal shutdown returns nil. Applications are single-use.
+// Transport constants are fixed rather than configurable. A zero ReadTimeout lets
+// the request core bound body reads itself, and a zero WriteTimeout lets a handler
+// decide how long a reply may take: a server-wide deadline would cut a streaming
+// reply that the route explicitly allowed with Route.Timeout(0).
+const (
+	readHeaderTimeout = 10 * time.Second
+	idleTimeout       = 2 * time.Minute
+	maxHeaderBytes    = 1 << 20
+)
+
+// Run listens on the configured address and shuts down on SIGINT or SIGTERM. A
+// normal shutdown returns nil. Applications are single-use.
 //
 // Run also installs the application logger as slog.Default, because logging
 // belongs to the process rather than to one module. New and Serve leave the
@@ -36,43 +45,35 @@ func (app *App) RunContext(ctx context.Context) error {
 
 	slog.SetDefault(app.logger)
 
-	target, err := app.Mux.Engine()
+	addr := app.config.Server.addr()
+
+	listener, err := net.Listen("tcp", addr)
 	if err != nil {
+		app.logger.Error("listen failed", "addr", addr, "error", err)
+
 		return err
 	}
 
-	listener, err := net.Listen("tcp", app.config.Server.Addr)
-	if err != nil {
-		app.logger.Error("listen failed", "addr", app.config.Server.Addr, "error", err)
-		return err
-	}
-
-	return app.serve(ctx, target, listener)
+	return app.serve(ctx, listener)
 }
 
-// Serve builds the Engine and serves on an existing listener until ctx is
-// cancelled or the engine stops. It owns listener. Context cancellation starts
-// Shutdown with the configured timeout; an existing Shutdown keeps the first
-// caller's context.
+// Serve serves on an existing listener until ctx is cancelled or the server
+// stops. It owns listener. Context cancellation starts Shutdown with the
+// configured timeout; an existing Shutdown keeps the first caller's context.
 func (app *App) Serve(ctx context.Context, listener net.Listener) error {
 	if err := app.prepare(); err != nil {
 		return err
 	}
 
-	engine, err := app.Mux.Engine()
-	if err != nil {
-		return err
-	}
-
-	return app.serve(ctx, engine, listener)
+	return app.serve(ctx, listener)
 }
 
-// serve runs the engine on listener and applies the shutdown policy. Both nil
+// serve runs the server on listener and applies the shutdown policy. Both nil
 // and http.ErrServerClosed from Serve are normal exits; every normal exit drains
 // under the configured timeout.
-func (app *App) serve(ctx context.Context, target engine.Engine, listener net.Listener) error {
+func (app *App) serve(ctx context.Context, listener net.Listener) error {
 	served := make(chan error, 1)
-	go func() { served <- target.Serve(listener) }()
+	go func() { served <- app.server.Serve(limited(listener, app.config.Server.MaxConnections)) }()
 
 	select {
 	case err := <-served:
@@ -93,10 +94,11 @@ func (app *App) serve(ctx context.Context, target engine.Engine, listener net.Li
 	}
 }
 
-// normalServeExit reports the Serve outcomes that mean the engine stopped
-// normally. Fast returns nil after Shutdown; Native returns ErrServerClosed.
+// normalServeExit reports the one outcome that means the server stopped normally:
+// Shutdown and Close make http.Server.Serve return ErrServerClosed, and Serve never
+// returns nil.
 func normalServeExit(err error) bool {
-	return err == nil || errors.Is(err, http.ErrServerClosed)
+	return errors.Is(err, http.ErrServerClosed)
 }
 
 // shutdownContext gives a normal shutdown the configured deadline while keeping
@@ -107,7 +109,7 @@ func (app *App) shutdownContext(ctx context.Context) (context.Context, context.C
 
 // shutdownWithin starts or joins the shared shutdown and returns when it
 // completes or the deadline expires. A timed-out shutdown is forced closed so
-// completion never waits on an engine that holds the drain longer than allowed.
+// completion never waits on a server that holds the drain longer than allowed.
 func (app *App) shutdownWithin(ctx context.Context) error {
 	done := make(chan error, 1)
 	go func() { done <- app.Shutdown(ctx) }()
@@ -158,13 +160,7 @@ func (app *App) drainServe(ctx context.Context, served <-chan error) error {
 // shutdown hooks run after the drain, in reverse registration order.
 func (app *App) Shutdown(ctx context.Context) error {
 	app.shutdownOnce.Do(func() {
-		engine, err := app.Mux.Engine()
-		if err != nil {
-			app.shutdownErr = err
-			return
-		}
-
-		if err := engine.Shutdown(ctx); err != nil {
+		if err := app.server.Shutdown(ctx); err != nil {
 			app.shutdownErr = errors.Join(err, app.Close())
 			return
 		}
@@ -175,14 +171,11 @@ func (app *App) Shutdown(ctx context.Context) error {
 	return app.shutdownErr
 }
 
-// Close immediately stops the engine, closing its listeners and connections, and
+// Close immediately stops the server, closing its listeners and connections, and
 // tears the application services down. Hooks get their own deadline bounded by
 // Config.ShutdownTimeout because Close carries no context.
 func (app *App) Close() error {
-	runner, err := app.Mux.Engine()
-	if err == nil {
-		err = runner.Close()
-	}
+	err := app.server.Close()
 
 	hookCtx, cancel := context.WithTimeout(context.Background(), app.config.Server.ShutdownTimeout)
 	defer cancel()

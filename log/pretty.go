@@ -162,7 +162,13 @@ func (h *prettyHandler) Handle(_ context.Context, r slog.Record) error {
 		row.WriteString(pad(method, 7, false))
 		row.WriteString(pad(path, h.state.observe(len(path)), false))
 		row.WriteString(pad(strconv.FormatInt(status, 10), 3, true))
-		row.WriteString(pad(durationString(duration), 8, true))
+		// A duration wider than its column would otherwise touch the status.
+		if text := durationString(duration); len(text) >= 8 {
+			row.WriteByte(' ')
+			row.WriteString(text)
+		} else {
+			row.WriteString(pad(text, 8, true))
+		}
 	} else {
 		row.WriteString(r.Message)
 	}

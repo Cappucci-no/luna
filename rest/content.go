@@ -169,31 +169,31 @@ func (r *Response) StreamFunc(send func(*Response) error) error {
 
 // Download serves name as an attachment with the given filename.
 func (c *Context) Download(name, filename string) error {
-	if c.Response.header["Content-Disposition"] == nil {
+	if c.Response.headers().Get("Content-Disposition") == "" {
 		c.Response.pending.disposition = mime.FormatMediaType("attachment", map[string]string{"filename": filename})
 	}
 
 	return c.File(name)
 }
 
-// FileServer is an optional capability: an Engine serves files through the core
-// Response adapter, so conditional requests, ranges and HEAD keep their native
-// semantics and commitment stays in Response.
-type FileServer interface {
-	ServeFile(c *Context, name string) error
-}
-
-// File serves name with conditional and range support. The serving Engine must
-// implement FileServer; engines that cannot serve files report ErrNotSupported.
+// File serves name with conditional and range support through net/http, so
+// conditional requests, ranges and HEAD keep their standard semantics while
+// Status, Size and commitment stay owned by Response.
 func (c *Context) File(name string) error {
 	if c.Committed() {
 		return ErrResponseCommitted
 	}
 
-	server, ok := c.Response.writer.(FileServer)
-	if !ok {
-		return unsupported("file serving")
+	target := c.Response.HTTPWriter()
+	if files := c.Files(); files != nil {
+		http.ServeFileFS(target, c.Req.raw, files, name)
+	} else {
+		http.ServeFile(target, c.Req.raw, name)
 	}
 
-	return server.ServeFile(c, name)
+	if !c.Committed() {
+		c.Response.WriteHeader(http.StatusOK)
+	}
+
+	return nil
 }

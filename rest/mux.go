@@ -1,6 +1,7 @@
 package rest
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -9,26 +10,25 @@ import (
 	"slices"
 	"sync"
 	"time"
-
-	"github.com/Cappucci-no/luna/rest/engine"
 )
 
 // Mux is the REST application core: it collects routes, composes middleware, and
-// runs the request pipeline around each Endpoint. The Engine owns listening and
-// routing. Routes register through the embedded Router; the route set freezes at
-// the first Handle or Engine call.
+// runs the request pipeline around each handler on net/http. Routes register
+// through the embedded Router; the route set freezes at the first request. Mux
+// implements http.Handler, so an application hands it to an http.Server.
 type Mux struct {
 	*Router
 
-	middleware   Chain
-	deps         *deps
-	errorHandler ErrorHandler
+	middleware          Chain
+	deps                *deps
+	errorHandler        ErrorHandler
+	defaultErrorHandler ErrorHandler
 
-	// builder builds the Engine on first use; nil reports ErrNoEngine.
-	builder func() (Engine, error)
-	once    sync.Once
-	engine  Engine
-	err     error
+	router  *http.ServeMux
+	prepare func() error
+
+	once       sync.Once
+	prepareErr error
 }
 
 // contexts recycles Context values between requests.
@@ -51,13 +51,23 @@ func New(options ...Options) *Mux {
 	if opts.Config != nil {
 		opts.Config(&config)
 	}
+	if err := config.validate(); err != nil {
+		panic(err)
+	}
 
-	m := &Mux{deps: newDeps(config, opts), builder: opts.Engine}
+	m := &Mux{
+		deps:                newDeps(config, opts),
+		router:              http.NewServeMux(),
+		defaultErrorHandler: newErrors(opts.Errors).Handle,
+	}
 	m.Router = &Router{table: &table{mux: m}}
 	if opts.Middleware != nil {
 		opts.Middleware(&m.middleware)
 	}
-	m.SetErrorHandler(opts.ErrorHandler)
+	if opts.Routes != nil {
+		opts.Routes(m.Router)
+	}
+	m.SetErrorHandler(nil)
 
 	return m
 }
@@ -70,122 +80,92 @@ func (m *Mux) SetBusiness(business any) {
 	m.deps.business = business
 }
 
-// SetErrorHandler replaces error handling. Nil restores the default. Configure it
-// before serving.
+// SetErrorHandler replaces error handling, bypassing Options.Errors until nil
+// restores the handler assembled from those mappings and DefaultErrorHandler.
+// Configure it before serving.
 func (m *Mux) SetErrorHandler(handler ErrorHandler) {
 	if handler == nil {
-		handler = DefaultErrorHandler
+		handler = m.defaultErrorHandler
 	}
 
 	m.errorHandler = handler
 }
 
-// Engine builds and returns the Engine serving this Mux. The first call builds
-// the engine from Options.Engine, registers every route on it, and stores the
-// result; later calls return the same engine, so serving and draining share one
-// instance. A failed initialization is retained as an error and never published.
-func (m *Mux) Engine() (Engine, error) {
-	m.once.Do(func() {
-		if m.builder == nil {
-			m.err = ErrNoEngine
-			return
-		}
+// ServeHTTP runs one request through the registered routes. The route set is
+// mounted on the first request, so registration and configuration failures happen
+// before anything is served. A hook installed with SetPrepare runs at the same
+// point, once, and its failure answers every request instead of serving a half
+// built application.
+func (m *Mux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	m.once.Do(m.start)
 
-		target, err := m.builder()
-		if err != nil {
-			m.err = err
-			return
-		}
-		if target == nil {
-			m.err = ErrNoEngine
-			return
-		}
+	if m.prepareErr != nil {
+		slog.Error("rest: application not started", "error", m.prepareErr)
+		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
 
-		if err := m.attach(target); err != nil {
-			m.err = errors.Join(err, target.Close())
-			return
-		}
+		return
+	}
 
-		m.engine = target
-	})
-
-	return m.engine, m.err
+	m.router.ServeHTTP(w, r)
 }
 
-// HTTPHandler exposes the route set as a standard http.Handler for a caller that
-// owns its own net/http server. The serving Engine must implement
-// engine.HTTPServer; one that does not reports ErrNotSupported. The returned
-// handler serves the same routes as Engine.Serve, so a caller uses one path or the
-// other, never both.
-func (m *Mux) HTTPHandler() (http.Handler, error) {
-	target, err := m.Engine()
-	if err != nil {
-		return nil, err
+// SetPrepare installs the hook that runs once, before the first request routes.
+// The application layer uses it to build what every handler depends on, so a host
+// that serves the Mux directly sees the same startup as one that calls Run.
+func (m *Mux) SetPrepare(prepare func() error) { m.prepare = prepare }
+
+// start runs the startup hook and mounts the routes, in that order.
+func (m *Mux) start() {
+	if m.prepare != nil {
+		m.prepareErr = m.prepare()
+	}
+	if m.prepareErr != nil {
+		return
 	}
 
-	server, ok := target.(engine.HTTPServer)
-	if !ok {
-		return nil, unsupported("http.Handler serving")
-	}
-
-	return server.Handler(), nil
+	m.register()
 }
 
-// attach registers routes on target. A registration panic releases target and
-// leaves a sticky initialization error for later Engine calls while preserving
-// the original panic for this caller.
-func (m *Mux) attach(target Engine) (err error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			m.err = errors.Join(
-				fmt.Errorf("rest: engine initialization failed: %v", recovered),
-				target.Close(),
-			)
-			panic(recovered)
-		}
-	}()
-
-	return m.Handle(target)
-}
-
-// Handle freezes the route set and registers every collected route on target.
-// Configuration is validated before the route set is sealed or any route is
-// registered. The REST core composes each route's middleware once and hands the
-// Engine a ready Endpoint.
-func (m *Mux) Handle(target Engine) error {
-	if target == nil {
-		return ErrNoEngine
-	}
-
-	limit := m.deps.settings.maxBodyBytes
-	if limit < 0 {
-		return ErrInvalidBodyLimit
-	}
-
-	if limiter, ok := target.(BodyLimiter); ok {
-		if err := limiter.SetMaxBodyBytes(limit); err != nil {
-			return err
-		}
-	} else if limit > 0 {
-		return unsupported("request body limit")
-	}
-
+// register freezes the route set and mounts every route on the ServeMux. Each
+// route's middleware is composed exactly once, so a request only runs the chain.
+func (m *Mux) register() {
 	m.table.sealed = true
+
 	for _, route := range m.table.routes {
 		chain := slices.Concat(m.middleware, route.chain)
 		handler := route.handler.Through(chain...)
-		target.Handle(route.pattern, m.endpoint(route.pattern.Path, handler))
+		m.router.Handle(route.pattern.String(), m.endpoint(route.pattern.Path, handler, route))
 	}
-
-	return nil
 }
 
-// endpoint adapts a composed Handler into the Endpoint an Engine dispatches. The
-// Engine has already matched the route and captured params on r. The endpoint owns
-// the request's Context and records the access log line once the reply is final.
-func (m *Mux) endpoint(pattern string, handler Handler) Endpoint {
-	return func(w ResponseWriter, r RequestReader) {
-		c := acquire(r, w, m.deps)
+// endpoint adapts a composed Handler into the http.Handler ServeMux dispatches.
+// ServeMux has already matched the route and captured params on r. The endpoint
+// applies the limits and deadlines of the route, owns the request's Context, and
+// records the access log line once the reply is final.
+//
+// The route's limits are resolved once, at registration, so a request only compares
+// them.
+func (m *Mux) endpoint(pattern string, handler Handler, route *Route) http.Handler {
+	limits := m.deps.settings.limits.merge(route.limits)
+	timeout := m.deps.settings.timeout
+	if route.timeout != nil {
+		timeout = *route.timeout
+	}
+	bodyTimeout := m.deps.settings.bodyTimeout
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if limit := limits.Body; limit > 0 && r.Body != nil && r.Body != http.NoBody {
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
+		}
+
+		if timeout > 0 {
+			ctx, cancel := context.WithTimeout(r.Context(), timeout)
+			defer cancel()
+
+			r = r.WithContext(ctx)
+		}
+
+		c := acquire(r, w, m.deps, limits, bodyTimeout)
 		c.route = pattern
 		defer c.release()
 
@@ -193,11 +173,11 @@ func (m *Mux) endpoint(pattern string, handler Handler) Endpoint {
 		defer m.record(c, start)
 
 		m.serve(c, handler)
-	}
+	})
 }
 
 // record writes the access log line for a finished request. It runs after the
-// reply is final and also while a request aborts, so status is whatever the engine
+// reply is final and also while a request aborts, so status is whatever the client
 // received or 500 when nothing was declared.
 func (m *Mux) record(c *Context, start time.Time) {
 	if !m.deps.settings.records(c.Req.Path()) {
@@ -234,61 +214,33 @@ func (m *Mux) record(c *Context, start time.Time) {
 }
 
 // serve runs the handler and writes its reply behind one recovery boundary.
+// Errors from the handler, a reply producer, a finalizer or a writer enter the
+// same pipeline. Once the original error enters fail, the error handler runs
+// at most once, even when its own reply cannot be written.
 func (m *Mux) serve(c *Context, handler Handler) {
-	handled := false
-
 	err := m.run(c, "handler panic", func() error {
 		return handler(c)
 	})
 	if err != nil {
-		m.handleError(c, err)
-		handled = true
+		m.fail(c, err)
+		return
 	}
 
 	if c.Committed() {
 		return
 	}
 
-	err = m.run(c, "response panic", func() error {
-		return c.Response.write(c)
-	})
+	err = m.writeResponse(c, "response panic")
 	if err == nil {
 		return
 	}
 
 	if c.Committed() {
 		logError(c, "response write failed", err)
-		panic(engine.ErrAbort)
+		panic(http.ErrAbortHandler)
 	}
 
-	if !handled {
-		m.handleError(c, err)
-	}
-	if !c.Committed() {
-		m.writeError(c)
-	}
-}
-
-// writeError sends the final error reply. The configured ErrorHandler has
-// already run; a failure here falls back to a bare 500 exactly once. If even
-// that cannot be sent before commitment, the connection is aborted.
-func (m *Mux) writeError(c *Context) {
-	err := m.writeResponse(c, "error response panic")
-	if err == nil {
-		return
-	}
-	if c.Committed() {
-		logError(c, "error response write failed", err)
-		panic(engine.ErrAbort)
-	}
-
-	c.Response.reset()
-	DefaultErrorHandler(c, err)
-
-	if err := m.writeResponse(c, "bare error response panic"); err != nil {
-		logError(c, "bare error response write failed", err)
-		panic(engine.ErrAbort)
-	}
+	m.fail(c, err)
 }
 
 // writeResponse writes the current declaration behind the recovery boundary.
@@ -298,11 +250,12 @@ func (m *Mux) writeResponse(c *Context, stage string) error {
 	})
 }
 
-// handleError resets the pending reply and lets the configured ErrorHandler
-// build a new one. A panic inside the error handler itself is recovered into a
-// bare 500 while the error reply is still uncommitted; committing before a panic
-// aborts the connection through run.
-func (m *Mux) handleError(c *Context, err error) {
+// fail is the single error pipeline for one request. It discards the uncommitted
+// reply, invokes the configured ErrorHandler once and commits its reply. Handler
+// errors, an undeclared reply, a panic or a failed write of that reply all fall
+// back to a fixed 500 without invoking the ErrorHandler again. If the error reply
+// was already committed, the connection aborts instead of sending a second reply.
+func (m *Mux) fail(c *Context, err error) {
 	if c.Committed() {
 		logError(c, "response already committed", err)
 		return
@@ -310,16 +263,57 @@ func (m *Mux) handleError(c *Context, err error) {
 
 	c.Response.reset()
 
-	if panicErr := m.run(c, "error handler panic", func() error {
-		m.errorHandler(c, err)
-		return nil
-	}); panicErr != nil {
-		c.Response.reset()
-		DefaultErrorHandler(c, panicErr)
+	handlerErr := m.run(c, "error handler panic", func() error {
+		return m.errorHandler(c, err)
+	})
+	if handlerErr == nil && !c.Response.declared() && !c.Committed() {
+		handlerErr = errNoErrorReply
 	}
 
-	if !c.Response.declared() && !c.Committed() {
-		c.Status(http.StatusInternalServerError).NoContent()
+	if handlerErr != nil {
+		logHandlerFailure(c, err, handlerErr)
+		if c.Committed() {
+			panic(http.ErrAbortHandler)
+		}
+
+		m.fallback(c)
+		return
+	}
+
+	if c.Response.StatusCode() >= http.StatusInternalServerError {
+		logError(c, "request failed", err)
+	}
+	if c.Committed() {
+		return
+	}
+
+	writeErr := m.writeResponse(c, "error response panic")
+	if writeErr == nil {
+		return
+	}
+	if c.Committed() {
+		logHandlerFailure(c, err, writeErr)
+		panic(http.ErrAbortHandler)
+	}
+
+	logHandlerFailure(c, err, writeErr)
+	m.fallback(c)
+}
+
+// fallback commits the framework-owned 500 reply. It bypasses the configured
+// handler, error renderers and response callbacks; a failed write leaves no
+// second reply to attempt, so the connection aborts.
+func (m *Mux) fallback(c *Context) {
+	c.Response.resetFallback()
+	c.Response.pending = reply{
+		status:      http.StatusInternalServerError,
+		contentType: "application/json",
+		body:        []byte(`{"message":"Internal Server Error"}`),
+	}
+
+	if err := m.writeResponse(c, "fallback response panic"); err != nil {
+		logError(c, "fallback response write failed", err)
+		panic(http.ErrAbortHandler)
 	}
 }
 
@@ -332,21 +326,21 @@ func logRecovered(c *Context, stage string, cause error) {
 		"stack", string(debug.Stack()))
 }
 
-// run invokes fn, converting a panic into a framework error. Abort signals are
-// forwarded unchanged. A panic after commitment aborts the connection through
-// engine.ErrAbort, allowing the engine to stop or close the native connection.
+// run invokes fn, converting a panic into a framework error. A panic after
+// commitment aborts the connection through http.ErrAbortHandler, which net/http
+// already treats as "stop this connection without another reply".
 func (m *Mux) run(c *Context, stage string, fn func() error) (err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			cause := panicCause(recovered)
-			if cause == http.ErrAbortHandler || errors.Is(cause, engine.ErrAbort) {
+			if cause == http.ErrAbortHandler {
 				panic(cause)
 			}
 
 			logRecovered(c, stage, cause)
 
 			if c.Committed() {
-				panic(engine.ErrAbort)
+				panic(http.ErrAbortHandler)
 			}
 
 			err = panicError(cause)
@@ -373,35 +367,39 @@ func panicError(cause error) error {
 }
 
 // acquire takes a Context from the pool for one request.
-func acquire(r RequestReader, w ResponseWriter, deps *deps) *Context {
+func acquire(r *http.Request, w http.ResponseWriter, deps *deps, limits Limits, bodyTimeout time.Duration) *Context {
 	c := contexts.Get().(*Context)
-	c.Req = Request{reader: r, deps: deps}
+	c.Req = Request{
+		raw:         r,
+		deps:        deps,
+		limits:      limits,
+		bodyTimeout: bodyTimeout,
+		controller:  http.NewResponseController(w),
+	}
 	c.Response.writer = w
-	c.Response.head = r.Method() == http.MethodHead
+	c.Response.head = r.Method == http.MethodHead
 	c.Response.ctx = c
 	c.deps = deps
 
 	return c
 }
 
-// release clears the Context and returns it to the pool.
+// release removes multipart temporary files, clears the Context, and returns it to
+// the pool. The endpoint's request owns the parsed form, so the cleanup lives with
+// the Context that request created rather than with the request the server passed
+// in.
 func (c *Context) release() {
+	if raw := c.Req.raw; raw != nil && raw.MultipartForm != nil {
+		_ = raw.MultipartForm.RemoveAll()
+		raw.MultipartForm = nil
+	}
+
+	c.Req.clearReadDeadline()
+
 	*c = Context{}
 	contexts.Put(c)
 }
 
-// The HTTP contracts live in rest/engine, which imports nothing from this
-// package. These aliases keep them reachable through the core and document the
-// single dependency direction: implementations depend on core + engine, the core
-// depends on engine, and engine depends on neither.
-type (
-	Engine         = engine.Engine
-	Endpoint       = engine.Endpoint
-	Pattern        = engine.Pattern
-	RequestReader  = engine.RequestReader
-	ResponseWriter = engine.ResponseWriter
-	Form           = engine.Form
-	FormParser     = engine.FormParser
-	BodyLimiter    = engine.BodyLimiter
-	Flusher        = engine.Flusher
-)
+// ErrInvalidBodyLimit reports a body limit below NoLimit. New panics with it,
+// because limits are fixed before serving starts.
+var ErrInvalidBodyLimit = errors.New("rest: invalid request body limit")

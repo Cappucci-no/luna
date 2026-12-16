@@ -1,11 +1,9 @@
 package rest
 
 import (
+	"io"
 	"net/http"
-	"net/textproto"
 	"strconv"
-
-	"github.com/Cappucci-no/luna/rest/engine"
 )
 
 // reply is the replaceable declaration of a response: its default status,
@@ -37,9 +35,8 @@ const (
 // explicit status set through Status takes precedence over the declaration's
 // default status. Once committed, status is the actual transmitted status.
 type Response struct {
-	writer ResponseWriter
+	writer http.ResponseWriter
 
-	header     http.Header
 	pending    reply
 	finalizers []func(*Response)
 
@@ -95,7 +92,7 @@ func (r *Response) Committed() bool {
 	return r.phase == phaseCommitted
 }
 
-// Size reports the number of body bytes accepted by the engine.
+// Size reports the number of body bytes accepted by the writer.
 func (r *Response) Size() int64 {
 	return r.size
 }
@@ -127,8 +124,6 @@ func (r *Response) set(next reply) error {
 }
 
 func (r *Response) clearEntityHeaders() {
-	r.normalizeHeaders()
-
 	for _, name := range [...]string{
 		"Content-Type",
 		"Content-Length",
@@ -141,7 +136,7 @@ func (r *Response) clearEntityHeaders() {
 		"ETag",
 		"Last-Modified",
 	} {
-		delete(r.header, name)
+		delete(r.headers(), name)
 	}
 }
 
@@ -160,6 +155,13 @@ func (r *Response) reset() {
 	r.clearEntityHeaders()
 }
 
+// resetFallback also drops finalizers, so neither a custom error renderer nor a
+// callback from the failed reply can influence the framework's fixed 500.
+func (r *Response) resetFallback() {
+	r.reset()
+	r.finalizers = nil
+}
+
 // declared reports whether a final status or reply content was declared.
 func (r *Response) declared() bool {
 	return r.status != 0 || r.pending.status != 0 || r.pending.contentType != "" ||
@@ -173,28 +175,11 @@ func (r *Response) skipsBody() bool {
 	return !bodyAllowed(r.StatusCode())
 }
 
-// headers returns the explicit header map, allocating it on first use.
+// headers returns the header map of the underlying response writer. It is the
+// single header map for the request: explicit headers, framework metadata and
+// validation all read and write it.
 func (r *Response) headers() http.Header {
-	if r.header == nil {
-		r.header = make(http.Header)
-	}
-
-	return r.header
-}
-
-// normalizeHeaders folds non-canonical keys into their canonical spelling.
-// Response.Header always stores canonical keys; native handlers that receive
-// the header map directly may write lower-case keys, and validation and
-// replacement must see those as the same headers.
-func (r *Response) normalizeHeaders() {
-	for name, values := range r.header {
-		canonical := textproto.CanonicalMIMEHeaderKey(name)
-		if canonical == name {
-			continue
-		}
-		delete(r.header, name)
-		r.header[canonical] = append(r.header[canonical], values...)
-	}
+	return r.writer.Header()
 }
 
 // Header sets an explicit response header. Calls after commitment are ignored.
@@ -218,15 +203,10 @@ func (r *Response) Cookie(cookie *http.Cookie) *Response {
 }
 
 // Flush sends buffered response data, for streaming replies that must reach the
-// client before the handler returns. A pending declaration is sent first;
-// engines without flush support report ErrNotSupported without changing the
-// response.
+// client before the handler returns. A pending declaration is sent first. When
+// the connection cannot flush, net/http reports that through the returned error
+// without changing the response.
 func (r *Response) Flush() error {
-	flusher, ok := r.writer.(engine.Flusher)
-	if !ok || !flusher.CanFlush() {
-		return unsupported("flush")
-	}
-
 	if !r.Committed() {
 		if r.producing {
 			// A producer is already running; flushing commits its headers but
@@ -237,7 +217,7 @@ func (r *Response) Flush() error {
 		}
 	}
 
-	return flusher.Flush()
+	return http.NewResponseController(r.writer).Flush()
 }
 
 // OnResponse registers fn to run once after the Mux resolves the final reply and
@@ -268,7 +248,7 @@ func (r *Response) finalize() {
 }
 
 // commit validates and finalizes the declaration, publishes headers, enters the
-// committed phase and then calls the engine writer. Entering the committed phase
+// committed phase and then calls the http writer. Entering the committed phase
 // before the writer call prevents a second reply if the writer panics.
 func (r *Response) commit(status int) {
 	switch r.phase {
@@ -282,13 +262,13 @@ func (r *Response) commit(status int) {
 	r.status = status
 	r.finalize()
 	r.validate(status)
-	r.applyHeaders()
+	r.publishMetadata()
 
 	r.phase = phaseCommitted
 	r.writer.WriteHeader(status)
 }
 
-// WriteHeader commits status through the engine writer if not already committed.
+// WriteHeader commits status through the http writer if not already committed.
 func (r *Response) WriteHeader(status int) {
 	r.commit(status)
 }
@@ -316,7 +296,7 @@ func (r *Response) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// WriteString writes a string response body through the engine's string path.
+// WriteString writes a string response body through the writer string path.
 // It follows the same status, HEAD and body-forbidden rules as Write.
 func (r *Response) WriteString(s string) (int, error) {
 	status := r.StatusCode()
@@ -333,7 +313,7 @@ func (r *Response) WriteString(s string) (int, error) {
 		return len(s), nil
 	}
 
-	n, err := r.writer.WriteString(s)
+	n, err := io.WriteString(r.writer, s)
 	r.size += int64(n)
 
 	return n, err
@@ -349,21 +329,21 @@ func (r *Response) produce(c *Context, fn func(*Context) error) error {
 
 // validate rejects header framing the framework cannot own or transmit.
 func (r *Response) validate(status int) {
-	r.normalizeHeaders()
+	header := r.headers()
 
-	if _, ok := r.header["Transfer-Encoding"]; ok {
-		panic("rest: Transfer-Encoding is managed by the engine")
+	if _, ok := header["Transfer-Encoding"]; ok {
+		panic("rest: Transfer-Encoding is managed by net/http")
 	}
-	if _, ok := r.header["Trailer"]; ok {
+	if _, ok := header["Trailer"]; ok {
 		panic("rest: response trailers are not supported")
 	}
 
 	if !bodyAllowed(status) {
-		delete(r.header, "Content-Length")
+		delete(header, "Content-Length")
 		return
 	}
 
-	values, ok := r.header["Content-Length"]
+	values, ok := header["Content-Length"]
 	if !ok {
 		return
 	}
@@ -391,7 +371,7 @@ func (r *Response) write(c *Context) error {
 				return err
 			}
 		} else if response.text != "" {
-			if r.head && r.header["Content-Length"] == nil {
+			if r.head && r.headers().Get("Content-Length") == "" {
 				r.headers().Set("Content-Length", strconv.Itoa(len(response.text)))
 			}
 
@@ -399,7 +379,7 @@ func (r *Response) write(c *Context) error {
 
 			return err
 		} else if len(response.body) != 0 {
-			if r.head && r.header["Content-Length"] == nil {
+			if r.head && r.headers().Get("Content-Length") == "" {
 				r.headers().Set("Content-Length", strconv.Itoa(len(response.body)))
 			}
 
@@ -416,44 +396,33 @@ func (r *Response) write(c *Context) error {
 	return nil
 }
 
-// applyHeaders publishes framework metadata, then explicit headers so the
-// caller's fields win. Cookies append in order. It runs only during commit.
-func (r *Response) applyHeaders() {
-	r.publish("Content-Type", r.pending.contentType)
-	r.publish("Location", r.pending.location)
-	r.publish("Content-Disposition", r.pending.disposition)
+// publishMetadata writes framework metadata into the response header map. An
+// explicit header for the same field already set by the caller wins, because the
+// framework only fills a field it does not find.
+func (r *Response) publishMetadata() {
+	header := r.headers()
 
-	for name, values := range r.header {
-		r.writer.DelHeader(name)
+	r.publish(header, "Content-Type", r.pending.contentType)
+	r.publish(header, "Location", r.pending.location)
+	r.publish(header, "Content-Disposition", r.pending.disposition)
+}
 
-		for _, value := range values {
-			r.writer.AddHeader(name, value)
-		}
+// publish writes one framework metadata field unless an explicit header set it.
+func (r *Response) publish(header http.Header, name, value string) {
+	if value != "" && header.Get(name) == "" {
+		header.Set(name, value)
 	}
 }
 
-// publish writes a framework metadata field unless an explicit header set it, so
-// a caller's Header call always wins over the framework default.
-func (r *Response) publish(name, value string) {
-	if value != "" && r.header[name] == nil {
-		r.writer.SetHeader(name, value)
-	}
-}
-
-// HTTPWriter adapts the pending reply to net/http's ResponseWriter for native
-// handlers and file serving. Header mutations affect the same explicit map that
-// commit publishes; status, size, HEAD handling and Flush all flow through
-// Response. Pending framework metadata is moved into that map first so native
-// code can inspect or delete it.
+// HTTPWriter adapts the pending reply to net/http's ResponseWriter for standard
+// handlers and file serving. Header mutations reach the same map commit publishes;
+// status, size, HEAD handling and Flush all flow through Response. Pending
+// framework metadata is moved into that map first so the handler can inspect or
+// delete it.
 func (r *Response) HTTPWriter() http.ResponseWriter {
 	r.mergeMetadata()
 
-	base := httpWriter{response: r}
-	if flusher, ok := r.writer.(engine.Flusher); ok && flusher.CanFlush() {
-		return flushWriter{httpWriter: base}
-	}
-
-	return base
+	return httpWriter{response: r}
 }
 
 // mergeMetadata moves framework metadata into the explicit header map while
@@ -473,13 +442,14 @@ func (r *Response) mergeHeader(name, value string) {
 	if value == "" {
 		return
 	}
-	if r.header[name] == nil {
+	if r.headers().Get(name) == "" {
 		r.headers().Set(name, value)
 	}
 }
 
-// httpWriter is the constrained net/http view of a Response. It deliberately
-// exposes neither the engine writer nor an Unwrap escape hatch.
+// httpWriter is the net/http view of a Response. Status, size, HEAD handling and
+// flushes stay owned by Response, so a standard handler cannot desynchronize the
+// accounting.
 type httpWriter struct {
 	response *Response
 }
@@ -494,16 +464,9 @@ func (w httpWriter) WriteString(s string) (int, error) {
 	return w.response.WriteString(s)
 }
 
-// flushWriter adds flush capabilities only when the engine's writer can flush.
-// Flush satisfies http.Flusher; FlushError lets http.ResponseController report
-// the actual transport error.
-type flushWriter struct {
-	httpWriter
-}
+func (w httpWriter) Flush() { _ = w.response.Flush() }
 
-func (w flushWriter) Flush() { _ = w.response.Flush() }
-
-func (w flushWriter) FlushError() error { return w.response.Flush() }
+func (w httpWriter) FlushError() error { return w.response.Flush() }
 
 // bodyAllowed reports whether status permits a response body.
 func bodyAllowed(status int) bool {

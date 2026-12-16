@@ -16,7 +16,7 @@ type Runtime interface {
 	Logger() *slog.Logger
 	// Config returns the resolved application settings.
 	Config() Config
-	// OnShutdown registers a hook that runs once, after the engine stops and
+	// OnShutdown registers a hook that runs once, after the server stops and
 	// before the process exits. Hooks run in reverse registration order so a
 	// service built on another is torn down first.
 	OnShutdown(hook func(context.Context) error)

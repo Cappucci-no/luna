@@ -22,8 +22,8 @@ func TestServicesBuildOnceAndReachHandler(t *testing.T) {
 		if runtime.Logger() == nil {
 			t.Error("runtime logger is nil")
 		}
-		if runtime.Config().Server.Addr != DefaultConfig().Server.Addr {
-			t.Errorf("runtime config address: %q", runtime.Config().Server.Addr)
+		if runtime.Config().Server.Port != DefaultConfig().Server.Port {
+			t.Errorf("runtime config port: %d", runtime.Config().Server.Port)
 		}
 
 		return &appServices{Name: "luna"}, nil
@@ -139,5 +139,63 @@ func TestServicesHooksRunInReverseOnce(t *testing.T) {
 
 	if len(order) != 2 || order[0] != "second" || order[1] != "first" {
 		t.Fatalf("hook order: %v", order)
+	}
+}
+
+// TestDirectServeBuildsServices proves a host that serves the Mux itself performs
+// the same startup a Run-based process does.
+func TestDirectServeBuildsServices(t *testing.T) {
+	builds := 0
+	options := applicationOptions()
+	options.Services = BuildServices(func(Runtime) (*appServices, error) {
+		builds++
+
+		return &appServices{Name: "direct"}, nil
+	})
+	app := New(options)
+	app.Get("/services", func(c *rest.Context) error {
+		services, ok := ServicesOf[*appServices](c)
+		if !ok {
+			return errors.New("services missing")
+		}
+
+		return c.Text(services.Name)
+	})
+
+	for range 2 {
+		response := serve(t, app, httptest.NewRequest(http.MethodGet, "/services", nil))
+		if response.Code != http.StatusOK || response.Body.String() != "direct" {
+			t.Fatalf("status: %d, body: %s", response.Code, response.Body)
+		}
+	}
+
+	if builds != 1 {
+		t.Fatalf("built %d times, want once", builds)
+	}
+}
+
+// TestDirectServeReportsBuildFailure proves a failed startup does not serve a half
+// built application: every request is answered, and the cause is available.
+func TestDirectServeReportsBuildFailure(t *testing.T) {
+	options := applicationOptions()
+	options.Services = BuildServices(func(Runtime) (*appServices, error) {
+		return nil, errors.New("database unavailable")
+	})
+	app := New(options)
+	app.Get("/services", func(c *rest.Context) error { return c.Text("served") })
+
+	response := serve(t, app, httptest.NewRequest(http.MethodGet, "/services", nil))
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status: %d, body: %s", response.Code, response.Body)
+	}
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	if err := app.Serve(context.Background(), listener); err == nil {
+		t.Fatal("Serve served a half built application")
 	}
 }

@@ -226,3 +226,12 @@ func TestDurationString(t *testing.T) {
 		}
 	}
 }
+
+// TestPrettySeparatesWideDurations proves a duration wider than its column keeps a
+// gap, so a reader never sees "503201.60ms".
+func TestPrettyWideDuration(t *testing.T) {
+	got := render(t, nil, record(slog.LevelError, "request completed", access("GET", "/api/users/1", 503, 201.6)...))
+	if want := "17:10:01.000 ERROR GET    /api/users/1    503 201.60ms\n"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}

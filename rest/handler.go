@@ -37,23 +37,22 @@ func (h Handler) Through(middleware ...Middleware) Handler {
 	return h
 }
 
-// HandlerRunner is an optional capability: an Engine runs a standard http.Handler
+// WrapHandler adapts a standard http.Handler into a Handler. The handler runs
 // through the core Response adapter, so status, header and size tracking stay in
-// Response.
-type HandlerRunner interface {
-	ServeHTTP(c *Context, handler http.Handler) error
-}
-
-// WrapHandler adapts a standard http.Handler into a Handler. The serving Engine
-// must implement HandlerRunner.
+// Response, and a handler that writes nothing still produces a committed 200.
 func WrapHandler(handler http.Handler) Handler {
 	return func(c *Context) error {
-		runner, ok := c.Response.writer.(HandlerRunner)
-		if !ok {
-			return unsupported("http.Handler execution")
+		if c.Committed() {
+			return ErrResponseCommitted
 		}
 
-		return runner.ServeHTTP(c, handler)
+		handler.ServeHTTP(c.Response.HTTPWriter(), c.Req.raw)
+
+		if !c.Committed() {
+			c.Response.WriteHeader(http.StatusOK)
+		}
+
+		return nil
 	}
 }
 

@@ -3,6 +3,7 @@ package rest_test
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -41,7 +42,7 @@ func TestPanicAfterCommitKeepsCommittedResponse(t *testing.T) {
 		panic("late boom")
 	})
 
-	engine := serveStandard(t, mux)
+	handler := serveStandard(t, mux)
 	recorder := httptest.NewRecorder()
 	func() {
 		defer func() {
@@ -49,7 +50,7 @@ func TestPanicAfterCommitKeepsCommittedResponse(t *testing.T) {
 				t.Fatalf("recovered: %v", recovered)
 			}
 		}()
-		engine.ServeHTTP(recorder, httptest.NewRequest("GET", "/", nil))
+		handler.ServeHTTP(recorder, httptest.NewRequest("GET", "/", nil))
 	}()
 
 	if recorder.Code != http.StatusAccepted || recorder.Body.String() != "" {
@@ -62,9 +63,9 @@ func TestPanicAfterCommitKeepsCommittedResponse(t *testing.T) {
 }
 
 func TestPanicAbortHandlerIsForwarded(t *testing.T) {
-	stub := stubMux(t, func(c *rest.Context) error {
-		panic(http.ErrAbortHandler)
-	})
+	mux := newMux()
+	mux.Get("/", func(c *rest.Context) error { panic(http.ErrAbortHandler) })
+	handler := serveStandard(t, mux)
 
 	defer func() {
 		if recovered := recover(); recovered != http.ErrAbortHandler {
@@ -72,7 +73,7 @@ func TestPanicAbortHandlerIsForwarded(t *testing.T) {
 		}
 	}()
 
-	stub.endpoint(&bareWriter{header: make(http.Header)}, bareReader{})
+	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil))
 	t.Fatal("expected panic")
 }
 
@@ -91,8 +92,10 @@ func TestMiddlewarePanicReturns500(t *testing.T) {
 }
 
 func TestErrorHandlerPanicBecomes500(t *testing.T) {
+	var logs bytes.Buffer
+	captureLogs(t, &logs)
 	mux := newMux()
-	mux.SetErrorHandler(func(c *rest.Context, err error) {
+	mux.SetErrorHandler(func(c *rest.Context, err error) error {
 		panic("error handler boom")
 	})
 	mux.Get("/", func(c *rest.Context) error { return errors.New("business error") })
@@ -100,6 +103,13 @@ func TestErrorHandlerPanicBecomes500(t *testing.T) {
 	response := serve(serveStandard(t, mux), "GET", "/", "", "")
 	if response.Code != http.StatusInternalServerError || response.Body.String() != `{"message":"Internal Server Error"}` {
 		t.Fatalf("response: %d %s", response.Code, response.Body.String())
+	}
+
+	logged := logs.String()
+	for _, want := range []string{`"error handler failed"`, "business error", "error handler boom", `"stack"`} {
+		if !strings.Contains(logged, want) {
+			t.Fatalf("log missing %q: %s", want, logged)
+		}
 	}
 }
 
@@ -155,3 +165,284 @@ func TestBusinessServerErrorStillLogsFailure(t *testing.T) {
 		t.Fatalf("log = %s", logged)
 	}
 }
+
+func TestErrorsMapWrappedDomainErrors(t *testing.T) {
+	errNotFound := errors.New("domain: user not found")
+	errDuplicate := errors.New("domain: user already exists")
+	mux := rest.New(rest.Options{Errors: func(errors *rest.Errors) {
+		errors.Map(errNotFound, http.StatusNotFound).
+			Map(errDuplicate, http.StatusConflict)
+	}})
+	mux.Get("/missing", func(c *rest.Context) error {
+		return fmt.Errorf("load user: %w", errNotFound)
+	})
+	mux.Get("/duplicate", func(c *rest.Context) error {
+		return fmt.Errorf("create user: %w", errDuplicate)
+	})
+	mux.Get("/unknown", func(c *rest.Context) error {
+		return errors.New("database unavailable")
+	})
+	handler := serveStandard(t, mux)
+
+	for _, test := range []struct {
+		path   string
+		status int
+		body   string
+	}{
+		{"/missing", http.StatusNotFound, `{"message":"Not Found"}`},
+		{"/duplicate", http.StatusConflict, `{"message":"Conflict"}`},
+		{"/unknown", http.StatusInternalServerError, `{"message":"Internal Server Error"}`},
+	} {
+		response := serve(handler, http.MethodGet, test.path, "", "")
+		if response.Code != test.status || response.Body.String() != test.body {
+			t.Fatalf("%s: %d %s", test.path, response.Code, response.Body.String())
+		}
+		if got := response.Header().Get("Content-Type"); got != "application/json" {
+			t.Fatalf("%s: Content-Type = %q", test.path, got)
+		}
+	}
+}
+
+func TestErrorsRenderWinsByRegistrationOrder(t *testing.T) {
+	errDomain := errors.New("domain failure")
+	var rendered error
+	mux := rest.New(rest.Options{Errors: func(errors *rest.Errors) {
+		errors.Render(errDomain, func(c *rest.Context, err error) error {
+			rendered = err
+
+			return c.Status(http.StatusTeapot).JSON(map[string]string{"message": "custom"})
+		}).Map(errDomain, http.StatusBadRequest)
+	}})
+	mux.Get("/", func(c *rest.Context) error {
+		return fmt.Errorf("use case: %w", errDomain)
+	})
+
+	response := serve(serveStandard(t, mux), http.MethodGet, "/", "", "")
+	if response.Code != http.StatusTeapot || response.Body.String() != `{"message":"custom"}` {
+		t.Fatalf("response: %d %s", response.Code, response.Body.String())
+	}
+	if !errors.Is(rendered, errDomain) || rendered == errDomain {
+		t.Fatalf("renderer received %v, want the wrapped original error", rendered)
+	}
+}
+
+func TestErrorsCopiesMappingsAtConstruction(t *testing.T) {
+	errFirst := errors.New("first")
+	errSecond := errors.New("second")
+	var captured *rest.Errors
+	mux := rest.New(rest.Options{Errors: func(errors *rest.Errors) {
+		captured = errors
+		errors.Map(errFirst, http.StatusNotFound)
+	}})
+	captured.Map(errSecond, http.StatusConflict).Map(errFirst, http.StatusGone)
+	mux.Get("/first", func(c *rest.Context) error { return errFirst })
+	mux.Get("/second", func(c *rest.Context) error { return errSecond })
+	handler := serveStandard(t, mux)
+
+	if response := serve(handler, http.MethodGet, "/first", "", ""); response.Code != http.StatusNotFound {
+		t.Fatalf("first: %d %s", response.Code, response.Body.String())
+	}
+	if response := serve(handler, http.MethodGet, "/second", "", ""); response.Code != http.StatusInternalServerError {
+		t.Fatalf("second: %d %s", response.Code, response.Body.String())
+	}
+}
+
+func TestErrorsRejectsInvalidMappings(t *testing.T) {
+	target := errors.New("domain failure")
+	render := func(c *rest.Context, err error) error { return nil }
+	for _, test := range []struct {
+		name string
+		call func(*rest.Errors)
+	}{
+		{"nil map target", func(e *rest.Errors) { e.Map(nil, http.StatusBadRequest) }},
+		{"nil render target", func(e *rest.Errors) { e.Render(nil, render) }},
+		{"nil renderer", func(e *rest.Errors) { e.Render(target, nil) }},
+		{"success status", func(e *rest.Errors) { e.Map(target, http.StatusOK) }},
+		{"below error range", func(e *rest.Errors) { e.Map(target, 399) }},
+		{"above error range", func(e *rest.Errors) { e.Map(target, 600) }},
+		{"non-standard status", func(e *rest.Errors) { e.Map(target, 499) }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("expected configuration panic")
+				}
+			}()
+
+			test.call(new(rest.Errors))
+		})
+	}
+}
+
+func TestErrorReplyMarshalFailureFallsBackOnce(t *testing.T) {
+	var logs bytes.Buffer
+	captureLogs(t, &logs)
+	businessErr := errors.New("business failure")
+	var handled int
+	mux := newMux()
+	mux.SetErrorHandler(func(c *rest.Context, err error) error {
+		handled++
+
+		return c.Status(http.StatusConflict).JSON(make(chan int))
+	})
+	mux.Get("/", func(c *rest.Context) error { return businessErr })
+
+	response := serve(serveStandard(t, mux), http.MethodGet, "/", "", "")
+	if response.Code != http.StatusInternalServerError || response.Body.String() != `{"message":"Internal Server Error"}` {
+		t.Fatalf("response: %d %s", response.Code, response.Body.String())
+	}
+	if handled != 1 {
+		t.Fatalf("error handler calls = %d, want 1", handled)
+	}
+	if got := response.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("Content-Type = %q", got)
+	}
+	logged := logs.String()
+	for _, want := range []string{`"error handler failed"`, "business failure", "unsupported type: chan int"} {
+		if !strings.Contains(logged, want) {
+			t.Fatalf("log missing %q: %s", want, logged)
+		}
+	}
+}
+
+func TestErrorHandlerWithoutReplyFallsBackOnce(t *testing.T) {
+	var logs bytes.Buffer
+	captureLogs(t, &logs)
+	var handled int
+	mux := newMux()
+	mux.SetErrorHandler(func(c *rest.Context, err error) error {
+		handled++
+
+		return nil
+	})
+	mux.Get("/", func(c *rest.Context) error { return errors.New("business failure") })
+
+	response := serve(serveStandard(t, mux), http.MethodGet, "/", "", "")
+	if response.Code != http.StatusInternalServerError || response.Body.String() != `{"message":"Internal Server Error"}` {
+		t.Fatalf("response: %d %s", response.Code, response.Body.String())
+	}
+	if handled != 1 {
+		t.Fatalf("error handler calls = %d, want 1", handled)
+	}
+	if logged := logs.String(); !strings.Contains(logged, `"error handler failed"`) || !strings.Contains(logged, "business failure") || !strings.Contains(logged, "declared no reply") {
+		t.Fatalf("log = %s", logged)
+	}
+}
+
+func TestFallbackBypassesResponseCallbacksAndStaleHeaders(t *testing.T) {
+	var calls int
+	mux := newMux()
+	mux.SetErrorHandler(func(c *rest.Context, err error) error {
+		c.OnResponse(func(*rest.Response) { calls++ })
+		c.Header("Content-Type", "text/plain")
+		c.Header("Content-Length", "not-a-number")
+
+		return errors.New("renderer failed")
+	})
+	mux.Get("/", func(c *rest.Context) error {
+		c.OnResponse(func(*rest.Response) { calls++ })
+
+		return errors.New("business failure")
+	})
+
+	response := serve(serveStandard(t, mux), http.MethodGet, "/", "", "")
+	if response.Code != http.StatusInternalServerError || response.Body.String() != `{"message":"Internal Server Error"}` {
+		t.Fatalf("response: %d %s", response.Code, response.Body.String())
+	}
+	if calls != 0 {
+		t.Fatalf("response callbacks called %d times", calls)
+	}
+	if got := response.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("Content-Type = %q", got)
+	}
+	if got := response.Header().Get("Content-Length"); got != "" {
+		t.Fatalf("Content-Length = %q", got)
+	}
+}
+
+func TestErrorHandlerFailureAfterCommitAborts(t *testing.T) {
+	var logs bytes.Buffer
+	captureLogs(t, &logs)
+	businessErr := errors.New("business failure")
+	mux := newMux()
+	mux.SetErrorHandler(func(c *rest.Context, err error) error {
+		if _, writeErr := c.Response.Write([]byte("partial")); writeErr != nil {
+			return writeErr
+		}
+
+		return errors.New("renderer failed after commit")
+	})
+	mux.Get("/", func(c *rest.Context) error { return businessErr })
+	handler := serveStandard(t, mux)
+	recorder := httptest.NewRecorder()
+
+	func() {
+		defer func() {
+			if recovered := recover(); recovered != http.ErrAbortHandler {
+				t.Fatalf("recovered: %v", recovered)
+			}
+		}()
+		handler.ServeHTTP(recorder, httptest.NewRequest("GET", "/", nil))
+	}()
+
+	if recorder.Code != http.StatusOK || recorder.Body.String() != "partial" {
+		t.Fatalf("response: %d %q", recorder.Code, recorder.Body.String())
+	}
+	logged := logs.String()
+	for _, want := range []string{`"error handler failed"`, "business failure", "renderer failed after commit"} {
+		if !strings.Contains(logged, want) {
+			t.Fatalf("log missing %q: %s", want, logged)
+		}
+	}
+}
+
+func TestErrorReplyWriteFailureAfterCommitLogsBothAndAborts(t *testing.T) {
+	var logs bytes.Buffer
+	captureLogs(t, &logs)
+	businessErr := errors.New("business failure")
+	writerErr := errors.New("connection reset while writing")
+	mux := newMux()
+	mux.SetErrorHandler(func(c *rest.Context, err error) error {
+		return c.Status(http.StatusConflict).JSON(map[string]string{"message": "conflict"})
+	})
+	mux.Get("/", func(c *rest.Context) error { return businessErr })
+	handler := serveStandard(t, mux)
+	writer := &failingWriter{header: make(http.Header), err: writerErr}
+
+	func() {
+		defer func() {
+			if recovered := recover(); recovered != http.ErrAbortHandler {
+				t.Fatalf("recovered: %v", recovered)
+			}
+		}()
+		handler.ServeHTTP(writer, httptest.NewRequest("GET", "/", nil))
+	}()
+
+	if writer.status != http.StatusConflict {
+		t.Fatalf("status = %d, want %d", writer.status, http.StatusConflict)
+	}
+	logged := logs.String()
+	for _, want := range []string{`"error handler failed"`, "business failure", writerErr.Error()} {
+		if !strings.Contains(logged, want) {
+			t.Fatalf("log missing %q: %s", want, logged)
+		}
+	}
+}
+
+// failingWriter commits headers and fails every body write, like a connection
+// lost after the response status reached the client.
+type failingWriter struct {
+	header http.Header
+	status int
+	err    error
+}
+
+func (w *failingWriter) Header() http.Header { return w.header }
+
+func (w *failingWriter) WriteHeader(status int) {
+	if w.status == 0 {
+		w.status = status
+	}
+}
+
+func (w *failingWriter) Write([]byte) (int, error) { return 0, w.err }

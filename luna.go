@@ -6,18 +6,18 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net/http"
 	"os"
 	"sync"
 
 	"github.com/Cappucci-no/luna/log"
 	"github.com/Cappucci-no/luna/rest"
-	"github.com/Cappucci-no/luna/rest/engine"
-	"github.com/Cappucci-no/luna/rest/engine/native"
 )
 
 // App adds a managed server lifecycle to a REST Mux. It embeds the Mux, so routes
-// register directly on the app. The Engine is chosen through rest.Options.Engine
-// and built on the first Run or Serve; complete registration before either.
+// register directly on the app. The http.Server is created with the App, so
+// serving and draining always share one configured instance; complete route
+// registration before Run or Serve.
 type App struct {
 	*rest.Mux
 
@@ -25,6 +25,7 @@ type App struct {
 	logger       *slog.Logger
 	logErr       error
 	builder      ServicesBuilder
+	server       *http.Server
 	shutdownOnce sync.Once
 	shutdownErr  error
 
@@ -39,16 +40,17 @@ type App struct {
 }
 
 // Options describes how an application is composed: its settings, routes,
-// middleware, error handling, and the services handlers reach. The engine is not
-// here: the constructor that carries it decides, so an application never has two
+// middleware, error handling, and the services handlers reach. The transport is
+// not here: the server luna owns is net/http, so an application never has two
 // ways to select one.
 type Options struct {
-	// Config adjusts DefaultConfig before the server is created.
-	Config func(*Config)
+	// Configure adjusts DefaultConfig before the server is created.
+	Configure func(*Config)
 	// Middleware applies to every matched route.
 	Middleware func(*rest.Chain)
-	// ErrorHandler converts an unhandled error to a reply.
-	ErrorHandler rest.ErrorHandler
+	// Errors registers application error mappings. Rules are matched in
+	// registration order; unmatched errors use the framework default.
+	Errors func(*rest.Errors)
 	// Routes registers the application's routes while the App is built. It runs
 	// after the Mux exists and before anything serves, so a module's own
 	// func(*rest.Router) composes here unchanged.
@@ -68,25 +70,13 @@ type Options struct {
 	Renderer rest.Renderer
 }
 
-// New builds an App on the standard-library engine without performing external
-// I/O. It is the default: no third-party dependency, net/http protocol handling.
+// New builds an App on net/http without performing external I/O. Supplied
+// configuration is copied and Routes runs now, because registering routes touches
+// no external resource; startup I/O failures reach Run or Serve. At most one
+// Options is accepted; a second is a programming error and panics.
 func New(options ...Options) *App {
-	return NewWithEngine(native.New, options...)
-}
-
-// NewWithEngine builds an App on factory. An engine that lives in its own module
-// calls it to offer its own constructor; an application chooses an engine by
-// choosing a constructor, so engine selection never appears in Options.
-//
-// Supplied configuration is copied and Routes runs now, because registering
-// routes touches no external resource; startup I/O failures reach Run or Serve.
-// At most one Options is accepted; a second is a programming error and panics.
-func NewWithEngine(factory engine.Factory, options ...Options) *App {
 	if len(options) > 1 {
 		panic("luna: New accepts at most one Options")
-	}
-	if factory == nil {
-		panic("luna: NewWithEngine requires an engine factory")
 	}
 
 	var opts Options
@@ -95,8 +85,11 @@ func NewWithEngine(factory engine.Factory, options ...Options) *App {
 	}
 
 	config := DefaultConfig()
-	if opts.Config != nil {
-		opts.Config(&config)
+	if opts.Configure != nil {
+		opts.Configure(&config)
+	}
+	if err := config.Server.validate(); err != nil {
+		panic(err)
 	}
 
 	logger, logErr := opts.Logger, error(nil)
@@ -108,30 +101,49 @@ func NewWithEngine(factory engine.Factory, options ...Options) *App {
 		// handler alone.
 		logger = slog.New(log.Handler(logger.Handler()))
 	}
+	if logger != nil {
+		// The application's identity joins every line, so one log stream from one
+		// process still says which deployment produced a record.
+		logger = logger.With("app", config.App.Name, "env", config.App.Env)
+	}
 
-	// Config.HTTP is the single source of request policy: the copy is handed to
-	// the Mux wholesale, so a mutation after New cannot reach the running app.
-	request := config.HTTP
+	// The request policy is derived once and handed to the Mux wholesale, so a
+	// mutation after New cannot reach the running app and the server settings stay
+	// the only place a limit is stated.
+	request := config.restConfig()
 	app := &App{
 		Mux: rest.New(rest.Options{
 			Config: func(target *rest.Config) {
 				*target = request
 			},
-			Engine:       factory,
-			Middleware:   opts.Middleware,
-			ErrorHandler: opts.ErrorHandler,
-			IPResolver:   opts.IPResolver,
-			Files:        opts.Files,
-			Renderer:     opts.Renderer,
+			Routes:     opts.Routes,
+			Middleware: opts.Middleware,
+			Errors:     opts.Errors,
+			IPResolver: opts.IPResolver,
+			Files:      opts.Files,
+			Renderer:   opts.Renderer,
 		}),
 		config:  config,
 		logger:  logger,
 		logErr:  logErr,
 		builder: opts.Services,
 	}
-	if opts.Routes != nil {
-		opts.Routes(app.Mux.Router)
+	app.server = &http.Server{
+		Handler:           app.Mux,
+		ReadHeaderTimeout: readHeaderTimeout,
+		IdleTimeout:       idleTimeout,
+		MaxHeaderBytes:    maxHeaderBytes,
 	}
+	if app.logger != nil {
+		// net/http diagnostics and panic traces join the application log instead of
+		// the standard logger, so one process has one log destination.
+		app.server.ErrorLog = slog.NewLogLogger(app.logger.Handler(), slog.LevelError)
+	}
+
+	// Serving the Mux directly — a test, or a host that owns its own server —
+	// performs the same startup Run does, so the business container exists no
+	// matter which entry point reaches the first request.
+	app.Mux.SetPrepare(app.prepare)
 
 	return app
 }

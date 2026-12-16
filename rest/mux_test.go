@@ -2,12 +2,10 @@ package rest_test
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -16,8 +14,6 @@ import (
 	"testing"
 
 	"github.com/Cappucci-no/luna/rest"
-	"github.com/Cappucci-no/luna/rest/engine"
-	"github.com/Cappucci-no/luna/rest/engine/native"
 	"github.com/Cappucci-no/luna/validation"
 	"github.com/Cappucci-no/luna/validation/rule"
 )
@@ -51,30 +47,23 @@ func newMux(options ...rest.Options) *rest.Mux {
 	return rest.New(opts)
 }
 
-// serveStandard registers mux's routes on the standard engine and returns it.
-func serveStandard(t *testing.T, mux *rest.Mux) *native.Standard {
+// serveStandard returns the handler that serves mux: the Mux mounts its routes on
+// the first request.
+func serveStandard(t *testing.T, mux *rest.Mux) *rest.Mux {
 	t.Helper()
 
-	engine, err := native.NewStandard()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := mux.Handle(engine); err != nil {
-		t.Fatal(err)
-	}
-
-	return engine
+	return mux
 }
 
-// serve runs one request through the standard engine.
-func serve(engine *native.Standard, method, target, contentType, body string) *httptest.ResponseRecorder {
+// serve runs one request through the Mux.
+func serve(mux *rest.Mux, method, target, contentType, body string) *httptest.ResponseRecorder {
 	request := httptest.NewRequest(method, target, strings.NewReader(body))
 	if contentType != "" {
 		request.Header.Set("Content-Type", contentType)
 	}
 
 	response := httptest.NewRecorder()
-	engine.ServeHTTP(response, request)
+	mux.ServeHTTP(response, request)
 
 	return response
 }
@@ -97,9 +86,9 @@ func TestReplies(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			mux := newMux()
 			mux.NewRouter().Get("/", test.handler)
-			engine := serveStandard(t, mux)
+			handler := serveStandard(t, mux)
 
-			response := serve(engine, "GET", "/", "", "")
+			response := serve(handler, "GET", "/", "", "")
 			if response.Code != test.status || response.Body.String() != test.body {
 				t.Fatalf("response: %d %q", response.Code, response.Body.String())
 			}
@@ -122,9 +111,9 @@ func TestStandardMissesUseStandardSemantics(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			mux := newMux()
 			mux.NewRouter().Get("/users", func(c *rest.Context) error { return c.NoContent() })
-			engine := serveStandard(t, mux)
+			handler := serveStandard(t, mux)
 
-			response := serve(engine, test.method, test.path, "", "")
+			response := serve(handler, test.method, test.path, "", "")
 			if response.Code != test.status || response.Body.String() != test.body {
 				t.Fatalf("response: %d %q", response.Code, response.Body.String())
 			}
@@ -139,9 +128,9 @@ func TestStandardMissesUseStandardSemantics(t *testing.T) {
 func TestBusinessErrorBecomesJSON500(t *testing.T) {
 	mux := newMux()
 	mux.NewRouter().Get("/", func(c *rest.Context) error { return errors.New("secret") })
-	engine := serveStandard(t, mux)
+	handler := serveStandard(t, mux)
 
-	response := serve(engine, "GET", "/", "", "")
+	response := serve(handler, "GET", "/", "", "")
 	if response.Code != 500 || response.Body.String() != `{"message":"Internal Server Error"}` {
 		t.Fatalf("response: %d %q", response.Code, response.Body.String())
 	}
@@ -169,9 +158,9 @@ func TestJSONBinding(t *testing.T) {
 
 		return c.JSON(input)
 	})
-	engine := serveStandard(t, mux)
+	handler := serveStandard(t, mux)
 
-	response := serve(engine, "POST", "/users", "application/json", `{"name":"Ada","email":"ada@example.com"}`)
+	response := serve(handler, "POST", "/users", "application/json", `{"name":"Ada","email":"ada@example.com"}`)
 	if response.Code != 200 || response.Body.String() != `{"name":"Ada","email":"ada@example.com"}` {
 		t.Fatalf("response: %d %q", response.Code, response.Body.String())
 	}
@@ -184,9 +173,9 @@ func TestValidationErrorBecomes422(t *testing.T) {
 
 		return err
 	})
-	engine := serveStandard(t, mux)
+	handler := serveStandard(t, mux)
 
-	response := serve(engine, "POST", "/users", "application/json", `{"email":"bad"}`)
+	response := serve(handler, "POST", "/users", "application/json", `{"email":"bad"}`)
 	if response.Code != 422 {
 		t.Fatalf("response: %d %q", response.Code, response.Body.String())
 	}
@@ -195,13 +184,13 @@ func TestValidationErrorBecomes422(t *testing.T) {
 func TestConcurrentRequests(t *testing.T) {
 	mux := newMux()
 	mux.NewRouter().Get("/users/{id}", func(c *rest.Context) error { return c.Text(c.Req.Param("id")) })
-	engine := serveStandard(t, mux)
+	handler := serveStandard(t, mux)
 
 	var group sync.WaitGroup
 	for i := range 32 {
 		group.Go(func() {
 			id := strconv.Itoa(i)
-			response := serve(engine, "GET", "/users/"+id, "", "")
+			response := serve(handler, "GET", "/users/"+id, "", "")
 			if response.Code != 200 || response.Body.String() != id {
 				t.Errorf("concurrent: %d %q", response.Code, response.Body.String())
 			}
@@ -292,9 +281,9 @@ func TestAccessLogLevelFollowsStatus(t *testing.T) {
 	mux.Get("/warn", func(c *rest.Context) error { return c.Status(404).JSON(map[string]string{"error": "missing"}) })
 	mux.Get("/error", func(c *rest.Context) error { return errors.New("kaput") })
 
-	engine := serveStandard(t, mux)
-	serve(engine, "GET", "/warn", "", "")
-	serve(engine, "GET", "/error", "", "")
+	handler := serveStandard(t, mux)
+	serve(handler, "GET", "/warn", "", "")
+	serve(handler, "GET", "/error", "", "")
 
 	records := accessLines(t, &out)
 	if len(records) != 2 {
@@ -319,13 +308,13 @@ func TestAccessLogSkipsConfiguredPaths(t *testing.T) {
 	mux.Get("/health", func(c *rest.Context) error { return c.Text("ok") })
 	mux.Get("/greeting", func(c *rest.Context) error { return c.Text("hi") })
 
-	engine := serveStandard(t, mux)
-	serve(engine, "GET", "/health", "", "")
+	handler := serveStandard(t, mux)
+	serve(handler, "GET", "/health", "", "")
 	if records := accessLines(t, &out); len(records) != 0 {
 		t.Fatalf("skipped path recorded: %+v", records)
 	}
 
-	serve(engine, "GET", "/greeting", "", "")
+	serve(handler, "GET", "/greeting", "", "")
 	records := accessLines(t, &out)
 	if len(records) != 1 || records[0].Path != "/greeting" {
 		t.Fatalf("records = %+v", records)
@@ -345,188 +334,120 @@ func TestAccessLogIsOffByDefault(t *testing.T) {
 	}
 }
 
-// businessServices stands in for an application's own dependency container. The
-// framework stores the value without inspecting it.
-type businessServices struct{ Name string }
+// benchmarkRequest builds a request once, so the benchmark measures the pipeline
+// rather than readRequest allocation.
+func benchmarkRequest(method, target string) *http.Request {
+	request := httptest.NewRequest(method, target, nil)
 
-// newBusinessMux builds a Mux served by the capability-free stub engine, so a
-// single request can be dispatched straight through the endpoint.
-func newBusinessMux(t *testing.T, handler rest.Handler) (*stubEngine, *rest.Mux) {
-	t.Helper()
+	return request
+}
 
-	stub := &stubEngine{}
-	mux := rest.New(rest.Options{
-		Config: func(c *rest.Config) { c.MaxBodyBytes = 0 },
-		Engine: func() (engine.Engine, error) { return stub, nil },
-	})
-	mux.Get("/", handler)
+// BenchmarkStaticText isolates the framework's per-request cost on the cheapest
+// useful handler: a fixed string reply.
+func BenchmarkStaticText(b *testing.B) {
+	mux := rest.New(rest.Options{Routes: func(r *rest.Router) {
+		r.Get("/static", func(c *rest.Context) error { return c.Text("Hello, World!") })
+	}})
+	request := benchmarkRequest(http.MethodGet, "/static")
+	recorder := httptest.NewRecorder()
 
-	if _, err := mux.Engine(); err != nil {
-		t.Fatal(err)
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for range b.N {
+		mux.ServeHTTP(recorder, request)
 	}
-
-	return stub, mux
 }
 
-// stubEngine records what the Mux registers and dispatches through the bare views
-// below, which implement no optional capability.
-type stubEngine struct {
-	patterns []engine.Pattern
-	endpoint engine.Endpoint
-}
-
-func (e *stubEngine) Handle(pattern engine.Pattern, endpoint engine.Endpoint) {
-	e.patterns = append(e.patterns, pattern)
-	e.endpoint = endpoint
-}
-
-func (e *stubEngine) Serve(net.Listener) error       { return nil }
-func (e *stubEngine) Shutdown(context.Context) error { return nil }
-func (e *stubEngine) Close() error                   { return nil }
-
-// bareReader is an engine.RequestReader with no optional capability.
-type bareReader struct {
-	contentType string
-}
-
-func (bareReader) Context() context.Context { return context.Background() }
-func (bareReader) Method() string           { return http.MethodGet }
-func (bareReader) Path() string             { return "/" }
-func (bareReader) Host() string             { return "" }
-func (bareReader) RawQuery() string         { return "" }
-func (bareReader) Scheme() string           { return "http" }
-func (bareReader) RemoteAddr() string       { return "" }
-func (r bareReader) Header(key string) string {
-	if key == "Content-Type" {
-		return r.contentType
-	}
-
-	return ""
-}
-func (bareReader) HeaderValues(string) []string { return nil }
-func (bareReader) Param(string) string          { return "" }
-func (bareReader) Body() io.Reader              { return bytes.NewReader(nil) }
-
-// bareWriter is an engine.ResponseWriter with no optional capability.
-type bareWriter struct {
-	header http.Header
-	body   bytes.Buffer
-	status int
-}
-
-func (w *bareWriter) SetHeader(key, value string) { w.header.Set(key, value) }
-func (w *bareWriter) AddHeader(key, value string) { w.header.Add(key, value) }
-func (w *bareWriter) DelHeader(key string)        { w.header.Del(key) }
-func (w *bareWriter) WriteHeader(status int)      { w.status = status }
-func (w *bareWriter) Write(data []byte) (int, error) {
-	return w.body.Write(data)
-}
-func (w *bareWriter) WriteString(s string) (int, error) {
-	return w.body.WriteString(s)
-}
-
-// flushingWriter is a bareWriter with real flush support.
-type flushingWriter struct {
-	bareWriter
-	flushed bool
-}
-
-func (w *flushingWriter) CanFlush() bool { return true }
-func (w *flushingWriter) Flush() error {
-	w.flushed = true
-	return nil
-}
-
-// stubMux registers handler on a Mux served by a stubEngine and returns the engine.
-func stubMux(t *testing.T, handler rest.Handler) *stubEngine {
-	t.Helper()
-
-	stub := &stubEngine{}
-	mux := newMux(rest.Options{
-		Config: func(c *rest.Config) { c.MaxBodyBytes = 0 },
-		Engine: func() (engine.Engine, error) { return stub, nil },
+// BenchmarkServeMuxStatic is the baseline the framework is measured against: the
+// same reply from a plain http.ServeMux, without Luna.
+func BenchmarkServeMuxStatic(b *testing.B) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /static", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = io.WriteString(w, "Hello, World!")
 	})
-	mux.Get("/", handler)
+	request := benchmarkRequest(http.MethodGet, "/static")
+	recorder := httptest.NewRecorder()
 
-	if _, err := mux.Engine(); err != nil {
-		t.Fatal(err)
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for range b.N {
+		mux.ServeHTTP(recorder, request)
 	}
-
-	return stub
 }
 
-func TestCapabilitiesAreOptional(t *testing.T) {
-	var fileErr, handlerErr, flushErr error
-	stub := stubMux(t, func(c *rest.Context) error {
-		fileErr = c.File("x.txt")
-		flushErr = c.Flush()
-		handlerErr = rest.WrapHandler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))(c)
+// BenchmarkParamText measures routing a path parameter and reading it.
+func BenchmarkParamText(b *testing.B) {
+	mux := rest.New(rest.Options{Routes: func(r *rest.Router) {
+		r.Get("/users/{id}", func(c *rest.Context) error { return c.Text("user " + c.Req.Param("id")) })
+	}})
+	request := benchmarkRequest(http.MethodGet, "/users/42")
+	recorder := httptest.NewRecorder()
 
-		return c.NoContent()
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for range b.N {
+		mux.ServeHTTP(recorder, request)
+	}
+}
+
+// BenchmarkServeMuxParamText is the same handler on a plain ServeMux.
+func BenchmarkServeMuxParamText(b *testing.B) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /users/{id}", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = io.WriteString(w, "user "+r.PathValue("id"))
 	})
+	request := benchmarkRequest(http.MethodGet, "/users/42")
+	recorder := httptest.NewRecorder()
 
-	writer := &bareWriter{header: make(http.Header)}
-	stub.endpoint(writer, bareReader{})
+	b.ReportAllocs()
+	b.ResetTimer()
 
-	for name, err := range map[string]error{"file": fileErr, "handler": handlerErr, "flush": flushErr} {
-		if !errors.Is(err, rest.ErrNotSupported) {
-			t.Fatalf("%s: %v", name, err)
+	for range b.N {
+		mux.ServeHTTP(recorder, request)
+	}
+}
+
+// BenchmarkParamJSON measures a marshalled reply through the response API.
+func BenchmarkParamJSON(b *testing.B) {
+	mux := rest.New(rest.Options{Routes: func(r *rest.Router) {
+		r.Get("/json/{id}", func(c *rest.Context) error {
+			return c.JSON(map[string]string{"id": c.Req.Param("id"), "name": "luna"})
+		})
+	}})
+	request := benchmarkRequest(http.MethodGet, "/json/42")
+	recorder := httptest.NewRecorder()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for range b.N {
+		mux.ServeHTTP(recorder, request)
+	}
+}
+
+// BenchmarkServeMuxParamJSON is the same reply marshalled and written by hand.
+func BenchmarkServeMuxParamJSON(b *testing.B) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /json/{id}", func(w http.ResponseWriter, r *http.Request) {
+		body, err := json.Marshal(map[string]string{"id": r.PathValue("id"), "name": "luna"})
+		if err != nil {
+			panic(err)
 		}
-	}
-}
-
-func TestEngineIsRequired(t *testing.T) {
-	mux := newMux()
-	mux.Get("/", func(c *rest.Context) error { return c.NoContent() })
-
-	if _, err := mux.Engine(); !errors.Is(err, rest.ErrNoEngine) {
-		t.Fatalf("engine: %v", err)
-	}
-}
-
-func TestEngineRunsOnce(t *testing.T) {
-	calls := 0
-	stub := &stubEngine{}
-	mux := newMux(rest.Options{
-		Config: func(c *rest.Config) { c.MaxBodyBytes = 0 },
-		Engine: func() (engine.Engine, error) {
-			calls++
-
-			return stub, nil
-		},
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_, _ = w.Write(body)
 	})
-	mux.Get("/", func(c *rest.Context) error { return c.NoContent() })
+	request := benchmarkRequest(http.MethodGet, "/json/42")
+	recorder := httptest.NewRecorder()
 
-	first, err := mux.Engine()
-	if err != nil {
-		t.Fatal(err)
-	}
+	b.ReportAllocs()
+	b.ResetTimer()
 
-	second, err := mux.Engine()
-	if err != nil || first != second || calls != 1 {
-		t.Fatalf("engine: %v %v calls=%d", first, second, calls)
-	}
-}
-
-func TestMissingFormParserReportsNotSupported(t *testing.T) {
-	var formErr error
-	stub := stubMux(t, func(c *rest.Context) error {
-		var input struct {
-			Name string `form:"name"`
-		}
-		formErr = c.Req.BindFormInto(&input)
-
-		return formErr
-	})
-
-	writer := &bareWriter{header: make(http.Header)}
-	stub.endpoint(writer, bareReader{contentType: "application/x-www-form-urlencoded"})
-
-	if !errors.Is(formErr, rest.ErrNotSupported) {
-		t.Fatalf("form: %v", formErr)
-	}
-
-	if writer.status != http.StatusInternalServerError {
-		t.Fatalf("status: %d", writer.status)
+	for range b.N {
+		mux.ServeHTTP(recorder, request)
 	}
 }
