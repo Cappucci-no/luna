@@ -7,13 +7,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/Cappucci-no/luna/rest"
 )
 
-// TestFormBindingReadsUploads keeps the form tag authoritative and fills
-// *Upload fields from multipart parts, falling back to the json tag.
 func TestFormBindingReadsUploads(t *testing.T) {
 	mux := newMux()
 	type uploadForm struct {
@@ -66,8 +65,6 @@ func TestFormBindingReadsUploads(t *testing.T) {
 	}
 }
 
-// TestUploadDetectsTypeFromBytes proves Upload ignores the client filename and
-// Content-Type header when reporting the media type.
 func TestUploadDetectsTypeFromBytes(t *testing.T) {
 	mux := newMux()
 	mux.Post("/", func(c *rest.Context) error {
@@ -89,8 +86,6 @@ func TestUploadDetectsTypeFromBytes(t *testing.T) {
 		})
 	})
 
-	// A PNG signature is enough for http.DetectContentType, and the misleading
-	// filename proves detection does not trust the client.
 	data := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
@@ -114,9 +109,101 @@ func TestUploadDetectsTypeFromBytes(t *testing.T) {
 	}
 }
 
-// TestMultipartTempFilesRemovedAfterRequest proves the request owns the parsed
-// multipart form: a part above MultipartMemory spills to disk and is gone once the
-// response is final, so a long-lived process never accumulates upload files.
+func TestUploadEmptyFileFallsBackToFilename(t *testing.T) {
+	mux := newMux()
+	mux.Post("/", func(c *rest.Context) error {
+		var form struct {
+			Avatar *rest.Upload `form:"avatar"`
+		}
+		if err := c.Req.BindFormInto(&form); err != nil {
+			return err
+		}
+
+		return c.JSON(struct {
+			ContentType string `json:"contentType"`
+			Extension   string `json:"extension"`
+		}{
+			ContentType: form.Avatar.ContentType(),
+			Extension:   form.Avatar.Extension(),
+		})
+	})
+
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	if _, err := writer.CreateFormFile("avatar", "empty.png"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	request := httptest.NewRequest("POST", "/", &body)
+	request.Header.Set("Content-Type", writer.FormDataContentType())
+	response := pass(t, mux, request)
+	want := `{"contentType":"application/octet-stream","extension":"png"}`
+	if response.Code != http.StatusOK || response.Body.String() != want {
+		t.Fatalf("response: %d %s, want %s", response.Code, response.Body.String(), want)
+	}
+}
+
+func TestUploadReadErrorFallsBackToFilename(t *testing.T) {
+	directory := t.TempDir()
+	t.Setenv("TMPDIR", directory)
+
+	mux := newMux(rest.Options{Config: func(c *rest.Config) {
+		c.Limits.Body = 1 << 20
+		c.MultipartMemory = 1
+	}})
+	mux.Post("/", func(c *rest.Context) error {
+		var form struct {
+			Avatar *rest.Upload `form:"avatar"`
+		}
+		if err := c.Req.BindFormInto(&form); err != nil {
+			return err
+		}
+
+		entries, err := os.ReadDir(directory)
+		if err != nil {
+			return err
+		}
+		if len(entries) != 1 {
+			return errors.New("upload did not spill to a temporary file")
+		}
+		if err := os.Remove(filepath.Join(directory, entries[0].Name())); err != nil {
+			return err
+		}
+
+		return c.JSON(struct {
+			ContentType string `json:"contentType"`
+			Extension   string `json:"extension"`
+		}{
+			ContentType: form.Avatar.ContentType(),
+			Extension:   form.Avatar.Extension(),
+		})
+	})
+
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, err := writer.CreateFormFile("avatar", "photo.jpg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := part.Write(bytes.Repeat([]byte("x"), 1<<10)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	request := httptest.NewRequest("POST", "/", &body)
+	request.Header.Set("Content-Type", writer.FormDataContentType())
+	response := pass(t, mux, request)
+	want := `{"contentType":"application/octet-stream","extension":"jpg"}`
+	if response.Code != http.StatusOK || response.Body.String() != want {
+		t.Fatalf("response: %d %s, want %s", response.Code, response.Body.String(), want)
+	}
+}
+
 func TestMultipartTempFilesRemovedAfterRequest(t *testing.T) {
 	directory := t.TempDir()
 	t.Setenv("TMPDIR", directory)

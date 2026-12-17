@@ -14,10 +14,6 @@ func (r *run) message(field Field, failure *Failure) string {
 	return replaceMessage(text, field.Label(), index, position, hasPos, failure.Replace)
 }
 
-// replaceMessage fills each :name placeholder in text. Built-in placeholders are
-// :attribute (and its capitalizations), :index, and :position; extra values from
-// Failure.Replace override them on equal or longer names. Replacement values are
-// never re-scanned.
 func replaceMessage(text, label, index, position string, hasPos bool, extra map[string]string) string {
 	var b strings.Builder
 	last := 0
@@ -89,7 +85,6 @@ func upperFirst(text string) string {
 	return strings.ToUpper(text)
 }
 
-// messages holds default English validation messages keyed by rule name.
 var messages = map[string]string{
 	"accepted":         "The :attribute field must be accepted.",
 	"after":            "The :attribute field must be a date after :date.",

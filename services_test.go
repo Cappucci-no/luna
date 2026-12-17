@@ -11,7 +11,6 @@ import (
 	"github.com/Cappucci-no/luna/rest"
 )
 
-// appServices stands in for an application's dependency container.
 type appServices struct{ Name string }
 
 func TestServicesBuildOnceAndReachHandler(t *testing.T) {
@@ -38,7 +37,6 @@ func TestServicesBuildOnceAndReachHandler(t *testing.T) {
 		return c.Text(services.Name)
 	})
 
-	// Building is idempotent: repeated starts reuse the same dependency graph.
 	for range 2 {
 		if err := app.prepare(); err != nil {
 			t.Fatal(err)
@@ -99,8 +97,6 @@ func TestServicesBuildFailureBlocksServe(t *testing.T) {
 		t.Fatalf("serve error: %v", err)
 	}
 
-	// The failure is permanent, so a retry reports it instead of serving a
-	// half-configured application.
 	if err := app.prepare(); !errors.Is(err, sentinel) {
 		t.Fatalf("retry error: %v", err)
 	}
@@ -130,7 +126,6 @@ func TestServicesHooksRunInReverseOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A nil hook is ignored; one failure never hides the other hooks.
 	for range 2 {
 		if err := app.Close(); !errors.Is(err, hookErr) {
 			t.Fatalf("close error: %v", err)
@@ -142,8 +137,6 @@ func TestServicesHooksRunInReverseOnce(t *testing.T) {
 	}
 }
 
-// TestDirectServeBuildsServices proves a host that serves the Mux itself performs
-// the same startup a Run-based process does.
 func TestDirectServeBuildsServices(t *testing.T) {
 	builds := 0
 	options := applicationOptions()
@@ -174,8 +167,6 @@ func TestDirectServeBuildsServices(t *testing.T) {
 	}
 }
 
-// TestDirectServeReportsBuildFailure proves a failed startup does not serve a half
-// built application: every request is answered, and the cause is available.
 func TestDirectServeReportsBuildFailure(t *testing.T) {
 	options := applicationOptions()
 	options.Services = BuildServices(func(Runtime) (*appServices, error) {

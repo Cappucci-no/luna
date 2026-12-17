@@ -8,18 +8,12 @@ import (
 	"github.com/Cappucci-no/luna/validation"
 )
 
-// File requires the field to be an uploaded validation.File.
 var File = upload("file", func(validation.File) bool { return true }, nil)
 
-// Image requires an uploaded JPEG, PNG, GIF, BMP, or WebP file detected from the
-// contents.
 var Image = upload("image", func(file validation.File) bool {
 	return slices.Contains([]string{"image/jpeg", "image/png", "image/gif", "image/bmp", "image/webp"}, file.ContentType())
 }, nil)
 
-// Mimes requires an uploaded file whose content-detected format matches one of
-// types. Each entry may be a file extension such as "pdf", a MIME type such as
-// "application/pdf", or a wildcard family such as "video/*".
 func Mimes(types ...string) validation.Rule {
 	return upload("mimes", func(file validation.File) bool {
 		extension := file.Extension()
@@ -33,9 +27,6 @@ func Mimes(types ...string) validation.Rule {
 	}, map[string]string{"values": strings.Join(types, ", ")})
 }
 
-// Extensions requires an uploaded file whose client-supplied filename ends with
-// one of extensions. Clients control filenames, so combine with Mimes when the
-// actual format matters.
 func Extensions(extensions ...string) validation.Rule {
 	return upload("extensions", func(file validation.File) bool {
 		extension := strings.TrimPrefix(path.Ext(file.Name()), ".")

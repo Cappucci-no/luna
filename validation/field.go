@@ -6,7 +6,6 @@ import (
 	"strings"
 )
 
-// Kind classifies a field for message selection and size rules.
 type Kind uint8
 
 const (
@@ -27,15 +26,11 @@ func (k Kind) messageKey() string {
 	}
 }
 
-// Field is the read-only view of one value a rule inspects: its path, bound
-// value, whether it is present, and its kind. Rules never see the owning struct,
-// so a rule such as Required is reusable across every form.
 type Field struct {
-	// Path is the dotted location used in error keys, such as "items.0.email".
 	Path string
-	// Value is the bound Go value. It is nil when the field is absent.
+
 	Value any
-	// Present reports whether the field carries a non-blank value.
+
 	Present bool
 
 	typ     reflect.Type
@@ -46,10 +41,8 @@ type Field struct {
 	resolve func(path string) (any, bool)
 }
 
-// Kind reports the classified type of the field.
 func (f Field) Kind() Kind { return f.kind }
 
-// String returns the field as a string when it is a string value.
 func (f Field) String() (string, bool) {
 	if text, ok := f.Value.(string); ok {
 		return text, true
@@ -62,10 +55,8 @@ func (f Field) String() (string, bool) {
 	return "", false
 }
 
-// Numeric returns the field as a float64 when it is a number.
 func (f Field) Numeric() (float64, bool) { return numericValue(f.Value) }
 
-// Int returns the field as an int64 when it is an integer.
 func (f Field) Int() (int64, bool) {
 	if f.Value == nil {
 		return 0, false
@@ -80,8 +71,6 @@ func (f Field) Int() (int64, bool) {
 	return 0, false
 }
 
-// Len returns the item count for a slice, array, or map, or the rune count for
-// a string.
 func (f Field) Len() (int, bool) {
 	if f.Value == nil {
 		return 0, false
@@ -96,8 +85,6 @@ func (f Field) Len() (int, bool) {
 	return 0, false
 }
 
-// Label returns the display name used for :attribute, defaulting to the path in
-// lowercase words so last_name reads "last name".
 func (f Field) Label() string {
 	if f.label != "" {
 		return f.label
@@ -105,12 +92,10 @@ func (f Field) Label() string {
 	return defaultLabel(f.Path)
 }
 
-// Fail returns a *Failure for this field.
 func (f Field) Fail(rule, message string, replace map[string]string) error {
 	return &Failure{Rule: rule, Message: message, Replace: replace}
 }
 
-// Other returns the field at path, for rules that compare two fields.
 func (f Field) Other(path string) Field {
 	if f.resolve == nil {
 		return Field{Path: path}
@@ -121,7 +106,6 @@ func (f Field) Other(path string) Field {
 	return other
 }
 
-// Position returns the 0-based index and 1-based position within a list.
 func (f Field) Position() (index, position string, ok bool) {
 	if !f.hasPos {
 		return "", "", false
@@ -129,7 +113,6 @@ func (f Field) Position() (index, position string, ok bool) {
 	return strconv.Itoa(f.index), strconv.Itoa(f.index + 1), true
 }
 
-// File returns the field as an uploaded File when its value implements File.
 func (f Field) File() (File, bool) {
 	file, ok := f.Value.(File)
 	return file, ok
@@ -171,9 +154,6 @@ func numericValue(value any) (float64, bool) {
 	return 0, false
 }
 
-// isBlank follows Laravel's blank(): nil, an empty or whitespace-only string, or
-// a zero-length slice, array, or map. Zero and false are not blank on scalars,
-// but a nil pointer is blank.
 func isBlank(value any) bool {
 	if value == nil {
 		return true
@@ -193,8 +173,6 @@ func isBlank(value any) bool {
 	return false
 }
 
-// defaultLabel renders a path as lowercase words: last_name and lastName read
-// "last name". A path into a list stays as written, as in Laravel.
 func defaultLabel(path string) string {
 	segments := strings.Split(path, ".")
 	for _, s := range segments {
@@ -227,22 +205,10 @@ func isIndex(segment string) bool {
 	return true
 }
 
-// Sometimes marks a field as validated only when it is present in the submitted
-// input, so PATCH-style partial updates skip rules for omitted fields:
-//
-//	type UpdateUser struct {
-//		Name validation.Sometimes[string] `json:"name"`
-//	}
-//
-// When the request omits the field, its rules are skipped. When it sends the
-// field, even with an empty string, rules run and Required still fails on a
-// blank value.
 type Sometimes[T any] struct {
-	// Value is the decoded field value and is meaningful only when Present.
 	Value T
-	// Present reports whether the field appeared in the input.
+
 	Present bool
 }
 
-// Get returns the value and whether it was present.
 func (s Sometimes[T]) Get() (T, bool) { return s.Value, s.Present }

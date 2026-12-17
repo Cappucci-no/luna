@@ -1,34 +1,67 @@
 package rest
 
-import "io/fs"
+import (
+	"io/fs"
+	"net/http"
+	"sync"
+)
 
-// Context belongs to one request. It embeds the Response so reply methods are
-// reached directly (c.JSON, c.Header, c.Status), and carries the Request plus the
-// values available to handlers. Do not copy a Context or retain it after the
-// handler returns.
 type Context struct {
 	Response
 	Req Request
 
-	deps  *deps
-	route string
+	route    string
+	renderer Renderer
+	files    fs.FS
+	business any
 }
 
-// Route returns the pattern that matched the request, such as "/users/{id}", or an
-// empty string when no pattern matched. It is the template, not the request path.
 func (c *Context) Route() string {
 	return c.route
 }
 
-// Files returns the filesystem backing File and Download, or nil when the OS path
-// is used. Engine capabilities that produce file replies read it here.
 func (c *Context) Files() fs.FS {
-	return c.deps.files
+	return c.files
 }
 
-// Business returns the application-owned value stored with Mux.SetBusiness, or
-// nil when the application supplied none. The framework never interprets it;
-// typed accessors belong to the application layer.
 func (c *Context) Business() any {
-	return c.deps.business
+	return c.business
+}
+
+var contexts = sync.Pool{New: func() any { return new(Context) }}
+
+func (m *Mux) acquire(r *http.Request, w http.ResponseWriter, limits Limits) *Context {
+	c := contexts.Get().(*Context)
+	c.Req = Request{
+		raw:                       r,
+		limits:                    limits,
+		multipartMemory:           m.config.MultipartMemory,
+		disallowUnknownJSONFields: m.config.DisallowUnknownJSONFields,
+		ipResolver:                m.ipResolver,
+		bodyTimeout:               m.config.BodyTimeout,
+	}
+
+	if c.Req.bodyTimeout > 0 {
+		c.Req.controller = http.NewResponseController(w)
+	}
+	c.Response.writer = w
+	c.Response.head = r.Method == http.MethodHead
+	c.Response.ctx = c
+	c.renderer = m.renderer
+	c.files = m.files
+	c.business = m.business
+
+	return c
+}
+
+func (c *Context) release() {
+	if raw := c.Req.raw; raw != nil && raw.MultipartForm != nil {
+		_ = raw.MultipartForm.RemoveAll()
+		raw.MultipartForm = nil
+	}
+
+	c.Req.clearReadDeadline()
+
+	*c = Context{}
+	contexts.Put(c)
 }

@@ -61,7 +61,7 @@ func TestAfterFieldComparison(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// End before Start should fail.
+
 	f.End = "2026-01-05"
 	errs, _ := validation.Validate(context.Background(), f, rule.Field(&f.End, rule.After(&f.Start)))
 	if !errs.Any() {

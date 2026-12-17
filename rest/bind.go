@@ -2,22 +2,22 @@ package rest
 
 import (
 	"bytes"
+	"encoding"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
+	"math"
 	"mime"
-	"mime/multipart"
 	"net/http"
 	"net/url"
+	"reflect"
+	"strconv"
 	"strings"
 
 	"github.com/Cappucci-no/luna/validation"
 )
-
-// The generic bind methods allocate T, bind it from the body or a named source,
-// and return the zero value of T alongside any error. Use the matching *Into
-// method to bind into an existing value.
 
 func (r *Request) Bind[T any]() (T, error) {
 	return bindAs[T](r.BindInto)
@@ -51,14 +51,10 @@ func (r *Request) BindCookie[T any]() (T, error) {
 	return bindAs[T](r.BindCookieInto)
 }
 
-// Validate binds a fresh T from the body and validates it.
 func (r *Request) Validate[T any]() (T, error) {
 	return bindAs[T](r.ValidateInto)
 }
 
-// BindInto binds the body into v according to Content-Type. It never merges query
-// or path values. Binding writes in place, so fields visited before an error may
-// already hold new values. Body decoders should be called once per request.
 func (r *Request) BindInto(v any) error {
 	mediaType, err := r.mediaType()
 	if err != nil {
@@ -78,10 +74,9 @@ func (r *Request) BindInto(v any) error {
 	}
 }
 
-// BindJSONInto decodes exactly one JSON value using encoding/json semantics.
 func (r *Request) BindJSONInto(v any) error {
 	dec := json.NewDecoder(r.Body())
-	if r.deps.settings.disallowUnknownJSONFields {
+	if r.disallowUnknownJSONFields {
 		dec.DisallowUnknownFields()
 	}
 
@@ -101,8 +96,6 @@ func (r *Request) BindJSONInto(v any) error {
 	return bindError(err)
 }
 
-// BindXMLInto decodes one document and permits only whitespace and comments
-// after it.
 func (r *Request) BindXMLInto(v any) error {
 	dec := xml.NewDecoder(r.Body())
 	if err := dec.Decode(v); err != nil {
@@ -131,9 +124,6 @@ func (r *Request) BindXMLInto(v any) error {
 	}
 }
 
-// BindFormInto binds form fields and multipart uploads into v. Only
-// application/x-www-form-urlencoded and multipart/form-data are accepted; any
-// other Content-Type reports 415 rather than silently binding nothing.
 func (r *Request) BindFormInto(v any) error {
 	form, err := r.form()
 	if err != nil {
@@ -148,17 +138,15 @@ func (r *Request) BindFormInto(v any) error {
 	return nil
 }
 
-// BindPathInto binds path parameters into v by their path tag.
 func (r *Request) BindPathInto(v any) error {
 	return bindFields(v, "path", func(name string) []string {
-		if v := r.Param(name); v != "" {
-			return []string{v}
+		if value := r.Param(name); value != "" {
+			return []string{value}
 		}
 		return nil
 	})
 }
 
-// BindQueryInto binds query parameters into v by their query tag.
 func (r *Request) BindQueryInto(v any) error {
 	values, err := r.QueryValues()
 	if err != nil {
@@ -167,23 +155,19 @@ func (r *Request) BindQueryInto(v any) error {
 	return bindValues(v, "query", values)
 }
 
-// BindHeaderInto binds request headers into v by their header tag.
 func (r *Request) BindHeaderInto(v any) error {
 	return bindFields(v, "header", r.raw.Header.Values)
 }
 
-// BindCookieInto binds request cookies into v by their cookie tag.
 func (r *Request) BindCookieInto(v any) error {
-	vs := make(url.Values)
+	values := make(url.Values)
 	for _, cookie := range r.raw.Cookies() {
-		vs.Add(cookie.Name, cookie.Value)
+		values.Add(cookie.Name, cookie.Value)
 	}
 
-	return bindValues(v, "cookie", vs)
+	return bindValues(v, "cookie", values)
 }
 
-// ValidateInto binds the body into v and validates it. Binding writes in place,
-// so fields visited before an error may already hold new values.
 func (r *Request) ValidateInto(v any) error {
 	if err := r.BindInto(v); err != nil {
 		return err
@@ -201,36 +185,6 @@ func (r *Request) ValidateInto(v any) error {
 	return nil
 }
 
-// FormValue reads a body field, excluding query parameters.
-func (r *Request) FormValue(name string) (string, error) {
-	form, err := r.form()
-	if err != nil {
-		return "", err
-	}
-	return form.Values.Get(name), nil
-}
-
-// FormFile opens the first upload with the given name. The caller must close
-// the returned file.
-func (r *Request) FormFile(name string) (multipart.File, *multipart.FileHeader, error) {
-	form, err := r.form()
-	if err != nil {
-		return nil, nil, err
-	}
-
-	files := form.Files[name]
-	if len(files) == 0 {
-		return nil, nil, &httpError{code: http.StatusBadRequest, err: http.ErrMissingFile}
-	}
-
-	f, err := files[0].Open()
-	if err != nil {
-		return nil, nil, bindError(err)
-	}
-	return f, files[0], nil
-}
-
-// mediaType returns the parsed Content-Type of the request body.
 func (r *Request) mediaType() (string, error) {
 	typ, _, err := mime.ParseMediaType(r.raw.Header.Get("Content-Type"))
 	if err != nil {
@@ -239,39 +193,6 @@ func (r *Request) mediaType() (string, error) {
 	return typ, nil
 }
 
-// form parses and caches the request form through net/http.
-func (r *Request) form() (Form, error) {
-	if r.formState.done {
-		return r.formBody, r.formState.err
-	}
-
-	r.formState.done = true
-
-	mediaType, err := r.mediaType()
-	if err != nil {
-		r.formState.err = err
-		return r.formBody, r.formState.err
-	}
-
-	switch mediaType {
-	case "application/x-www-form-urlencoded", "multipart/form-data":
-	default:
-		r.formState.err = errUnsupportedMediaType
-		return r.formBody, r.formState.err
-	}
-
-	r.armReadDeadline()
-
-	r.formBody, r.formState.err = parseForm(r.raw, mediaType, r.deps.settings.multipartMemory, r.limits)
-	if r.formState.err != nil {
-		r.formState.err = bindError(r.formState.err)
-	}
-
-	return r.formBody, r.formState.err
-}
-
-// bindAs is the single implementation behind the generic methods. An error
-// discards the partially bound value.
 func bindAs[T any](bind func(any) error) (T, error) {
 	var v T
 	if err := bind(&v); err != nil {
@@ -279,4 +200,99 @@ func bindAs[T any](bind func(any) error) (T, error) {
 		return zero, err
 	}
 	return v, nil
+}
+
+func bindValues(v any, tag string, values url.Values) error {
+	return bindFields(v, tag, func(name string) []string {
+		return values[name]
+	})
+}
+
+func bindFields(v any, tag string, lookup func(string) []string) error {
+	rv := reflect.ValueOf(v).Elem()
+	t := rv.Type()
+
+	for i := 0; i < rv.NumField(); i++ {
+		f := t.Field(i)
+		name := f.Tag.Get(tag)
+		if !f.IsExported() || name == "" || name == "-" {
+			continue
+		}
+
+		values := lookup(name)
+		if len(values) == 0 {
+			continue
+		}
+
+		if err := bindValue(rv.Field(i), values); err != nil {
+			return bindError(fmt.Errorf("%s %q: %w", tag, name, err))
+		}
+	}
+
+	return nil
+}
+
+func bindValue(rv reflect.Value, values []string) error {
+	if rv.Kind() == reflect.Pointer {
+		p := reflect.New(rv.Type().Elem())
+		if err := bindValue(p.Elem(), values); err != nil {
+			return err
+		}
+		rv.Set(p)
+		return nil
+	}
+
+	if u, ok := rv.Addr().Interface().(encoding.TextUnmarshaler); ok {
+		return u.UnmarshalText([]byte(values[0]))
+	}
+
+	switch rv.Kind() {
+	case reflect.Slice:
+		s := reflect.MakeSlice(rv.Type(), len(values), len(values))
+		for i := range values {
+			if err := bindValue(s.Index(i), values[i:i+1]); err != nil {
+				return err
+			}
+		}
+		rv.Set(s)
+
+	case reflect.String:
+		rv.SetString(values[0])
+
+	case reflect.Bool:
+		b, err := strconv.ParseBool(values[0])
+		if err != nil {
+			return err
+		}
+		rv.SetBool(b)
+
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		n, err := strconv.ParseInt(values[0], 10, rv.Type().Bits())
+		if err != nil {
+			return err
+		}
+		rv.SetInt(n)
+
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		n, err := strconv.ParseUint(values[0], 10, rv.Type().Bits())
+		if err != nil {
+			return err
+		}
+		rv.SetUint(n)
+
+	case reflect.Float32, reflect.Float64:
+		f, err := strconv.ParseFloat(values[0], rv.Type().Bits())
+		if err != nil {
+			return err
+		}
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return errors.New("non-finite number")
+		}
+		rv.SetFloat(f)
+
+	default:
+		panic(fmt.Sprintf("rest: unsupported binding field type %s", rv.Type()))
+	}
+
+	return nil
 }

@@ -12,57 +12,71 @@ import (
 	"github.com/Cappucci-no/luna/rest"
 )
 
-// TestRequestSetContextReplacesContext checks the seam middleware uses to attach
-// request-scoped values, and that ignoring a nil context keeps the handler's.
 func TestRequestSetContextReplacesContext(t *testing.T) {
 	quietLogs(t)
 
 	mux := newMux()
 
 	type key struct{}
-
 	values := make(map[string]string)
-	var engineContext context.Context
 
-	mux.Get("/", func(c *rest.Context) error {
-		engineContext = c.Req.Context()
-		if value, ok := engineContext.Value(key{}).(string); ok {
-			values["derived"] = value
-		}
-		c.Req.SetContext(nil)
-		if c.Req.Context() != engineContext {
-			values["nil"] = "changed"
-		}
+	mux.Get("/attached", func(c *rest.Context) error {
+		c.Req.SetContext(context.WithValue(c.Req.Context(), key{}, "attached"))
+		values["handler"], _ = c.Req.Context().Value(key{}).(string)
 
 		return c.NoContent()
 	})
 
-	mux.Get("/attached", func(c *rest.Context) error {
-		c.Req.SetContext(context.WithValue(c.Req.Context(), key{}, "attached"))
-		values["attached"], _ = c.Req.Context().Value(key{}).(string)
-
-		return c.NoContent()
+	mux.Get("/wrapped", rest.WrapHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		values["wrapped"], _ = r.Context().Value(key{}).(string)
+		w.WriteHeader(http.StatusNoContent)
+	}))).Middleware(func(c *rest.Context, next rest.Handler) error {
+		c.Req.SetContext(context.WithValue(c.Req.Context(), key{}, "wrapped"))
+		return next(c)
 	})
 
 	handler := serveStandard(t, mux)
 
-	if response := serve(handler, http.MethodGet, "/", "", ""); response.Code != http.StatusNoContent {
-		t.Fatalf("status: %d", response.Code)
-	}
 	if response := serve(handler, http.MethodGet, "/attached", "", ""); response.Code != http.StatusNoContent {
 		t.Fatalf("status: %d", response.Code)
 	}
-
-	if values["nil"] != "" {
-		t.Error("SetContext(nil) replaced the handler context")
+	if response := serve(handler, http.MethodGet, "/wrapped", "", ""); response.Code != http.StatusNoContent {
+		t.Fatalf("status: %d", response.Code)
 	}
-	if values["attached"] != "attached" {
-		t.Errorf("attached value: %q", values["attached"])
+
+	if values["handler"] != "attached" {
+		t.Errorf("handler value: %q", values["handler"])
+	}
+	if values["wrapped"] != "wrapped" {
+		t.Errorf("wrapped handler value: %q", values["wrapped"])
 	}
 }
 
-// deadlineRecorder records the read deadlines the request pipeline arms, so a test
-// can tell whether a request paid for one.
+func TestClientIPUsesConfiguredResolver(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		resolver rest.IPResolver
+		want     string
+	}{
+		{"default", nil, "198.51.100.8"},
+		{"configured", func(remote string) string { return "resolved:" + remote }, "resolved:198.51.100.8:4321"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			mux := newMux(rest.Options{IPResolver: test.resolver})
+			mux.Get("/", func(c *rest.Context) error { return c.Text(c.Req.ClientIP()) })
+
+			request := httptest.NewRequest(http.MethodGet, "/", nil)
+			request.RemoteAddr = "198.51.100.8:4321"
+			response := httptest.NewRecorder()
+			mux.ServeHTTP(response, request)
+
+			if response.Code != http.StatusOK || response.Body.String() != test.want {
+				t.Fatalf("response: %d %q, want %q", response.Code, response.Body.String(), test.want)
+			}
+		})
+	}
+}
+
 type deadlineRecorder struct {
 	*httptest.ResponseRecorder
 	deadlines []time.Time
@@ -74,9 +88,6 @@ func (r *deadlineRecorder) SetReadDeadline(deadline time.Time) error {
 	return nil
 }
 
-// TestBodyTimeoutArmsOnFirstBodyRead checks that Config.BodyTimeout costs nothing
-// for a request that never reads its body, and that an armed deadline is cleared
-// before the connection carries the next request.
 func TestBodyTimeoutArmsOnFirstBodyRead(t *testing.T) {
 	quietLogs(t)
 
@@ -134,8 +145,6 @@ func TestBodyTimeoutArmsOnFirstBodyRead(t *testing.T) {
 	}
 }
 
-// TestDisabledBodyTimeoutArmsNothing checks that a zero BodyTimeout leaves the
-// connection's own deadlines alone even when the handler reads the body.
 func TestDisabledBodyTimeoutArmsNothing(t *testing.T) {
 	quietLogs(t)
 

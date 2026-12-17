@@ -8,7 +8,6 @@ import (
 	"github.com/Cappucci-no/luna/validation/rule"
 )
 
-// upload is a validation.File carrying the fields the file rules inspect.
 type upload struct {
 	name        string
 	size        int64
@@ -21,7 +20,6 @@ func (u upload) Size() int64         { return u.size }
 func (u upload) ContentType() string { return u.contentType }
 func (u upload) Extension() string   { return u.extension }
 
-// uploadForm holds the file field the rules inspect.
 type uploadForm struct {
 	Avatar validation.File `json:"avatar"`
 }

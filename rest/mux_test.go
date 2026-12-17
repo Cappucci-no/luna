@@ -18,8 +18,6 @@ import (
 	"github.com/Cappucci-no/luna/validation/rule"
 )
 
-// quietLogs silences the process logger for one test. The framework logs through
-// slog.Default, so a test captures output by installing a handler here.
 func quietLogs(t *testing.T) {
 	t.Helper()
 
@@ -28,7 +26,6 @@ func quietLogs(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(previous) })
 }
 
-// captureLogs routes the process logger into buffer for one test.
 func captureLogs(t *testing.T, buffer *bytes.Buffer) {
 	t.Helper()
 
@@ -37,7 +34,6 @@ func captureLogs(t *testing.T, buffer *bytes.Buffer) {
 	t.Cleanup(func() { slog.SetDefault(previous) })
 }
 
-// newMux builds a Mux with quiet logging for route registration in a test.
 func newMux(options ...rest.Options) *rest.Mux {
 	opts := rest.Options{}
 	if len(options) != 0 {
@@ -47,15 +43,12 @@ func newMux(options ...rest.Options) *rest.Mux {
 	return rest.New(opts)
 }
 
-// serveStandard returns the handler that serves mux: the Mux mounts its routes on
-// the first request.
 func serveStandard(t *testing.T, mux *rest.Mux) *rest.Mux {
 	t.Helper()
 
 	return mux
 }
 
-// serve runs one request through the Mux.
 func serve(mux *rest.Mux, method, target, contentType, body string) *httptest.ResponseRecorder {
 	request := httptest.NewRequest(method, target, strings.NewReader(body))
 	if contentType != "" {
@@ -85,7 +78,7 @@ func TestReplies(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			mux := newMux()
-			mux.NewRouter().Get("/", test.handler)
+			mux.Router.Get("/", test.handler)
 			handler := serveStandard(t, mux)
 
 			response := serve(handler, "GET", "/", "", "")
@@ -110,7 +103,7 @@ func TestStandardMissesUseStandardSemantics(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			mux := newMux()
-			mux.NewRouter().Get("/users", func(c *rest.Context) error { return c.NoContent() })
+			mux.Router.Get("/users", func(c *rest.Context) error { return c.NoContent() })
 			handler := serveStandard(t, mux)
 
 			response := serve(handler, test.method, test.path, "", "")
@@ -127,7 +120,7 @@ func TestStandardMissesUseStandardSemantics(t *testing.T) {
 
 func TestBusinessErrorBecomesJSON500(t *testing.T) {
 	mux := newMux()
-	mux.NewRouter().Get("/", func(c *rest.Context) error { return errors.New("secret") })
+	mux.Router.Get("/", func(c *rest.Context) error { return errors.New("secret") })
 	handler := serveStandard(t, mux)
 
 	response := serve(handler, "GET", "/", "", "")
@@ -150,7 +143,7 @@ func (f *createUser) Rules() validation.Rules {
 
 func TestJSONBinding(t *testing.T) {
 	mux := newMux()
-	mux.NewRouter().Post("/users", func(c *rest.Context) error {
+	mux.Router.Post("/users", func(c *rest.Context) error {
 		input := new(createUser)
 		if err := c.Req.BindInto(input); err != nil {
 			return err
@@ -168,7 +161,7 @@ func TestJSONBinding(t *testing.T) {
 
 func TestValidationErrorBecomes422(t *testing.T) {
 	mux := newMux()
-	mux.NewRouter().Post("/users", func(c *rest.Context) error {
+	mux.Router.Post("/users", func(c *rest.Context) error {
 		_, err := c.Req.Validate[createUser]()
 
 		return err
@@ -183,7 +176,7 @@ func TestValidationErrorBecomes422(t *testing.T) {
 
 func TestConcurrentRequests(t *testing.T) {
 	mux := newMux()
-	mux.NewRouter().Get("/users/{id}", func(c *rest.Context) error { return c.Text(c.Req.Param("id")) })
+	mux.Router.Get("/users/{id}", func(c *rest.Context) error { return c.Text(c.Req.Param("id")) })
 	handler := serveStandard(t, mux)
 
 	var group sync.WaitGroup
@@ -200,7 +193,6 @@ func TestConcurrentRequests(t *testing.T) {
 	group.Wait()
 }
 
-// accessRecord is the shape the request pipeline writes through slog.
 type accessRecord struct {
 	Level      string  `json:"level"`
 	Message    string  `json:"msg"`
@@ -211,7 +203,6 @@ type accessRecord struct {
 	DurationMS float64 `json:"duration_ms"`
 }
 
-// accessLines decodes the records captured by captureLogs.
 func accessLines(t *testing.T, buffer *bytes.Buffer) []accessRecord {
 	t.Helper()
 
@@ -297,6 +288,34 @@ func TestAccessLogLevelFollowsStatus(t *testing.T) {
 	}
 }
 
+func TestAccessLogReportsAbortedRequestAs500(t *testing.T) {
+	var out bytes.Buffer
+	captureLogs(t, &out)
+
+	mux := newMux(rest.Options{Config: func(c *rest.Config) {
+		c.AccessLog.Enabled = true
+	}})
+	mux.Get("/abort", func(c *rest.Context) error { panic(http.ErrAbortHandler) })
+
+	func() {
+		defer func() {
+			if recovered := recover(); recovered != http.ErrAbortHandler {
+				t.Fatalf("recovered = %v, want http.ErrAbortHandler", recovered)
+			}
+		}()
+
+		serveStandard(t, mux).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/abort", nil))
+	}()
+
+	records := accessLines(t, &out)
+	if len(records) != 1 {
+		t.Fatalf("records = %d, want 1: %+v", len(records), records)
+	}
+	if records[0].Status != 500 || records[0].Level != "ERROR" {
+		t.Fatalf("aborted record = %+v", records[0])
+	}
+}
+
 func TestAccessLogSkipsConfiguredPaths(t *testing.T) {
 	var out bytes.Buffer
 	captureLogs(t, &out)
@@ -321,6 +340,32 @@ func TestAccessLogSkipsConfiguredPaths(t *testing.T) {
 	}
 }
 
+func TestNewSnapshotsAccessLogSkipPaths(t *testing.T) {
+	var out bytes.Buffer
+	captureLogs(t, &out)
+
+	skipPaths := []string{"/health"}
+	mux := newMux(rest.Options{Config: func(c *rest.Config) {
+		c.AccessLog.Enabled = true
+		c.AccessLog.SkipPaths = skipPaths
+	}})
+	skipPaths[0] = "/changed"
+	mux.Get("/health", func(c *rest.Context) error { return c.Text("ok") })
+	mux.Get("/changed", func(c *rest.Context) error { return c.Text("changed") })
+
+	handler := serveStandard(t, mux)
+	serve(handler, "GET", "/health", "", "")
+	if records := accessLines(t, &out); len(records) != 0 {
+		t.Fatalf("health path recorded after caller changed source slice: %+v", records)
+	}
+
+	serve(handler, "GET", "/changed", "", "")
+	records := accessLines(t, &out)
+	if len(records) != 1 || records[0].Path != "/changed" {
+		t.Fatalf("records = %+v", records)
+	}
+}
+
 func TestAccessLogIsOffByDefault(t *testing.T) {
 	var out bytes.Buffer
 	captureLogs(t, &out)
@@ -334,16 +379,12 @@ func TestAccessLogIsOffByDefault(t *testing.T) {
 	}
 }
 
-// benchmarkRequest builds a request once, so the benchmark measures the pipeline
-// rather than readRequest allocation.
 func benchmarkRequest(method, target string) *http.Request {
 	request := httptest.NewRequest(method, target, nil)
 
 	return request
 }
 
-// BenchmarkStaticText isolates the framework's per-request cost on the cheapest
-// useful handler: a fixed string reply.
 func BenchmarkStaticText(b *testing.B) {
 	mux := rest.New(rest.Options{Routes: func(r *rest.Router) {
 		r.Get("/static", func(c *rest.Context) error { return c.Text("Hello, World!") })
@@ -359,8 +400,6 @@ func BenchmarkStaticText(b *testing.B) {
 	}
 }
 
-// BenchmarkServeMuxStatic is the baseline the framework is measured against: the
-// same reply from a plain http.ServeMux, without Luna.
 func BenchmarkServeMuxStatic(b *testing.B) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /static", func(w http.ResponseWriter, _ *http.Request) {
@@ -378,7 +417,6 @@ func BenchmarkServeMuxStatic(b *testing.B) {
 	}
 }
 
-// BenchmarkParamText measures routing a path parameter and reading it.
 func BenchmarkParamText(b *testing.B) {
 	mux := rest.New(rest.Options{Routes: func(r *rest.Router) {
 		r.Get("/users/{id}", func(c *rest.Context) error { return c.Text("user " + c.Req.Param("id")) })
@@ -394,7 +432,6 @@ func BenchmarkParamText(b *testing.B) {
 	}
 }
 
-// BenchmarkServeMuxParamText is the same handler on a plain ServeMux.
 func BenchmarkServeMuxParamText(b *testing.B) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /users/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -412,7 +449,6 @@ func BenchmarkServeMuxParamText(b *testing.B) {
 	}
 }
 
-// BenchmarkParamJSON measures a marshalled reply through the response API.
 func BenchmarkParamJSON(b *testing.B) {
 	mux := rest.New(rest.Options{Routes: func(r *rest.Router) {
 		r.Get("/json/{id}", func(c *rest.Context) error {
@@ -430,7 +466,6 @@ func BenchmarkParamJSON(b *testing.B) {
 	}
 }
 
-// BenchmarkServeMuxParamJSON is the same reply marshalled and written by hand.
 func BenchmarkServeMuxParamJSON(b *testing.B) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /json/{id}", func(w http.ResponseWriter, r *http.Request) {

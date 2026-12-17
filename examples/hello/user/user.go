@@ -1,5 +1,3 @@
-// Package user holds the user model and the domain errors returned by the
-// example's HTTP handlers. Neither depends on Luna's HTTP types.
 package user
 
 import "errors"

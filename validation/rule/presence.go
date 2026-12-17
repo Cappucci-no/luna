@@ -6,23 +6,18 @@ import (
 	"github.com/Cappucci-no/luna/validation"
 )
 
-// Required fails when the field is missing, null, or blank.
 var Required = Check{name: "required", implicit: true, fail: func(f validation.Field) (bool, map[string]string) {
 	return f.Present, nil
 }}
 
-// Present fails when the field is missing, but accepts null and blank values.
 var Present = Check{name: "present", implicit: true, fail: func(f validation.Field) (bool, map[string]string) {
 	return f.Present, nil
 }}
 
-// Filled fails when the field is missing or blank, but accepts any present,
-// non-blank value including false and 0.
 var Filled = Check{name: "filled", fail: func(f validation.Field) (bool, map[string]string) {
 	return f.Present, nil
 }}
 
-// Accepted passes for true, "yes", "on", "1", or 1.
 var Accepted = Check{name: "accepted", implicit: true, fail: func(f validation.Field) (bool, map[string]string) {
 	switch v := f.Value.(type) {
 	case bool:
@@ -36,7 +31,6 @@ var Accepted = Check{name: "accepted", implicit: true, fail: func(f validation.F
 	return false, nil
 }}
 
-// Declined passes for false, "no", "off", "0", or 0.
 var Declined = Check{name: "declined", implicit: true, fail: func(f validation.Field) (bool, map[string]string) {
 	switch v := f.Value.(type) {
 	case bool:

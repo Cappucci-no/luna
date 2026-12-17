@@ -11,15 +11,8 @@ import (
 	"github.com/Cappucci-no/luna/validation"
 )
 
-// Password validates a password against sensible defaults: at least 8
-// characters. Chain Min, Max, Letters, MixedCase, Numbers, or Symbols to tighten
-// the policy for a field:
-//
-//	rule.Field(&f.Password, rule.Required, rule.Password.Min(12).Numbers(), rule.Confirmed())
 var Password = PasswordRule{defaults: true}
 
-// PasswordRule is the Rule for Password. A password that misses several
-// requirements reports a message for each unless Message replaces them.
 type PasswordRule struct {
 	defaults  bool
 	min       int
@@ -31,55 +24,47 @@ type PasswordRule struct {
 	message   string
 }
 
-// Min requires at least n characters and overrides the default length.
 func (p PasswordRule) Min(n int) PasswordRule {
 	p.defaults = false
 	p.min = max(1, n)
 	return p
 }
 
-// Max allows at most n characters when n is positive.
 func (p PasswordRule) Max(n int) PasswordRule {
 	p.defaults = false
 	p.max = max(0, n)
 	return p
 }
 
-// Letters requires at least one letter.
 func (p PasswordRule) Letters() PasswordRule {
 	p.defaults = false
 	p.letters = true
 	return p
 }
 
-// MixedCase requires at least one uppercase and one lowercase letter.
 func (p PasswordRule) MixedCase() PasswordRule {
 	p.defaults = false
 	p.mixedCase = true
 	return p
 }
 
-// Numbers requires at least one number.
 func (p PasswordRule) Numbers() PasswordRule {
 	p.defaults = false
 	p.numbers = true
 	return p
 }
 
-// Symbols requires at least one symbol, punctuation character, or space.
 func (p PasswordRule) Symbols() PasswordRule {
 	p.defaults = false
 	p.symbols = true
 	return p
 }
 
-// Message returns a copy that reports text when any requirement fails.
 func (p PasswordRule) Message(text string) PasswordRule {
 	p.message = text
 	return p
 }
 
-// Validate checks f against p's requirements.
 func (p PasswordRule) Validate(_ context.Context, f validation.Field) error {
 	text, ok := f.String()
 	if !ok {
@@ -127,11 +112,8 @@ func (p PasswordRule) Validate(_ context.Context, f validation.Field) error {
 	return errors.Join(failures...)
 }
 
-// Implicit reports that the password rule runs even when the field is blank so
-// its length requirement is enforced by Required-style presence semantics.
 func (p PasswordRule) Implicit() bool { return false }
 
-// Bail reports that reporting continues so every missing requirement is shown.
 func (p PasswordRule) Bail() bool { return false }
 
 func hasMixedCase(s string) bool {

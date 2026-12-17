@@ -10,22 +10,16 @@ import (
 	"github.com/Cappucci-no/luna/validation"
 )
 
-// Date requires a valid calendar date in "2006-01-02" form, such as
-// "2026-02-28".
 var Date = Check{name: "date", passes: func(f validation.Field) bool {
 	_, ok := calendar(f.Value)
 	return ok
 }}
 
-// DateTime requires an RFC 3339 timestamp with a UTC offset, such as
-// "2026-02-28T09:30:00Z".
 var DateTime = Check{name: "date", passes: func(f validation.Field) bool {
 	_, ok := instant(f.Value)
 	return ok
 }}
 
-// Timezone requires a valid IANA time zone name such as "America/Chicago".
-// Empty strings and "Local" fail.
 var Timezone = Check{name: "timezone", passes: func(f validation.Field) bool {
 	name, ok := f.String()
 	if !ok || name == "" || name == "Local" {
@@ -35,19 +29,14 @@ var Timezone = Check{name: "timezone", passes: func(f validation.Field) bool {
 	return err == nil
 }}
 
-// AfterToday requires a date or timestamp strictly after today in UTC.
 var AfterToday = today("after_today", func(order int) bool { return order > 0 })
 
-// TodayOrAfter requires today or a later date.
 var TodayOrAfter = today("today_or_after", func(order int) bool { return order >= 0 })
 
-// BeforeToday requires a date strictly before today.
 var BeforeToday = today("before_today", func(order int) bool { return order < 0 })
 
-// TodayOrBefore requires today or an earlier date.
 var TodayOrBefore = today("today_or_before", func(order int) bool { return order <= 0 })
 
-// DateFormat requires text matching one of the Go time layouts exactly.
 func DateFormat(layouts ...string) Check {
 	return Check{
 		name: "date_format",
@@ -67,24 +56,18 @@ func DateFormat(layouts ...string) Check {
 	}
 }
 
-// After requires a date or timestamp strictly after other, which may be a
-// pointer to another field or a time.Time.
 func After(other any) Check { return dated("after", other, func(o int) bool { return o > 0 }) }
 
-// AfterOrEqual requires a date or timestamp on or after other.
 func AfterOrEqual(other any) Check {
 	return dated("after_or_equal", other, func(o int) bool { return o >= 0 })
 }
 
-// Before requires a date or timestamp strictly before other.
 func Before(other any) Check { return dated("before", other, func(o int) bool { return o < 0 }) }
 
-// BeforeOrEqual requires a date or timestamp on or before other.
 func BeforeOrEqual(other any) Check {
 	return dated("before_or_equal", other, func(o int) bool { return o <= 0 })
 }
 
-// DateEquals requires the same date or timestamp as other.
 func DateEquals(other any) Check {
 	return dated("date_equals", other, func(o int) bool { return o == 0 })
 }

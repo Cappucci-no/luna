@@ -9,7 +9,7 @@ import (
 
 func TestParams(t *testing.T) {
 	mux := newMux()
-	mux.NewRouter().Get("/users/{id}", func(c *rest.Context) error {
+	mux.Router.Get("/users/{id}", func(c *rest.Context) error {
 		return c.Text(c.Req.Param("id"))
 	})
 	handler := serveStandard(t, mux)
@@ -22,7 +22,7 @@ func TestParams(t *testing.T) {
 
 func TestRouteRegistrationFreezesOnFirstServe(t *testing.T) {
 	mux := newMux()
-	mux.NewRouter().Get("/", func(c *rest.Context) error { return c.NoContent() })
+	mux.Router.Get("/", func(c *rest.Context) error { return c.NoContent() })
 	serve(serveStandard(t, mux), "GET", "/", "", "")
 
 	defer func() {
@@ -33,5 +33,5 @@ func TestRouteRegistrationFreezesOnFirstServe(t *testing.T) {
 		}
 	}()
 
-	mux.NewRouter().Get("/late", func(c *rest.Context) error { return c.NoContent() })
+	mux.Router.Get("/late", func(c *rest.Context) error { return c.NoContent() })
 }

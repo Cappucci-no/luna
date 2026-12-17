@@ -9,7 +9,6 @@ import (
 	"github.com/Cappucci-no/luna/validation"
 )
 
-// In requires the value to be one of values.
 func In(values ...any) validation.Rule {
 	set := make([]string, len(values))
 	for i, v := range values {
@@ -24,7 +23,6 @@ func In(values ...any) validation.Rule {
 	}}
 }
 
-// NotIn requires the value not to be one of values.
 func NotIn(values ...any) validation.Rule {
 	set := make([]string, len(values))
 	for i, v := range values {
@@ -35,7 +33,6 @@ func NotIn(values ...any) validation.Rule {
 	}}
 }
 
-// Same requires the field to equal the sibling field pointed to by other.
 func Same[T any](other *T) validation.Rule {
 	return Check{
 		name:     "same",
@@ -49,8 +46,6 @@ func Same[T any](other *T) validation.Rule {
 	}
 }
 
-// Different requires the field to differ from the sibling field pointed to by
-// other.
 func Different[T any](other *T) validation.Rule {
 	return Check{
 		name:     "different",
@@ -64,14 +59,12 @@ func Different[T any](other *T) validation.Rule {
 	}
 }
 
-// Confirmed requires a field named "<field>_confirmation" to equal the field.
 func Confirmed() validation.Rule {
 	return Check{name: "confirmed", fail: func(f validation.Field) (bool, map[string]string) {
 		return fmt.Sprint(f.Value) == fmt.Sprint(f.Other(f.Path+"_confirmation").Value), nil
 	}}
 }
 
-// Distinct requires all values in a slice field to be unique.
 var Distinct = Check{name: "distinct", fail: func(f validation.Field) (bool, map[string]string) {
 	if f.Kind() != validation.KindArray {
 		return true, nil

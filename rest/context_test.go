@@ -21,8 +21,6 @@ func TestContextRouteReportsPattern(t *testing.T) {
 	}
 }
 
-// businessServices stands in for an application's own dependency container. The
-// framework stores the value without inspecting it.
 type businessServices struct{ Name string }
 
 func TestSetBusinessReachesHandler(t *testing.T) {
@@ -58,13 +56,11 @@ func TestBusinessDefaultsToNil(t *testing.T) {
 	}
 }
 
-// TestContextFilesReadsConfiguredFS proves Options.Files is what handlers reach
-// through Context.Files.
 func TestContextFilesReadsConfiguredFS(t *testing.T) {
 	mux := newMux(rest.Options{
 		Files: fstest.MapFS{"greeting.txt": &fstest.MapFile{Data: []byte("hello from fs")}},
 	})
-	mux.NewRouter().Get("/", func(c *rest.Context) error {
+	mux.Router.Get("/", func(c *rest.Context) error {
 		files := c.Files()
 		if files == nil {
 			return errors.New("configured filesystem is missing")
@@ -84,11 +80,9 @@ func TestContextFilesReadsConfiguredFS(t *testing.T) {
 	}
 }
 
-// TestContextFilesIsNilWithoutConfiguration keeps the OS-path case honest: a
-// handler can tell that no filesystem was supplied.
 func TestContextFilesIsNilWithoutConfiguration(t *testing.T) {
 	mux := newMux()
-	mux.NewRouter().Get("/", func(c *rest.Context) error {
+	mux.Router.Get("/", func(c *rest.Context) error {
 		if c.Files() != nil {
 			return errors.New("unexpected filesystem")
 		}

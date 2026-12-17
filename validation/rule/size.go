@@ -2,23 +2,18 @@ package rule
 
 import "github.com/Cappucci-no/luna/validation"
 
-// Min constrains numeric value, string length, or collection size to at least
-// n. The kind is chosen per field.
 func Min[T Number](n T) validation.Rule {
 	return sizeRule("min", "min", float64(n))
 }
 
-// Max constrains numeric value, string length, or collection size to at most n.
 func Max[T Number](n T) validation.Rule {
 	return sizeRule("max", "max", float64(n))
 }
 
-// Size requires an exact numeric value, string length, or collection size.
 func Size[T Number](n T) validation.Rule {
 	return sizeRule("size", "size", float64(n))
 }
 
-// Between requires a value within [lo, hi] inclusive.
 func Between[T Number](lo, hi T) validation.Rule {
 	return Check{name: "between", fail: func(f validation.Field) (bool, map[string]string) {
 		got, ok := measure(f)
@@ -30,7 +25,6 @@ func Between[T Number](lo, hi T) validation.Rule {
 	}}
 }
 
-// Digits requires an integer with exactly n digits.
 func Digits[T Number](n T) validation.Rule {
 	return Check{name: "digits", fail: func(f validation.Field) (bool, map[string]string) {
 		text, ok := f.String()
@@ -63,8 +57,6 @@ func sizeRule(name, placeholder string, n float64) Check {
 	}}
 }
 
-// measure returns the number a size rule compares: numeric value, rune length
-// for strings, or item count for collections.
 func measure(f validation.Field) (float64, bool) {
 	switch f.Kind() {
 	case validation.KindArray, validation.KindString:

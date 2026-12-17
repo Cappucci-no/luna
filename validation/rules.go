@@ -7,13 +7,10 @@ import (
 	"strings"
 )
 
-// FieldRules describes the rules, display label, and type-mismatch message for a
-// single struct field. Build it with rule.Field.
 type FieldRules interface {
 	FieldSpec() (ptr any, rules []Rule, label, invalid string)
 }
 
-// Rules holds the validation rules and labels for a struct. Build it with For.
 type Rules struct {
 	set    bool
 	fields []fieldRuleSpec
@@ -26,8 +23,6 @@ type fieldRuleSpec struct {
 	rules   []Rule
 }
 
-// For builds a Rules set for target, a non-nil pointer to a struct, resolving
-// each FieldRules against target's fields by their json tags.
 func For[S any](target *S, fields ...FieldRules) Rules {
 	rv := reflect.ValueOf(target)
 	if !rv.IsValid() || rv.Kind() != reflect.Pointer || rv.IsNil() {
@@ -104,7 +99,6 @@ func (rs *Rules) describe(path, label string) {
 	rs.labels[path] = label
 }
 
-// typeOf returns the Go field type and label recorded for a pattern.
 func (rs *Rules) typeOf(pattern string) (reflect.Type, string) {
 	return rs.types[pattern], rs.labels[pattern]
 }
@@ -113,8 +107,6 @@ type ruleGroup interface {
 	UnwrapRules() []Rule
 }
 
-// fieldResolver resolves a sibling field pointer to its path during For, so
-// rules such as Same, Different, and After can compare two fields.
 type fieldResolver interface {
 	ResolveField(resolve func(ptr any) string) Rule
 }
@@ -142,9 +134,6 @@ func elementType(t reflect.Type, path string) reflect.Type {
 	panic(fmt.Sprintf("validation: rule.Each on %s requires a slice, array, or map field, not %s", path, t))
 }
 
-// fieldIndex maps a field pointer's absolute address, within one struct
-// instance, to its JSON path and type. It is built per For call because the
-// addresses belong to that instance.
 type fieldIndex struct {
 	root   reflect.Type
 	info   map[uintptr]fieldInfo
@@ -288,9 +277,7 @@ func lookupStruct(value reflect.Value, path string) (any, bool) {
 			return nil, false
 		}
 	}
-	// Unwrap interfaces so the value is concrete, but keep a non-nil pointer so
-	// pointer-receiver methods (such as *Upload implementing validation.File)
-	// survive. A nil pointer reports absence.
+
 	for cur.Kind() == reflect.Interface {
 		if cur.IsNil() {
 			return nil, false
@@ -351,7 +338,6 @@ func collectionLen(value any) (int, bool) {
 	return 0, false
 }
 
-// elementTypeOf returns the element type of a collection value.
 func elementTypeOf(value any) reflect.Type {
 	if value == nil {
 		return nil

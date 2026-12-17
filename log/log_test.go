@@ -10,8 +10,6 @@ import (
 	"github.com/Cappucci-no/luna/log"
 )
 
-// textLogger returns a logger that writes through log.Handler with the time
-// attribute dropped, so expectations stay stable.
 func textLogger(out *bytes.Buffer) *slog.Logger {
 	return slog.New(log.Handler(slog.NewTextHandler(out, &slog.HandlerOptions{
 		ReplaceAttr: func(_ []string, attr slog.Attr) slog.Attr {
@@ -47,7 +45,7 @@ level=INFO msg="No context."
 
 func TestValuesReadBack(t *testing.T) {
 	ctx := log.With(context.Background(), "tenant", "acme")
-	// An int reads back as the int64 another layer asks for.
+
 	ctx = log.WithHidden(ctx, "attempt", 2)
 
 	if tenant, ok := log.Value(ctx, "tenant"); !ok || tenant.String() != "acme" {
@@ -89,8 +87,6 @@ func TestHandlerWrapsOnce(t *testing.T) {
 	}
 }
 
-// TestLoggerAttributesStayAboveGroups checks the replay used to keep context
-// attributes out of a group, and the attributes the logger itself was built with.
 func TestLoggerAttributesStayAboveGroups(t *testing.T) {
 	var out bytes.Buffer
 	logger := textLogger(&out).With("service", "billing").WithGroup("billing")

@@ -4,6 +4,7 @@
 /coverage/
 *.test
 *.out
+/hello
 coverage.txt
 coverage.out
 

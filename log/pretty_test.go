@@ -11,17 +11,14 @@ import (
 	"time"
 )
 
-// at is the fixed time every golden row starts with.
 var at = time.Date(2026, time.December, 15, 17, 10, 1, 0, time.UTC)
 
-// record builds a record at the fixed time with attrs.
 func record(level slog.Level, message string, attrs ...slog.Attr) slog.Record {
 	r := slog.NewRecord(at, level, message, 0)
 	r.AddAttrs(attrs...)
 	return r
 }
 
-// access is the attribute set the request pipeline records.
 func access(method, path string, status int, duration float64) []slog.Attr {
 	return []slog.Attr{
 		slog.String("method", method),
@@ -31,7 +28,6 @@ func access(method, path string, status int, duration float64) []slog.Attr {
 	}
 }
 
-// render runs handler over records and returns what it wrote.
 func render(t *testing.T, handler slog.Handler, records ...slog.Record) string {
 	t.Helper()
 
@@ -227,8 +223,6 @@ func TestDurationString(t *testing.T) {
 	}
 }
 
-// TestPrettySeparatesWideDurations proves a duration wider than its column keeps a
-// gap, so a reader never sees "503201.60ms".
 func TestPrettyWideDuration(t *testing.T) {
 	got := render(t, nil, record(slog.LevelError, "request completed", access("GET", "/api/users/1", 503, 201.6)...))
 	if want := "17:10:01.000 ERROR GET    /api/users/1    503 201.60ms\n"; got != want {

@@ -39,7 +39,7 @@ c.Req.Header("Accept")
 c.Req.HeaderValues("Accept")
 c.Req.Cookie("token")
 c.Req.Body()
-c.Req.SetContext(ctx) // replaces the context Context returns; nil is ignored
+c.Req.SetContext(ctx) // replaces the request's context; nil panics, as in net/http
 c.Req.FormValue("name")
 c.Req.FormFile("upload")
 c.Req.Bind[CreateUser]()
@@ -102,9 +102,9 @@ Handlers return domain or application errors without choosing an HTTP status. Th
 
 ```go
 app := luna.New(luna.Options{
-	Errors: func(errors *rest.Errors) {
-		errors.Map(user.ErrNotFound, http.StatusNotFound)
-		errors.Map(user.ErrDuplicate, http.StatusConflict)
+	Errors: func(e *rest.Errors) {
+		e.Map(user.ErrNotFound, http.StatusNotFound)
+		e.Map(user.ErrDuplicate, http.StatusConflict)
 	},
 })
 ```
@@ -127,7 +127,7 @@ still follows the `ErrorHandler` contract. For example, the duplicate-user error
 above can carry a stable code instead of using `Map`:
 
 ```go
-errors.Render(user.ErrDuplicate, func(c *rest.Context, err error) error {
+e.Render(user.ErrDuplicate, func(c *rest.Context, err error) error {
 	return c.Status(http.StatusConflict).JSON(map[string]string{
 		"message": "user already exists",
 		"code":    "user_duplicate",
@@ -135,12 +135,26 @@ errors.Render(user.ErrDuplicate, func(c *rest.Context, err error) error {
 })
 ```
 
-Mappings are copied into the Mux at construction. An unmatched error goes to
-`DefaultErrorHandler`, which renders `validation.Errors` as a 422 with field
-messages, recognises framework HTTP errors (bad request, not found, method not
-allowed, unsupported media type, timeout, too large), and turns every other
-error, including an unmapped application error that implements `StatusCode`,
-into:
+Mappings are copied into the Mux at construction. An unmatched error goes to the
+handler installed with `Default`, or to `DefaultErrorHandler` when none is set:
+
+```go
+luna.New(luna.Options{
+	Errors: func(e *rest.Errors) {
+		e.Map(user.ErrNotFound, http.StatusNotFound)
+		e.Default(func(c *rest.Context, err error) error {
+			slog.ErrorContext(c.Req.Context(), "unhandled", "error", err)
+
+			return rest.DefaultErrorHandler(c, err)
+		})
+	},
+})
+```
+
+`DefaultErrorHandler` renders `validation.Errors` as a 422 with field messages,
+recognises framework HTTP errors (bad request, not found, method not allowed,
+unsupported media type, timeout, too large), and turns every other error,
+including an unmapped application error that implements `StatusCode`, into:
 
 ```json
 {"message":"Internal Server Error"}
@@ -159,11 +173,12 @@ the Mux logs both errors and aborts the connection through
 
 `DefaultErrorHandler` follows the same signature and returns the reply write
 error, or `ErrResponseCommitted` when the response is already committed.
-`SetErrorHandler(fn)` replaces the whole mapping pipeline for applications that
-need a custom policy; `SetErrorHandler(nil)` restores the handler assembled from
-`Options.Errors` and `DefaultErrorHandler`. Configure it before serving. Handler,
-middleware, response-write and error-handler panics are recovered and logged
-with the panic value and stack. `http.ErrAbortHandler` is forwarded to the
+`Map`, `Render` and `Default` are the whole configuration surface: rules match in
+registration order, `Default` handles what no rule matches, and the fixed `500`
+above is the only path the framework keeps for itself, so a failing error handler
+can never recurse. Everything is configured before serving; the Mux copies the
+registration when it is built. Handler, middleware, response-write and
+error-handler panics are recovered and logged with the panic value and stack. `http.ErrAbortHandler` is forwarded to the
 server. A business error after a response is committed is logged without
 replacing the reply; a panic or write failure after commitment aborts the
 connection so a partial reply cannot continue.
@@ -174,7 +189,7 @@ connection so a partial reply cannot continue.
 app := luna.New() // embeds *rest.Mux
 
 app.Prefix("/api").Middleware(auth).Group(func(api *rest.Router) {
-	api.Get("/users/{id}", showUser).Name("users.show")
+	api.Get("/users/{id}", showUser)
 	api.Post("/users", storeUser)
 })
 ```
@@ -245,6 +260,9 @@ not safe for concurrent use.
 JSON, XML, form, and multipart parsing all read through the same bounded body.
 Multipart buffering is `Config.MultipartMemory`, and every parsed temporary file is
 removed when the request finishes, including after a panic.
+`Upload.ContentType` and `Upload.Extension` inspect at most the first 512 bytes; a
+shorter file is still detected normally, while an empty or unreadable file reports
+`application/octet-stream` and falls back to the filename extension.
 
 Framework mapping: malformed input is 400, oversized bodies 413, read timeouts 408, and an unsupported `Content-Type` 415. Unsupported binding targets are programming errors and surface as 500.
 
@@ -445,6 +463,8 @@ func Tenant(c *rest.Context, next rest.Handler) error {
 	return next(c)
 }
 ```
+
+`SetContext` replaces the request with a shallow copy that carries the derived context, so one value is the request's context everywhere: `c.Req.Context()`, the framework's own records, and a handler registered with `WrapHandler`.
 
 ```go
 ctx := log.With(ctx, "tenant", "acme", slog.Int("plan", 2)) // replaces the same keys in place

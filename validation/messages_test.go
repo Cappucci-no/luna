@@ -30,8 +30,6 @@ func TestDefaultMessageNamesRuleAndLabel(t *testing.T) {
 		t.Fatalf("messages = %v, want one", got)
 	}
 
-	// The default message renders the label and the rule bound, which is what
-	// makes unbranded failures readable.
 	for _, want := range []string{"status", "2"} {
 		if !contains(got[0], want) {
 			t.Fatalf("message %q lacks %q", got[0], want)

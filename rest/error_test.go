@@ -94,10 +94,11 @@ func TestMiddlewarePanicReturns500(t *testing.T) {
 func TestErrorHandlerPanicBecomes500(t *testing.T) {
 	var logs bytes.Buffer
 	captureLogs(t, &logs)
-	mux := newMux()
-	mux.SetErrorHandler(func(c *rest.Context, err error) error {
-		panic("error handler boom")
-	})
+	mux := newMux(rest.Options{Errors: func(e *rest.Errors) {
+		e.Default(func(c *rest.Context, err error) error {
+			panic("error handler boom")
+		})
+	}})
 	mux.Get("/", func(c *rest.Context) error { return errors.New("business error") })
 
 	response := serve(serveStandard(t, mux), "GET", "/", "", "")
@@ -247,6 +248,49 @@ func TestErrorsCopiesMappingsAtConstruction(t *testing.T) {
 	}
 }
 
+func TestErrorsDefaultHandlesUnmatchedErrors(t *testing.T) {
+	mapped := errors.New("mapped failure")
+	var handled error
+	mux := rest.New(rest.Options{Errors: func(errors *rest.Errors) {
+		errors.Map(mapped, http.StatusConflict)
+		errors.Default(func(c *rest.Context, err error) error {
+			handled = err
+
+			return c.Status(http.StatusBadGateway).JSON(map[string]string{"message": "unmatched"})
+		})
+	}})
+	mux.Get("/mapped", func(c *rest.Context) error { return mapped })
+	mux.Get("/unmatched", func(c *rest.Context) error { return errors.New("other failure") })
+	handler := serveStandard(t, mux)
+
+	if response := serve(handler, http.MethodGet, "/mapped", "", ""); response.Code != http.StatusConflict {
+		t.Fatalf("mapped: %d %s", response.Code, response.Body.String())
+	}
+	response := serve(handler, http.MethodGet, "/unmatched", "", "")
+	if response.Code != http.StatusBadGateway || response.Body.String() != `{"message":"unmatched"}` {
+		t.Fatalf("unmatched: %d %s", response.Code, response.Body.String())
+	}
+	if handled == nil || handled.Error() != "other failure" {
+		t.Fatalf("default handler received %v", handled)
+	}
+}
+
+func TestErrorsDefaultCopiedAtConstruction(t *testing.T) {
+	var captured *rest.Errors
+	mux := rest.New(rest.Options{Errors: func(errors *rest.Errors) {
+		captured = errors
+	}})
+	captured.Default(func(c *rest.Context, err error) error {
+		return c.Status(http.StatusTeapot).Text("installed after construction")
+	})
+	mux.Get("/", func(c *rest.Context) error { return errors.New("failure") })
+
+	response := serve(serveStandard(t, mux), http.MethodGet, "/", "", "")
+	if response.Code != http.StatusInternalServerError {
+		t.Fatalf("late default reached the Mux: %d %s", response.Code, response.Body.String())
+	}
+}
+
 func TestErrorsRejectsInvalidMappings(t *testing.T) {
 	target := errors.New("domain failure")
 	render := func(c *rest.Context, err error) error { return nil }
@@ -257,6 +301,7 @@ func TestErrorsRejectsInvalidMappings(t *testing.T) {
 		{"nil map target", func(e *rest.Errors) { e.Map(nil, http.StatusBadRequest) }},
 		{"nil render target", func(e *rest.Errors) { e.Render(nil, render) }},
 		{"nil renderer", func(e *rest.Errors) { e.Render(target, nil) }},
+		{"nil default handler", func(e *rest.Errors) { e.Default(nil) }},
 		{"success status", func(e *rest.Errors) { e.Map(target, http.StatusOK) }},
 		{"below error range", func(e *rest.Errors) { e.Map(target, 399) }},
 		{"above error range", func(e *rest.Errors) { e.Map(target, 600) }},
@@ -279,12 +324,13 @@ func TestErrorReplyMarshalFailureFallsBackOnce(t *testing.T) {
 	captureLogs(t, &logs)
 	businessErr := errors.New("business failure")
 	var handled int
-	mux := newMux()
-	mux.SetErrorHandler(func(c *rest.Context, err error) error {
-		handled++
+	mux := newMux(rest.Options{Errors: func(e *rest.Errors) {
+		e.Default(func(c *rest.Context, err error) error {
+			handled++
 
-		return c.Status(http.StatusConflict).JSON(make(chan int))
-	})
+			return c.Status(http.StatusConflict).JSON(make(chan int))
+		})
+	}})
 	mux.Get("/", func(c *rest.Context) error { return businessErr })
 
 	response := serve(serveStandard(t, mux), http.MethodGet, "/", "", "")
@@ -309,12 +355,13 @@ func TestErrorHandlerWithoutReplyFallsBackOnce(t *testing.T) {
 	var logs bytes.Buffer
 	captureLogs(t, &logs)
 	var handled int
-	mux := newMux()
-	mux.SetErrorHandler(func(c *rest.Context, err error) error {
-		handled++
+	mux := newMux(rest.Options{Errors: func(e *rest.Errors) {
+		e.Default(func(c *rest.Context, err error) error {
+			handled++
 
-		return nil
-	})
+			return nil
+		})
+	}})
 	mux.Get("/", func(c *rest.Context) error { return errors.New("business failure") })
 
 	response := serve(serveStandard(t, mux), http.MethodGet, "/", "", "")
@@ -331,14 +378,15 @@ func TestErrorHandlerWithoutReplyFallsBackOnce(t *testing.T) {
 
 func TestFallbackBypassesResponseCallbacksAndStaleHeaders(t *testing.T) {
 	var calls int
-	mux := newMux()
-	mux.SetErrorHandler(func(c *rest.Context, err error) error {
-		c.OnResponse(func(*rest.Response) { calls++ })
-		c.Header("Content-Type", "text/plain")
-		c.Header("Content-Length", "not-a-number")
+	mux := newMux(rest.Options{Errors: func(e *rest.Errors) {
+		e.Default(func(c *rest.Context, err error) error {
+			c.OnResponse(func(*rest.Response) { calls++ })
+			c.Header("Content-Type", "text/plain")
+			c.Header("Content-Length", "not-a-number")
 
-		return errors.New("renderer failed")
-	})
+			return errors.New("renderer failed")
+		})
+	}})
 	mux.Get("/", func(c *rest.Context) error {
 		c.OnResponse(func(*rest.Response) { calls++ })
 
@@ -364,14 +412,15 @@ func TestErrorHandlerFailureAfterCommitAborts(t *testing.T) {
 	var logs bytes.Buffer
 	captureLogs(t, &logs)
 	businessErr := errors.New("business failure")
-	mux := newMux()
-	mux.SetErrorHandler(func(c *rest.Context, err error) error {
-		if _, writeErr := c.Response.Write([]byte("partial")); writeErr != nil {
-			return writeErr
-		}
+	mux := newMux(rest.Options{Errors: func(e *rest.Errors) {
+		e.Default(func(c *rest.Context, err error) error {
+			if _, writeErr := c.Response.Write([]byte("partial")); writeErr != nil {
+				return writeErr
+			}
 
-		return errors.New("renderer failed after commit")
-	})
+			return errors.New("renderer failed after commit")
+		})
+	}})
 	mux.Get("/", func(c *rest.Context) error { return businessErr })
 	handler := serveStandard(t, mux)
 	recorder := httptest.NewRecorder()
@@ -401,10 +450,11 @@ func TestErrorReplyWriteFailureAfterCommitLogsBothAndAborts(t *testing.T) {
 	captureLogs(t, &logs)
 	businessErr := errors.New("business failure")
 	writerErr := errors.New("connection reset while writing")
-	mux := newMux()
-	mux.SetErrorHandler(func(c *rest.Context, err error) error {
-		return c.Status(http.StatusConflict).JSON(map[string]string{"message": "conflict"})
-	})
+	mux := newMux(rest.Options{Errors: func(e *rest.Errors) {
+		e.Default(func(c *rest.Context, err error) error {
+			return c.Status(http.StatusConflict).JSON(map[string]string{"message": "conflict"})
+		})
+	}})
 	mux.Get("/", func(c *rest.Context) error { return businessErr })
 	handler := serveStandard(t, mux)
 	writer := &failingWriter{header: make(http.Header), err: writerErr}
@@ -429,8 +479,6 @@ func TestErrorReplyWriteFailureAfterCommitLogsBothAndAborts(t *testing.T) {
 	}
 }
 
-// failingWriter commits headers and fails every body write, like a connection
-// lost after the response status reached the client.
 type failingWriter struct {
 	header http.Header
 	status int

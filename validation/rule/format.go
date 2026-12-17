@@ -11,7 +11,6 @@ import (
 	"github.com/Cappucci-no/luna/validation"
 )
 
-// Email requires a syntactically valid email address.
 var Email = Check{name: "email", fail: func(f validation.Field) (bool, map[string]string) {
 	text, ok := f.String()
 	if !ok {
@@ -21,7 +20,6 @@ var Email = Check{name: "email", fail: func(f validation.Field) (bool, map[strin
 	return err == nil && addr.Address == text, nil
 }}
 
-// URL requires an absolute http, https, or scheme-bearing URL.
 var URL = Check{name: "url", fail: func(f validation.Field) (bool, map[string]string) {
 	text, ok := f.String()
 	if !ok {
@@ -31,25 +29,21 @@ var URL = Check{name: "url", fail: func(f validation.Field) (bool, map[string]st
 	return err == nil && u.Scheme != "" && u.Host != "", nil
 }}
 
-// String requires a string value.
 var String = Check{name: "string", fail: func(f validation.Field) (bool, map[string]string) {
 	_, ok := f.String()
 	return ok, nil
 }}
 
-// Integer requires an integer value.
 var Integer = Check{name: "integer", fail: func(f validation.Field) (bool, map[string]string) {
 	_, ok := f.Int()
 	return ok, nil
 }}
 
-// Numeric requires a number value.
 var Numeric = Check{name: "numeric", fail: func(f validation.Field) (bool, map[string]string) {
 	_, ok := f.Numeric()
 	return ok, nil
 }}
 
-// Array requires a slice, array, or map value.
 var Array = Check{name: "array", fail: func(f validation.Field) (bool, map[string]string) {
 	return f.Kind() == validation.KindArray, nil
 }}
@@ -63,19 +57,16 @@ func allRunes(text string, ok func(rune) bool) bool {
 	return true
 }
 
-// Alpha requires only letters.
 var Alpha = Check{name: "alpha", fail: func(f validation.Field) (bool, map[string]string) {
 	text, ok := f.String()
 	return ok && allRunes(text, unicode.IsLetter), nil
 }}
 
-// AlphaNum requires only letters and digits.
 var AlphaNum = Check{name: "alpha_num", fail: func(f validation.Field) (bool, map[string]string) {
 	text, ok := f.String()
 	return ok && allRunes(text, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }), nil
 }}
 
-// AlphaDash requires only letters, digits, dashes, and underscores.
 var AlphaDash = Check{name: "alpha_dash", fail: func(f validation.Field) (bool, map[string]string) {
 	text, ok := f.String()
 	return ok && allRunes(text, func(r rune) bool {
@@ -83,19 +74,16 @@ var AlphaDash = Check{name: "alpha_dash", fail: func(f validation.Field) (bool, 
 	}), nil
 }}
 
-// Lowercase requires a lowercase string.
 var Lowercase = Check{name: "lowercase", fail: func(f validation.Field) (bool, map[string]string) {
 	text, ok := f.String()
 	return ok && text == strings.ToLower(text), nil
 }}
 
-// Uppercase requires an uppercase string.
 var Uppercase = Check{name: "uppercase", fail: func(f validation.Field) (bool, map[string]string) {
 	text, ok := f.String()
 	return ok && text == strings.ToUpper(text), nil
 }}
 
-// StartsWith requires the string to begin with one of prefixes.
 func StartsWith(prefixes ...string) validation.Rule {
 	return Check{name: "starts_with", fail: func(f validation.Field) (bool, map[string]string) {
 		text, ok := f.String()
@@ -111,7 +99,6 @@ func StartsWith(prefixes ...string) validation.Rule {
 	}}
 }
 
-// EndsWith requires the string to end with one of suffixes.
 func EndsWith(suffixes ...string) validation.Rule {
 	return Check{name: "ends_with", fail: func(f validation.Field) (bool, map[string]string) {
 		text, ok := f.String()
@@ -127,8 +114,6 @@ func EndsWith(suffixes ...string) validation.Rule {
 	}}
 }
 
-// Regex requires the string to match re. Patterns are compiled on first use and
-// cached by their source text.
 func Regex(pattern string) validation.Rule {
 	return Check{name: "regex", fail: func(f validation.Field) (bool, map[string]string) {
 		text, ok := f.String()
@@ -139,7 +124,6 @@ func Regex(pattern string) validation.Rule {
 	}}
 }
 
-// NotRegex requires the string not to match re.
 func NotRegex(pattern string) validation.Rule {
 	return Check{name: "not_regex", fail: func(f validation.Field) (bool, map[string]string) {
 		text, ok := f.String()
@@ -150,7 +134,7 @@ func NotRegex(pattern string) validation.Rule {
 	}}
 }
 
-var regexCache sync.Map // pattern string -> *regexp.Regexp
+var regexCache sync.Map
 
 func compiledRegexp(pattern string) *regexp.Regexp {
 	if cached, ok := regexCache.Load(pattern); ok {

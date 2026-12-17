@@ -10,8 +10,6 @@ import (
 	"github.com/Cappucci-no/luna/rest"
 )
 
-// pass sends request through a fresh standard handler and records the reply, for
-// cases that need headers, cookies, or a path parameter.
 func pass(t *testing.T, mux *rest.Mux, request *http.Request) *httptest.ResponseRecorder {
 	t.Helper()
 
@@ -68,6 +66,18 @@ func TestBodyBindingBoundaries(t *testing.T) {
 				t.Fatal(response.Body.String())
 			}
 		})
+	}
+}
+
+func TestBindJSONAllowsUnknownFieldsWhenConfigured(t *testing.T) {
+	mux := newMux(rest.Options{Config: func(c *rest.Config) {
+		c.DisallowUnknownJSONFields = false
+	}})
+	mux.Post("/", jsonName)
+
+	response := serve(serveStandard(t, mux), "POST", "/", "application/json", `{"name":"Luna","extra":true}`)
+	if response.Code != http.StatusOK || response.Body.String() != "Luna" {
+		t.Fatalf("response: %d %s", response.Code, response.Body.String())
 	}
 }
 
@@ -195,8 +205,6 @@ func TestBindingDistinguishesInputAndProgrammingErrors(t *testing.T) {
 	}
 }
 
-// genericUser binds from every tagged source so the generic Bind methods can be
-// exercised against each Content-Type and text source.
 type genericUser struct {
 	Name string `json:"name" xml:"name" form:"name" query:"name"`
 }
@@ -352,7 +360,7 @@ func TestGenericBindTextSources(t *testing.T) {
 }
 
 func TestBindIntoMatchesGeneric(t *testing.T) {
-	// Both forms must use one binding handler and produce the same result.
+
 	mux := newMux()
 	mux.Post("/into", func(c *rest.Context) error {
 		var input genericUser
@@ -381,8 +389,7 @@ func TestBindIntoMatchesGeneric(t *testing.T) {
 }
 
 func TestBindIntoKeepsExistingValues(t *testing.T) {
-	// BindInto targets an existing object, so prefilled defaults survive fields
-	// the request omits. The generic form allocates a fresh zero value.
+
 	mux := newMux()
 	mux.Post("/", func(c *rest.Context) error {
 		input := genericUser{Name: "default"}

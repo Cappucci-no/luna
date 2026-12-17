@@ -22,7 +22,7 @@ func TestMiddlewareOrder(t *testing.T) {
 	}
 
 	mux := newMux(rest.Options{Middleware: func(chain *rest.Chain) { chain.Append(mark("global")) }})
-	api := mux.NewRouter().Prefix("/api").Middleware(mark("group"))
+	api := mux.Router.Prefix("/api").Middleware(mark("group"))
 	api.Get("/users/{id}", func(c *rest.Context) error {
 		calls = append(calls, "handler")
 
@@ -41,11 +41,9 @@ func TestMiddlewareOrder(t *testing.T) {
 	}
 }
 
-// TestWrapHandlerFuncRunsThroughEngine proves a standard handler keeps its own
-// status, header and body through the core Response adapter.
 func TestWrapHandlerFuncRunsThroughEngine(t *testing.T) {
 	mux := newMux()
-	mux.NewRouter().Get("/std", rest.WrapHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	mux.Router.Get("/std", rest.WrapHandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("X-Standard", "yes")
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte("standard"))
@@ -59,8 +57,6 @@ func TestWrapHandlerFuncRunsThroughEngine(t *testing.T) {
 	}
 }
 
-// TestChainAppendAndPrependOrder pins how Chain places middleware: Append adds
-// to the end, Prepend to the front, and Through runs outermost first.
 func TestChainAppendAndPrependOrder(t *testing.T) {
 	var order []string
 	mark := func(name string) rest.Middleware {
@@ -80,7 +76,7 @@ func TestChainAppendAndPrependOrder(t *testing.T) {
 	}).Through(chain...)
 
 	mux := newMux()
-	mux.NewRouter().Get("/", handler)
+	mux.Router.Get("/", handler)
 	if response := pass(t, mux, httptest.NewRequest("GET", "/", nil)); response.Code != http.StatusNoContent {
 		t.Fatalf("status = %d", response.Code)
 	}

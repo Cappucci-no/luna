@@ -13,8 +13,6 @@ import (
 	"github.com/Cappucci-no/luna/rest"
 )
 
-// serveOptions returns options that set only the shutdown timeout, so a test
-// handler never depends on request policy.
 func serveOptions(timeout time.Duration) Options {
 	return Options{
 		Configure: func(c *Config) {
@@ -23,7 +21,6 @@ func serveOptions(timeout time.Duration) Options {
 	}
 }
 
-// listen opens a loopback listener and closes it after the test.
 func listen(t *testing.T) net.Listener {
 	t.Helper()
 
@@ -36,7 +33,6 @@ func listen(t *testing.T) net.Listener {
 	return listener
 }
 
-// waitReady blocks until the server accepts a connection on listener.
 func waitReady(t *testing.T, listener net.Listener) {
 	t.Helper()
 
@@ -123,8 +119,6 @@ func TestServeLeavesProcessLogger(t *testing.T) {
 	previous := slog.Default()
 	t.Cleanup(func() { slog.SetDefault(previous) })
 
-	// One Config callback owns every setting, so composing options chains the
-	// callbacks instead of layering two of them.
 	options := serveOptions(DefaultConfig().Server.ShutdownTimeout)
 	configure := options.Configure
 	options.Configure = func(c *Config) {
@@ -182,4 +176,82 @@ func TestNewRejectsNegativeServerTimeouts(t *testing.T) {
 	}()
 
 	New(Options{Configure: func(c *Config) { c.Server.BodyTimeout = -time.Second }})
+}
+
+func TestLimitedCapsConcurrentConnections(t *testing.T) {
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = raw.Close() })
+
+	listener := limited(raw, 2)
+	t.Cleanup(func() { _ = listener.Close() })
+
+	accepted := make(chan net.Conn, 4)
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+
+			accepted <- conn
+		}
+	}()
+
+	dial := func() net.Conn {
+		t.Helper()
+
+		conn, err := net.Dial("tcp", raw.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return conn
+	}
+
+	first, second := dial(), dial()
+	defer first.Close()
+
+	served := make([]net.Conn, 0, 2)
+	for range 2 {
+		select {
+		case conn := <-accepted:
+			served = append(served, conn)
+		case <-time.After(5 * time.Second):
+			t.Fatal("two connections were not accepted")
+		}
+	}
+
+	third := dial()
+	defer third.Close()
+
+	select {
+	case conn := <-accepted:
+		t.Fatalf("third connection accepted while both slots were taken: %v", conn.RemoteAddr())
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	served[0].Close()
+	_ = second.Close()
+
+	select {
+	case conn := <-accepted:
+		conn.Close()
+	case <-time.After(5 * time.Second):
+		t.Fatal("a released slot did not admit the waiting connection")
+	}
+}
+
+func TestLimitedLeavesListenerAlone(t *testing.T) {
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = raw.Close() })
+
+	if limited(raw, 0) != raw {
+		t.Fatal("a zero cap must not wrap the listener")
+	}
 }

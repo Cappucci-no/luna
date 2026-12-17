@@ -80,6 +80,22 @@ func TestResponseExplicitStatusStillSkipsBody(t *testing.T) {
 	}
 }
 
+func TestResponseExplicitStatusSkipsTextBody(t *testing.T) {
+	mux := newMux()
+	mux.Get("/", func(c *rest.Context) error {
+		return c.Status(http.StatusNoContent).Text("ignored")
+	})
+	handler := serveStandard(t, mux)
+
+	response := serve(handler, http.MethodGet, "/", "", "")
+	if response.Code != http.StatusNoContent || response.Body.Len() != 0 {
+		t.Fatalf("explicit status: code=%d body=%q", response.Code, response.Body.String())
+	}
+	if got := response.Header().Get("Content-Type"); got != "text/plain; charset=utf-8" {
+		t.Fatalf("Content-Type: %q", got)
+	}
+}
+
 func TestResponseHeadAndBodylessStatuses(t *testing.T) {
 	var produced bool
 	var writeErr error
@@ -143,8 +159,6 @@ func (r *trackingReader) Read(p []byte) (int, error) {
 	return r.reader.Read(p)
 }
 
-// TestResponseHeadSkipsDeferredProducers proves every deferred body producer uses
-// the same HEAD boundary: the callbacks do not run, while GET still emits content.
 func TestResponseHeadSkipsDeferredProducers(t *testing.T) {
 	renderer := &trackingRenderer{}
 	reader := &trackingReader{reader: strings.NewReader("streamed")}

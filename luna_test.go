@@ -18,8 +18,6 @@ func applicationOptions() Options {
 	return Options{}
 }
 
-// serve runs one request through the app's Mux, which is the http.Handler the
-// application server owns.
 func serve(t *testing.T, app *App, request *http.Request) *httptest.ResponseRecorder {
 	t.Helper()
 
@@ -50,9 +48,9 @@ func TestAppRoutingAndMiddleware(t *testing.T) {
 		global string
 		group  string
 	}{
-		// A matched route runs the global and scoped middleware.
+
 		{"/api/users/42", 200, "yes", "yes"},
-		// Standard owns the 404 body and skips middleware, keeping its semantics.
+
 		{"/missing", 404, "", ""},
 	} {
 		response := serve(t, app, httptest.NewRequest("GET", test.path, nil))
@@ -66,8 +64,6 @@ func TestAppRoutingAndMiddleware(t *testing.T) {
 func TestAppCopiesRequestPolicy(t *testing.T) {
 	options := applicationOptions()
 
-	// The callback's Config is the caller's own value; mutating it after New must
-	// not reach the running application.
 	configured := &Config{}
 	options.Configure = func(c *Config) {
 		configured = c
@@ -133,8 +129,6 @@ func TestRunInstallsProcessLogger(t *testing.T) {
 	previous := slog.Default()
 	t.Cleanup(func() { slog.SetDefault(previous) })
 
-	// A port held by a live listener is the realistic bind failure: the settings
-	// themselves are valid, only the socket is taken.
 	held := listen(t)
 	port := held.Addr().(*net.TCPAddr).Port
 
@@ -146,8 +140,6 @@ func TestRunInstallsProcessLogger(t *testing.T) {
 	options.Logger = slog.New(slog.NewJSONHandler(nopWriter{}, nil))
 	app := New(options)
 
-	// Run installs the logger before it listens, so a listen failure still proves
-	// the process was handed the application logger.
 	if err := app.Run(); err == nil {
 		t.Fatal("listen should fail")
 	}
@@ -156,8 +148,6 @@ func TestRunInstallsProcessLogger(t *testing.T) {
 	}
 }
 
-// TestNewRegistersOptionRoutes proves Routes runs while the App is built, so a
-// module's own router function composes without a second wiring step.
 func TestNewRegistersOptionRoutes(t *testing.T) {
 	app := New(Options{Routes: func(r *rest.Router) {
 		r.Get("/ping", func(c *rest.Context) error { return c.Text("pong") })
@@ -169,8 +159,6 @@ func TestNewRegistersOptionRoutes(t *testing.T) {
 	}
 }
 
-// TestNewWithoutOptionsBuildsUsableApp proves the minimal entry point: no
-// Options, the default server, routes registered directly on the app.
 func TestNewWithoutOptionsBuildsUsableApp(t *testing.T) {
 	app := New()
 	app.Get("/", func(c *rest.Context) error { return c.NoContent() })
@@ -180,8 +168,6 @@ func TestNewWithoutOptionsBuildsUsableApp(t *testing.T) {
 	}
 }
 
-// TestNewRejectsSecondOptions keeps configuration a single declaration: two
-// Options would need a merge policy the framework does not have.
 func TestNewRejectsSecondOptions(t *testing.T) {
 	defer func() {
 		if recover() == nil {
@@ -192,7 +178,6 @@ func TestNewRejectsSecondOptions(t *testing.T) {
 	New(Options{}, Options{})
 }
 
-// TestRunContextStopsWhenCancelled proves the host's context owns the lifetime.
 func TestRunContextStopsWhenCancelled(t *testing.T) {
 	options := applicationOptions()
 	options.Configure = func(config *Config) {

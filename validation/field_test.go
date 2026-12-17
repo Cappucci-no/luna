@@ -8,8 +8,6 @@ import (
 	"github.com/Cappucci-no/luna/validation/rule"
 )
 
-// inspect is a rule written against the public Field surface, so it fails when
-// accessors or label resolution change.
 type inspect struct {
 	seen   validation.Field
 	reject bool
@@ -42,7 +40,7 @@ func TestFieldReportsValueKindAndLabel(t *testing.T) {
 	if check.seen.Path != "age" {
 		t.Fatalf("Path = %q, want age", check.seen.Path)
 	}
-	// The JSON tag is the label, so messages read "age", not "Age".
+
 	if check.seen.Label() != "age" {
 		t.Fatalf("Label = %q, want age", check.seen.Label())
 	}

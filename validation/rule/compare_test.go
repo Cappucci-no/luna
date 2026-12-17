@@ -30,8 +30,6 @@ func TestInAndNotIn(t *testing.T) {
 	}
 }
 
-// pair models a password and its confirmation, the shape Same and Confirmed
-// serve.
 type pair struct {
 	Password string `json:"password"`
 	Confirm  string `json:"password_confirmation"`

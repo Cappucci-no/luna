@@ -16,8 +16,7 @@ func TestPresenceRules(t *testing.T) {
 	}{
 		{"required blank", "", func(f *form) []validation.Rule { return []validation.Rule{rule.Required} }, true},
 		{"required set", "luna", func(f *form) []validation.Rule { return []validation.Rule{rule.Required} }, false},
-		// Filled is not implicit, so a blank value never reaches it; Required is
-		// what rejects emptiness.
+
 		{"filled blank skips", "", func(f *form) []validation.Rule { return []validation.Rule{rule.Filled} }, false},
 		{"filled set", "luna", func(f *form) []validation.Rule { return []validation.Rule{rule.Filled} }, false},
 		{"accepted on", "on", func(f *form) []validation.Rule { return []validation.Rule{rule.Accepted} }, false},

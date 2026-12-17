@@ -67,7 +67,7 @@ func TestEachDistinct(t *testing.T) {
 	f := form{Tags: []string{"a", "a"}}
 	errs := validate(t, &f, rule.Field(&f.Tags, rule.Each(rule.Distinct)))
 	_ = errs
-	// Distinct on the collection itself.
+
 	errs = validate(t, &f, rule.Field(&f.Tags, rule.Distinct))
 	if !errs.Any() {
 		t.Fatalf("expected distinct failure: %v", errs)
@@ -76,7 +76,7 @@ func TestEachDistinct(t *testing.T) {
 
 func TestWhenConditional(t *testing.T) {
 	f := form{}
-	// When(false) registers nothing.
+
 	errs := validate(t, &f, rule.Field(&f.Name, rule.When(false, rule.Required)))
 	if errs.Any() {
 		t.Fatalf("unexpected: %v", errs)

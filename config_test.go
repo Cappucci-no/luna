@@ -17,14 +17,11 @@ import (
 	"github.com/Cappucci-no/luna/rest"
 )
 
-// TestMain silences the process logger: Luna writes through slog.Default, so a
-// test that does not capture output would otherwise reach stderr.
 func TestMain(m *testing.M) {
 	slog.SetDefault(slog.New(slog.NewTextHandler(nopWriter{}, nil)))
 	os.Exit(m.Run())
 }
 
-// nopWriter drops logger output without allocating a reader.
 type nopWriter struct{}
 
 func (nopWriter) Write(data []byte) (int, error) { return len(data), nil }
@@ -47,8 +44,6 @@ func TestConfigLogBuildsLogger(t *testing.T) {
 				t.Fatal("configured level not applied")
 			}
 
-			// The handler attaches the attributes the request carries, so a record
-			// written with a context logs them whatever the format.
 			logger.DebugContext(log.With(context.Background(), "tenant", "acme"), "Order placed.", "order", 42)
 
 			if logged := out.String(); !strings.Contains(logged, test.want) {
@@ -63,7 +58,7 @@ func TestOptionsLoggerOverridesConfigLog(t *testing.T) {
 
 	options := applicationOptions()
 	options.Logger = slog.New(slog.NewTextHandler(&out, nil))
-	// An invalid format proves Config.Log is not consulted at all.
+
 	options.Configure = func(c *Config) { c.Log.Format = "xml" }
 	app := New(options)
 
@@ -80,13 +75,9 @@ func TestOptionsLoggerOverridesConfigLog(t *testing.T) {
 	}
 }
 
-// TestRequestAttributesReachFrameworkLog proves the framework's own records read
-// the attributes middleware attaches, not just the handler's.
 func TestRequestAttributesReachFrameworkLog(t *testing.T) {
 	var out bytes.Buffer
 
-	// The logger Config.Log builds, writing to a buffer instead of stderr, is the
-	// one Run would install as slog.Default.
 	logger, err := LogConfig{Level: slog.LevelDebug}.logger(&out)
 	if err != nil {
 		t.Fatal(err)
@@ -159,7 +150,6 @@ func TestDefaultConfigPinsApplicationSettings(t *testing.T) {
 	}
 }
 
-// TestServerConfigAddr proves the address is built for net.Listen, IPv6 included.
 func TestServerConfigAddr(t *testing.T) {
 	for _, test := range []struct {
 		name string
@@ -180,8 +170,6 @@ func TestServerConfigAddr(t *testing.T) {
 	}
 }
 
-// TestServerConfigValidate proves a setting net.Listen or the request core cannot
-// honour is rejected instead of being applied as something else.
 func TestServerConfigValidate(t *testing.T) {
 	if err := DefaultConfig().Server.validate(); err != nil {
 		t.Fatalf("defaults rejected: %v", err)
@@ -209,8 +197,6 @@ func TestServerConfigValidate(t *testing.T) {
 	}
 }
 
-// TestRestConfigDerivesServerSettings proves the server owns the facts it states
-// and REST keeps its own defaults for everything else.
 func TestRestConfigDerivesServerSettings(t *testing.T) {
 	config := DefaultConfig()
 	config.Server.MaxInputVars = 7
@@ -236,8 +222,6 @@ func TestRestConfigDerivesServerSettings(t *testing.T) {
 	}
 }
 
-// TestAppLoggerCarriesIdentity proves the application metadata reaches every line
-// without the caller adding it per record.
 func TestAppLoggerCarriesIdentity(t *testing.T) {
 	var out bytes.Buffer
 

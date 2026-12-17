@@ -9,8 +9,6 @@ import (
 	"github.com/Cappucci-no/luna/rest"
 )
 
-// TestDefaultConfigPinsRequestPolicy pins the defaults a Mux applies when the
-// application configures nothing.
 func TestDefaultConfigPinsRequestPolicy(t *testing.T) {
 	config := rest.DefaultConfig()
 
@@ -40,8 +38,6 @@ func TestDefaultConfigPinsRequestPolicy(t *testing.T) {
 	}
 }
 
-// TestOptionsConfigAppliesBodyLimit proves Options.Config reaches the handler: a
-// body above the limit is rejected before a handler can decode it.
 func TestOptionsConfigAppliesBodyLimit(t *testing.T) {
 	mux := newMux(rest.Options{
 		Config: func(config *rest.Config) { config.Limits.Body = 4 },
@@ -54,8 +50,6 @@ func TestOptionsConfigAppliesBodyLimit(t *testing.T) {
 	}
 }
 
-// jsonName echoes a bound JSON field, so a limit that blocks the body is visible as
-// an error before the handler runs.
 func jsonName(c *rest.Context) error {
 	var in struct {
 		Name string `json:"name"`
@@ -67,8 +61,6 @@ func jsonName(c *rest.Context) error {
 	return c.Text(in.Name)
 }
 
-// TestRouteLimitsOverrideConfig proves a route tightens one limit without touching
-// the rest: the wide route keeps the configured body limit.
 func TestRouteLimitsOverrideConfig(t *testing.T) {
 	mux := newMux(rest.Options{
 		Config: func(config *rest.Config) { config.Limits.Body = 1 << 20 },
@@ -85,8 +77,6 @@ func TestRouteLimitsOverrideConfig(t *testing.T) {
 	}
 }
 
-// TestRouteLimitsCapFormShape proves the form limits answer 413 before a handler
-// reads a value beyond the cap.
 func TestRouteLimitsCapFormShape(t *testing.T) {
 	uploads := func(count int) string {
 		var body strings.Builder
@@ -128,8 +118,6 @@ func TestRouteLimitsCapFormShape(t *testing.T) {
 	}
 }
 
-// TestRouteTimeoutBoundsHandler proves the deadline reaches the handler's context
-// and that an expired deadline answers 503.
 func TestRouteTimeoutBoundsHandler(t *testing.T) {
 	mux := newMux()
 	mux.Get("/slow", func(c *rest.Context) error {
@@ -144,8 +132,6 @@ func TestRouteTimeoutBoundsHandler(t *testing.T) {
 	}
 }
 
-// TestRouteTimeoutZeroDisablesDeadline proves a route keeps Config.Timeout out of
-// the way, which a streaming reply needs.
 func TestRouteTimeoutZeroDisablesDeadline(t *testing.T) {
 	mux := newMux(rest.Options{
 		Config: func(config *rest.Config) { config.Timeout = time.Millisecond },
