@@ -117,7 +117,7 @@ func (f Field) Other(path string) Field {
 	}
 	value, present := f.resolve(path)
 	other := Field{Path: path, Value: value, Present: present && !isBlank(value)}
-	other.kind = kindOfValue(value)
+	other.kind = kindOfType(reflect.TypeOf(value))
 	return other
 }
 
@@ -153,13 +153,6 @@ func kindOfType(t reflect.Type) Kind {
 		return KindString
 	}
 	return KindString
-}
-
-func kindOfValue(value any) Kind {
-	if value == nil {
-		return KindInvalid
-	}
-	return kindOfType(reflect.TypeOf(value))
 }
 
 func numericValue(value any) (float64, bool) {

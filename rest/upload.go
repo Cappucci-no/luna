@@ -12,8 +12,10 @@ import (
 	"github.com/Cappucci-no/luna/validation"
 )
 
-// detectHeadBytes is how many leading bytes are inspected for the media type.
-const detectHeadBytes = 512
+var _ validation.File = (*Upload)(nil)
+
+// sniffLen is how many leading bytes are inspected for the media type.
+const sniffLen = 512
 
 // Upload is a file received in a multipart request. It implements
 // validation.File, so file rules such as rule.File, rule.Image, rule.Mimes, and
@@ -29,8 +31,6 @@ type Upload struct {
 	contentType string
 	extension   string
 }
-
-var _ validation.File = (*Upload)(nil)
 
 // NewUpload wraps a multipart file header as an Upload.
 func NewUpload(header *multipart.FileHeader) *Upload {
@@ -83,7 +83,7 @@ func (u *Upload) detect() {
 		}
 		defer file.Close()
 
-		head := make([]byte, detectHeadBytes)
+		head := make([]byte, sniffLen)
 		n, _ := io.ReadFull(file, head)
 
 		media := http.DetectContentType(head[:n])

@@ -97,10 +97,6 @@ func (r *Response) Render(name string, data any) error {
 		status:      http.StatusOK,
 		contentType: "text/html; charset=utf-8",
 		produce: func(c *Context) error {
-			if c.Response.head {
-				return nil
-			}
-
 			return renderTemplate(c, name, data)
 		},
 	})
@@ -136,10 +132,6 @@ func (r *Response) Stream(reader io.Reader, contentType string) error {
 		status:      http.StatusOK,
 		contentType: contentType,
 		produce: func(c *Context) error {
-			if c.Response.head {
-				return nil
-			}
-
 			_, err := io.Copy(&c.Response, reader)
 
 			return err
@@ -158,10 +150,6 @@ func (r *Response) StreamFunc(send func(*Response) error) error {
 	return r.set(reply{
 		status: http.StatusOK,
 		produce: func(c *Context) error {
-			if c.Response.head {
-				return nil
-			}
-
 			return send(&c.Response)
 		},
 	})

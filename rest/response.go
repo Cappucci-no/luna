@@ -169,12 +169,6 @@ func (r *Response) declared() bool {
 		r.pending.body != nil || r.pending.text != "" || r.pending.produce != nil
 }
 
-// skipsBody reports whether the final status forbids a body. Content methods
-// then keep the metadata without encoding the payload.
-func (r *Response) skipsBody() bool {
-	return !bodyAllowed(r.StatusCode())
-}
-
 // headers returns the header map of the underlying response writer. It is the
 // single header map for the request: explicit headers, framework metadata and
 // validation all read and write it.
@@ -366,7 +360,7 @@ func (r *Response) write(c *Context) error {
 	response := r.pending
 
 	if bodyAllowed(status) {
-		if response.produce != nil {
+		if response.produce != nil && !r.head {
 			if err := r.produce(c, response.produce); err != nil {
 				return err
 			}
@@ -400,17 +394,15 @@ func (r *Response) write(c *Context) error {
 // explicit header for the same field already set by the caller wins, because the
 // framework only fills a field it does not find.
 func (r *Response) publishMetadata() {
-	header := r.headers()
-
-	r.publish(header, "Content-Type", r.pending.contentType)
-	r.publish(header, "Location", r.pending.location)
-	r.publish(header, "Content-Disposition", r.pending.disposition)
+	r.publish("Content-Type", r.pending.contentType)
+	r.publish("Location", r.pending.location)
+	r.publish("Content-Disposition", r.pending.disposition)
 }
 
 // publish writes one framework metadata field unless an explicit header set it.
-func (r *Response) publish(header http.Header, name, value string) {
-	if value != "" && header.Get(name) == "" {
-		header.Set(name, value)
+func (r *Response) publish(name, value string) {
+	if value != "" && r.headers().Get(name) == "" {
+		r.headers().Set(name, value)
 	}
 }
 
@@ -432,19 +424,8 @@ func (r *Response) mergeMetadata() {
 		return
 	}
 
-	r.mergeHeader("Content-Type", r.pending.contentType)
-	r.mergeHeader("Location", r.pending.location)
-	r.mergeHeader("Content-Disposition", r.pending.disposition)
+	r.publishMetadata()
 	r.pending.contentType, r.pending.location, r.pending.disposition = "", "", ""
-}
-
-func (r *Response) mergeHeader(name, value string) {
-	if value == "" {
-		return
-	}
-	if r.headers().Get(name) == "" {
-		r.headers().Set(name, value)
-	}
 }
 
 // httpWriter is the net/http view of a Response. Status, size, HEAD handling and

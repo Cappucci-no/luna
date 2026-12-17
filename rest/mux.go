@@ -363,7 +363,7 @@ func panicCause(recovered any) error {
 // boundary already recorded the cause and stack, so the wrapper carries that fact
 // and the reply path does not record it again.
 func panicError(cause error) error {
-	return reportedError{&httpError{code: http.StatusInternalServerError, cause: fmt.Errorf("rest: panic: %w", cause)}}
+	return reportedError{&httpError{code: http.StatusInternalServerError, err: fmt.Errorf("rest: panic: %w", cause)}}
 }
 
 // acquire takes a Context from the pool for one request.

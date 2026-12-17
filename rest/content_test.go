@@ -1,8 +1,11 @@
 package rest_test
 
 import (
+	"context"
 	"errors"
+	"io"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/Cappucci-no/luna/rest"
@@ -116,5 +119,58 @@ func TestResponseHeadAndBodylessStatuses(t *testing.T) {
 	}
 	if !errors.Is(writeErr, http.ErrBodyNotAllowed) {
 		t.Fatalf("204 write error: %v", writeErr)
+	}
+}
+
+type trackingRenderer struct {
+	calls int
+}
+
+func (r *trackingRenderer) Render(_ context.Context, w io.Writer, _ string, _ any) error {
+	r.calls++
+	_, err := io.WriteString(w, "rendered")
+
+	return err
+}
+
+type trackingReader struct {
+	reader io.Reader
+	reads  int
+}
+
+func (r *trackingReader) Read(p []byte) (int, error) {
+	r.reads++
+	return r.reader.Read(p)
+}
+
+// TestResponseHeadSkipsDeferredProducers proves every deferred body producer uses
+// the same HEAD boundary: the callbacks do not run, while GET still emits content.
+func TestResponseHeadSkipsDeferredProducers(t *testing.T) {
+	renderer := &trackingRenderer{}
+	reader := &trackingReader{reader: strings.NewReader("streamed")}
+
+	mux := newMux(rest.Options{Renderer: renderer})
+	mux.Get("/render", func(c *rest.Context) error { return c.Render("page", nil) })
+	mux.Get("/stream", func(c *rest.Context) error { return c.Stream(reader, "text/plain") })
+	handler := serveStandard(t, mux)
+
+	for _, path := range []string{"/render", "/stream"} {
+		response := serve(handler, http.MethodHead, path, "", "")
+		if response.Code != http.StatusOK || response.Body.Len() != 0 {
+			t.Fatalf("HEAD %s: code=%d body=%q", path, response.Code, response.Body.String())
+		}
+	}
+	if renderer.calls != 0 || reader.reads != 0 {
+		t.Fatalf("HEAD ran producers: renderer=%d reads=%d", renderer.calls, reader.reads)
+	}
+
+	if response := serve(handler, http.MethodGet, "/render", "", ""); response.Code != http.StatusOK || response.Body.String() != "rendered" {
+		t.Fatalf("GET render: code=%d body=%q", response.Code, response.Body.String())
+	}
+	if response := serve(handler, http.MethodGet, "/stream", "", ""); response.Code != http.StatusOK || response.Body.String() != "streamed" {
+		t.Fatalf("GET stream: code=%d body=%q", response.Code, response.Body.String())
+	}
+	if renderer.calls != 1 || reader.reads == 0 {
+		t.Fatalf("GET skipped producers: renderer=%d reads=%d", renderer.calls, reader.reads)
 	}
 }

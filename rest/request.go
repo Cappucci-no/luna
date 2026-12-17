@@ -10,7 +10,8 @@ import (
 )
 
 // Request is the public view of one incoming request. It reads the standard
-// *http.Request and parses the query lazily on first use. Do not copy it or retain
+// *http.Request and parses the query and form lazily on first use. A Request is
+// owned by one handler goroutine: do not use it concurrently, copy it, or retain
 // it after the handler returns.
 type Request struct {
 	raw  *http.Request

@@ -1,7 +1,6 @@
 package validation
 
 import (
-	"encoding/json"
 	"fmt"
 	"reflect"
 	"strconv"
@@ -30,10 +29,6 @@ type fieldRuleSpec struct {
 // For builds a Rules set for target, a non-nil pointer to a struct, resolving
 // each FieldRules against target's fields by their json tags.
 func For[S any](target *S, fields ...FieldRules) Rules {
-	return forTarget(target, fields...)
-}
-
-func forTarget(target any, fields ...FieldRules) Rules {
 	rv := reflect.ValueOf(target)
 	if !rv.IsValid() || rv.Kind() != reflect.Pointer || rv.IsNil() {
 		panic(fmt.Sprintf("validation: For requires a non-nil pointer to a struct, not %T", target))
@@ -145,14 +140,6 @@ func elementType(t reflect.Type, path string) reflect.Type {
 		}
 	}
 	panic(fmt.Sprintf("validation: rule.Each on %s requires a slice, array, or map field, not %s", path, t))
-}
-
-// rulesOf calls target's Rules method when it has one.
-func rulesOf(target any) (Rules, error) {
-	if provider, ok := target.(interface{ Rules() Rules }); ok {
-		return provider.Rules(), nil
-	}
-	return Rules{}, nil
 }
 
 // fieldIndex maps a field pointer's absolute address, within one struct
@@ -376,5 +363,3 @@ func elementTypeOf(value any) reflect.Type {
 	}
 	return nil
 }
-
-func marshalJSON(value any) ([]byte, error) { return json.Marshal(value) }

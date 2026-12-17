@@ -22,6 +22,7 @@ package validation
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -119,13 +120,13 @@ func (e Errors) MarshalJSON() ([]byte, error) {
 		if i > 0 {
 			b.WriteByte(',')
 		}
-		key, err := marshalJSON(field.Field)
+		key, err := json.Marshal(field.Field)
 		if err != nil {
 			return nil, err
 		}
 		b.Write(key)
 		b.WriteByte(':')
-		value, err := marshalJSON(field.Messages)
+		value, err := json.Marshal(field.Messages)
 		if err != nil {
 			return nil, err
 		}
@@ -200,11 +201,9 @@ func newRun(rules Rules, in Input) (*run, error) {
 		r.lookup = func(path string) (any, bool) { return lookupStruct(target, path) }
 	}
 	if !r.rules.set {
-		own, err := rulesOf(in.Target)
-		if err != nil {
-			return nil, err
+		if provider, ok := in.Target.(interface{ Rules() Rules }); ok {
+			r.rules = provider.Rules()
 		}
-		r.rules = own
 	}
 	return r, nil
 }

@@ -54,8 +54,8 @@ type (
 	// httpError carries framework HTTP semantics without becoming a business
 	// error API.
 	httpError struct {
-		code  int
-		cause error
+		code int
+		err  error
 	}
 
 	// invalidBody is the payload rendered for a validation failure.
@@ -79,7 +79,7 @@ type (
 )
 
 func (e *httpError) Error() string   { return http.StatusText(e.code) }
-func (e *httpError) Unwrap() error   { return e.cause }
+func (e *httpError) Unwrap() error   { return e.err }
 func (e *httpError) StatusCode() int { return e.code }
 
 // Map renders a matched error as JSON with the status's standard message. The
@@ -147,26 +147,26 @@ func DefaultErrorHandler(c *Context, err error) error {
 		return ErrResponseCommitted
 	}
 
+	c.Response.headers().Del("Content-Length")
+
 	if invalid, ok := errors.AsType[validation.Errors](err); ok {
-		delContentLength(c)
 		return c.Status(http.StatusUnprocessableEntity).JSON(invalidBody{
 			Message: "The given data was invalid.",
 			Errors:  invalid,
 		})
 	}
 
-	delContentLength(c)
 	return c.Status(code).JSON(statusBody{Message: http.StatusText(code)})
 }
 
 // errTimeout answers a handler that ran past the deadline of its route. The reply
 // reports the cause to the client: the handler stopped because its context expired.
-var errTimeout = &httpError{code: http.StatusServiceUnavailable, cause: context.DeadlineExceeded}
+var errTimeout = &httpError{code: http.StatusServiceUnavailable, err: context.DeadlineExceeded}
 
 // statusOf returns the HTTP code and underlying cause of err.
 func statusOf(err error) (int, error) {
 	if errors.Is(err, context.DeadlineExceeded) {
-		return errTimeout.code, errTimeout.cause
+		return errTimeout.code, errTimeout.err
 	}
 
 	he, ok := errors.AsType[*httpError](err)
@@ -174,8 +174,8 @@ func statusOf(err error) (int, error) {
 		return http.StatusInternalServerError, err
 	}
 
-	if he.cause != nil {
-		return he.code, he.cause
+	if he.err != nil {
+		return he.code, he.err
 	}
 
 	return he.code, err
@@ -189,11 +189,6 @@ func newErrors(configure func(*Errors)) *Errors {
 	}
 
 	return &Errors{rules: slices.Clone(table.rules)}
-}
-
-// delContentLength drops any stale length before a new error body is written.
-func delContentLength(c *Context) {
-	c.Response.headers().Del("Content-Length")
 }
 
 // logError records err with the request method and path. A failure already reported

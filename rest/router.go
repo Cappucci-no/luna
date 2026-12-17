@@ -138,15 +138,15 @@ func (r *Router) Group(f func(*Router)) {
 	f(r)
 }
 
-// Method registers a route for method and pattern. An empty method matches every
+// Method registers a route for method and path. An empty method matches every
 // method.
-func (r *Router) Method(method, pattern string, handler Handler) *Route {
+func (r *Router) Method(method, path string, handler Handler) *Route {
 	if r.table.sealed {
 		panic("rest: routes must be registered before the first request")
 	}
 
 	route := &Route{
-		pattern: Pattern{Method: method, Host: r.scope.host, Path: r.scope.prefix + pattern},
+		pattern: Pattern{Method: method, Host: r.scope.host, Path: r.scope.prefix + path},
 		names:   r.scope.names,
 		handler: handler,
 		chain:   slices.Clip(r.scope.chain),
@@ -159,54 +159,54 @@ func (r *Router) Method(method, pattern string, handler Handler) *Route {
 	return route
 }
 
-func (r *Router) Get(pattern string, handler Handler) *Route {
-	return r.Method(http.MethodGet, pattern, handler)
+func (r *Router) Get(path string, handler Handler) *Route {
+	return r.Method(http.MethodGet, path, handler)
 }
 
-func (r *Router) Post(pattern string, handler Handler) *Route {
-	return r.Method(http.MethodPost, pattern, handler)
+func (r *Router) Post(path string, handler Handler) *Route {
+	return r.Method(http.MethodPost, path, handler)
 }
 
-func (r *Router) Put(pattern string, handler Handler) *Route {
-	return r.Method(http.MethodPut, pattern, handler)
+func (r *Router) Put(path string, handler Handler) *Route {
+	return r.Method(http.MethodPut, path, handler)
 }
 
-func (r *Router) Patch(pattern string, handler Handler) *Route {
-	return r.Method(http.MethodPatch, pattern, handler)
+func (r *Router) Patch(path string, handler Handler) *Route {
+	return r.Method(http.MethodPatch, path, handler)
 }
 
-func (r *Router) Delete(pattern string, handler Handler) *Route {
-	return r.Method(http.MethodDelete, pattern, handler)
+func (r *Router) Delete(path string, handler Handler) *Route {
+	return r.Method(http.MethodDelete, path, handler)
 }
 
-func (r *Router) Head(pattern string, handler Handler) *Route {
-	return r.Method(http.MethodHead, pattern, handler)
+func (r *Router) Head(path string, handler Handler) *Route {
+	return r.Method(http.MethodHead, path, handler)
 }
 
-func (r *Router) Options(pattern string, handler Handler) *Route {
-	return r.Method(http.MethodOptions, pattern, handler)
+func (r *Router) Options(path string, handler Handler) *Route {
+	return r.Method(http.MethodOptions, path, handler)
 }
 
-func (r *Router) Connect(pattern string, handler Handler) *Route {
-	return r.Method(http.MethodConnect, pattern, handler)
+func (r *Router) Connect(path string, handler Handler) *Route {
+	return r.Method(http.MethodConnect, path, handler)
 }
 
-func (r *Router) Trace(pattern string, handler Handler) *Route {
-	return r.Method(http.MethodTrace, pattern, handler)
+func (r *Router) Trace(path string, handler Handler) *Route {
+	return r.Method(http.MethodTrace, path, handler)
 }
 
 // Any registers pattern for every method.
-func (r *Router) Any(pattern string, handler Handler) *Route {
-	return r.Method("", pattern, handler)
+func (r *Router) Any(path string, handler Handler) *Route {
+	return r.Method("", path, handler)
 }
 
 // Handle registers a standard handler that runs after middleware returns, with the
 // Reply in this Context backing it.
-func (r *Router) Handle(pattern string, handler http.Handler) *Route {
-	return r.Any(pattern, WrapHandler(handler))
+func (r *Router) Handle(path string, handler http.Handler) *Route {
+	return r.Any(path, WrapHandler(handler))
 }
 
 // HandleFunc registers a standard handler function.
-func (r *Router) HandleFunc(pattern string, handler http.HandlerFunc) *Route {
-	return r.Any(pattern, WrapHandlerFunc(handler))
+func (r *Router) HandleFunc(path string, handler http.HandlerFunc) *Route {
+	return r.Any(path, WrapHandlerFunc(handler))
 }

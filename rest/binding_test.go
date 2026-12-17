@@ -35,6 +35,7 @@ func TestBodyBindingBoundaries(t *testing.T) {
 		{"bad type", "application/json", `{"name":12}`, 1024, http.StatusBadRequest},
 		{"oversized json", "application/json", `{"name":"Luna"}`, 8, http.StatusRequestEntityTooLarge},
 		{"xml", "application/xml", `<user><name>Luna</name></user>`, 1024, http.StatusOK},
+		{"vendor xml", "application/problem+xml", `<user><name>Luna</name></user>`, 1024, http.StatusOK},
 		{"second xml", "application/xml", `<user/><user/>`, 1024, http.StatusBadRequest},
 		{"form", "application/x-www-form-urlencoded", `name=Luna`, 1024, http.StatusOK},
 		{"form with charset", "application/x-www-form-urlencoded; charset=utf-8", `name=Luna`, 1024, http.StatusOK},
@@ -205,6 +206,7 @@ func TestGenericBindBodyByContentType(t *testing.T) {
 		{"json", "application/json", `{"name":"Luna"}`},
 		{"vendor json", "application/problem+json", `{"name":"Luna"}`},
 		{"xml", "application/xml", `<user><name>Luna</name></user>`},
+		{"vendor xml", "application/problem+xml", `<user><name>Luna</name></user>`},
 		{"form", "application/x-www-form-urlencoded", `name=Luna`},
 		{"multipart", "multipart/form-data; boundary=luna", "--luna\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nLuna\r\n--luna--\r\n"},
 	} {
@@ -246,6 +248,33 @@ func TestGenericBindReturnsZeroValueOnError(t *testing.T) {
 
 	if !reflect.DeepEqual(got, genericUser{}) {
 		t.Fatalf("error must return the zero value, got %+v", got)
+	}
+}
+
+func TestGenericBindReturnsZeroValueAfterPartialBinding(t *testing.T) {
+	type query struct {
+		Name string `query:"name"`
+		Port int    `query:"port"`
+	}
+
+	mux := newMux()
+	var got query
+	mux.Get("/", func(c *rest.Context) error {
+		input, err := c.Req.BindQuery[query]()
+		got = input
+		if err == nil {
+			t.Fatal("expected a binding error")
+		}
+
+		return err
+	})
+
+	if response := pass(t, mux, httptest.NewRequest("GET", "/?name=Luna&port=bad", nil)); response.Code != http.StatusBadRequest {
+		t.Fatalf("status: %d", response.Code)
+	}
+
+	if !reflect.DeepEqual(got, query{}) {
+		t.Fatalf("error must discard fields bound before the failure, got %+v", got)
 	}
 }
 

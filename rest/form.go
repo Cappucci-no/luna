@@ -2,7 +2,6 @@ package rest
 
 import (
 	"errors"
-	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -26,17 +25,12 @@ type Form struct {
 // in-memory threshold; the request body limit was already applied at the request
 // boundary, so parsing never applies it a second time. limits caps the shape of the
 // parsed form. The returned values alias the parsed request, which owns them for
-// the rest of the request.
+// the rest of the request. mediaType is the already parsed Content-Type.
 //
 // The media type picks the parser explicitly: ParseMultipartForm calls ParseForm
 // without reporting its error and then answers ErrNotMultipart, which would cache
 // an empty form and hide read, limit, and escape errors from a urlencoded body.
-func parseForm(r *http.Request, maxMemory int64, limits Limits) (Form, error) {
-	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil {
-		return Form{}, err
-	}
-
+func parseForm(r *http.Request, mediaType string, maxMemory int64, limits Limits) (Form, error) {
 	if mediaType == "multipart/form-data" {
 		if err := r.ParseMultipartForm(maxMemory); err != nil {
 			return Form{}, err

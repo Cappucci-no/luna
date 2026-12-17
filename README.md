@@ -224,6 +224,8 @@ if err := c.Req.BindQueryInto(&input); err != nil {
 ```
 
 `Bind`/`BindInto` dispatch on `Content-Type` and never merge query or path values.
+JSON and XML bodies, including structured-syntax types ending in `+json` or `+xml`,
+use the matching decoder.
 Each source also has a pair: `BindJSON[T]()`/`BindJSONInto(&v)`,
 `BindXML`, `BindForm`, `BindQuery`, `BindPath`, `BindHeader`, `BindCookie`.
 `BindForm`/`BindFormInto` (and `FormValue`/`FormFile`) accept only
@@ -231,10 +233,13 @@ Each source also has a pair: `BindJSON[T]()`/`BindJSONInto(&v)`,
 reports 415 instead of silently binding nothing.
 
 The generic method returns the zero value of `T` together with a non-nil error, so
-check `err` before using the value. Both forms share one binder. Text
-binding takes a struct with explicit source tags and supports strings, bools,
-integers, floats, pointers, slices, and `encoding.TextUnmarshaler`. Missing fields
-keep their value.
+check `err` before using the value. The `Into` methods bind in place: when an error
+occurs partway through, fields already visited may hold new values, so discard or
+repair the target before using it. Both forms share one binder. Text binding takes a
+struct with explicit source tags and supports strings, bools, integers, floats,
+pointers, slices, and `encoding.TextUnmarshaler`. Missing fields keep their value.
+A `Request` belongs to one handler goroutine; its lazy query and form parsing is
+not safe for concurrent use.
 
 `Limits.Body` is applied once with `http.MaxBytesReader` at the request boundary, so
 JSON, XML, form, and multipart parsing all read through the same bounded body.

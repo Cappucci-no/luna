@@ -3,6 +3,7 @@ package rule
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/Cappucci-no/luna/validation"
@@ -16,7 +17,7 @@ func In(values ...any) validation.Rule {
 	}
 	return Check{name: "in", fail: func(f validation.Field) (bool, map[string]string) {
 		text := fmt.Sprint(f.Value)
-		if containsString(set, text) {
+		if slices.Contains(set, text) {
 			return true, nil
 		}
 		return false, map[string]string{"values": strings.Join(set, ", ")}
@@ -30,7 +31,7 @@ func NotIn(values ...any) validation.Rule {
 		set[i] = fmt.Sprint(v)
 	}
 	return Check{name: "not_in", fail: func(f validation.Field) (bool, map[string]string) {
-		return !containsString(set, fmt.Sprint(f.Value)), nil
+		return !slices.Contains(set, fmt.Sprint(f.Value)), nil
 	}}
 }
 
@@ -89,15 +90,6 @@ var Distinct = Check{name: "distinct", fail: func(f validation.Field) (bool, map
 	}
 	return true, nil
 }}
-
-func containsString(set []string, text string) bool {
-	for _, v := range set {
-		if v == text {
-			return true
-		}
-	}
-	return false
-}
 
 func sliceValues(value any) ([]any, bool) {
 	if value == nil {
