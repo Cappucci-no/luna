@@ -19,42 +19,91 @@ import (
 	"github.com/Cappucci-no/luna/validation"
 )
 
+// Bind binds the request body based on its Content-Type.
+//
+//	user, err := c.Req.Bind[User]()
 func (r *Request) Bind[T any]() (T, error) {
-	return bindAs[T](r.BindInto)
+	var v T
+	err := r.BindInto(&v)
+	return v, err
 }
 
+// BindJSON binds the JSON request body.
+//
+//	user, err := c.Req.BindJSON[User]()
 func (r *Request) BindJSON[T any]() (T, error) {
-	return bindAs[T](r.BindJSONInto)
+	var v T
+	err := r.BindJSONInto(&v)
+	return v, err
 }
 
+// BindXML binds the XML request body.
+//
+//	user, err := c.Req.BindXML[User]()
 func (r *Request) BindXML[T any]() (T, error) {
-	return bindAs[T](r.BindXMLInto)
+	var v T
+	err := r.BindXMLInto(&v)
+	return v, err
 }
 
+// BindForm binds form values and uploaded files.
+//
+//	form, err := c.Req.BindForm[Form]()
 func (r *Request) BindForm[T any]() (T, error) {
-	return bindAs[T](r.BindFormInto)
+	var v T
+	err := r.BindFormInto(&v)
+	return v, err
 }
 
+// BindPath binds the path parameters.
+//
+//	params, err := c.Req.BindPath[Params]()
 func (r *Request) BindPath[T any]() (T, error) {
-	return bindAs[T](r.BindPathInto)
+	var v T
+	err := r.BindPathInto(&v)
+	return v, err
 }
 
+// BindQuery binds the query parameters.
+//
+//	params, err := c.Req.BindQuery[Params]()
 func (r *Request) BindQuery[T any]() (T, error) {
-	return bindAs[T](r.BindQueryInto)
+	var v T
+	err := r.BindQueryInto(&v)
+	return v, err
 }
 
+// BindHeader binds the request headers.
+//
+//	headers, err := c.Req.BindHeader[Headers]()
 func (r *Request) BindHeader[T any]() (T, error) {
-	return bindAs[T](r.BindHeaderInto)
+	var v T
+	err := r.BindHeaderInto(&v)
+	return v, err
 }
 
+// BindCookie binds the request cookies.
+//
+//	cookies, err := c.Req.BindCookie[Cookies]()
 func (r *Request) BindCookie[T any]() (T, error) {
-	return bindAs[T](r.BindCookieInto)
+	var v T
+	err := r.BindCookieInto(&v)
+	return v, err
 }
 
+// Validate binds and validates the request body.
+//
+//	user, err := c.Req.Validate[User]()
 func (r *Request) Validate[T any]() (T, error) {
-	return bindAs[T](r.ValidateInto)
+	var v T
+	err := r.ValidateInto(&v)
+	return v, err
 }
 
+// BindInto binds the request body into v based on its Content-Type.
+//
+//	var user User
+//	err := c.Req.BindInto(&user)
 func (r *Request) BindInto(v any) error {
 	mediaType, err := r.mediaType()
 	if err != nil {
@@ -68,12 +117,16 @@ func (r *Request) BindInto(v any) error {
 		strings.HasSuffix(mediaType, "+xml"):
 		return r.BindXMLInto(v)
 	case mediaType == "application/x-www-form-urlencoded", mediaType == "multipart/form-data":
-		return r.BindFormInto(v)
+		return r.bindForm(v, mediaType)
 	default:
 		return errUnsupportedMediaType
 	}
 }
 
+// BindJSONInto binds the JSON request body into v.
+//
+//	var user User
+//	err := c.Req.BindJSONInto(&user)
 func (r *Request) BindJSONInto(v any) error {
 	dec := json.NewDecoder(r.Body())
 	if r.disallowUnknownJSONFields {
@@ -96,6 +149,10 @@ func (r *Request) BindJSONInto(v any) error {
 	return bindError(err)
 }
 
+// BindXMLInto binds the XML request body into v.
+//
+//	var user User
+//	err := c.Req.BindXMLInto(&user)
 func (r *Request) BindXMLInto(v any) error {
 	dec := xml.NewDecoder(r.Body())
 	if err := dec.Decode(v); err != nil {
@@ -124,13 +181,24 @@ func (r *Request) BindXMLInto(v any) error {
 	}
 }
 
+// BindFormInto binds form values and uploaded files into v.
+//
+//	var form Form
+//	err := c.Req.BindFormInto(&form)
 func (r *Request) BindFormInto(v any) error {
-	form, err := r.form()
+	return r.bindForm(v, "")
+}
+
+// bindForm reuses the media type already parsed by BindInto.
+func (r *Request) bindForm(v any, mediaType string) error {
+	form, err := r.form(mediaType)
 	if err != nil {
 		return err
 	}
 
-	if err := bindValues(v, "form", form.Values); err != nil {
+	if err := bindFields(v, "form", func(key string) []string {
+		return form.Values[key]
+	}); err != nil {
 		return err
 	}
 
@@ -138,6 +206,10 @@ func (r *Request) BindFormInto(v any) error {
 	return nil
 }
 
+// BindPathInto binds the path parameters into v.
+//
+//	var params Params
+//	err := c.Req.BindPathInto(&params)
 func (r *Request) BindPathInto(v any) error {
 	return bindFields(v, "path", func(name string) []string {
 		if value := r.Param(name); value != "" {
@@ -147,27 +219,47 @@ func (r *Request) BindPathInto(v any) error {
 	})
 }
 
+// BindQueryInto binds the query parameters into v.
+//
+//	var params Params
+//	err := c.Req.BindQueryInto(&params)
 func (r *Request) BindQueryInto(v any) error {
 	values, err := r.QueryValues()
 	if err != nil {
 		return err
 	}
-	return bindValues(v, "query", values)
+	return bindFields(v, "query", func(key string) []string {
+		return values[key]
+	})
 }
 
+// BindHeaderInto binds the request headers into v.
+//
+//	var headers Headers
+//	err := c.Req.BindHeaderInto(&headers)
 func (r *Request) BindHeaderInto(v any) error {
 	return bindFields(v, "header", r.raw.Header.Values)
 }
 
+// BindCookieInto binds the request cookies into v.
+//
+//	var cookies Cookies
+//	err := c.Req.BindCookieInto(&cookies)
 func (r *Request) BindCookieInto(v any) error {
 	values := make(url.Values)
 	for _, cookie := range r.raw.Cookies() {
 		values.Add(cookie.Name, cookie.Value)
 	}
 
-	return bindValues(v, "cookie", values)
+	return bindFields(v, "cookie", func(key string) []string {
+		return values[key]
+	})
 }
 
+// ValidateInto binds the request body into v and validates it.
+//
+//	var user User
+//	err := c.Req.ValidateInto(&user)
 func (r *Request) ValidateInto(v any) error {
 	if err := r.BindInto(v); err != nil {
 		return err
@@ -185,6 +277,7 @@ func (r *Request) ValidateInto(v any) error {
 	return nil
 }
 
+// mediaType returns the parsed Content-Type of the request.
 func (r *Request) mediaType() (string, error) {
 	typ, _, err := mime.ParseMediaType(r.raw.Header.Get("Content-Type"))
 	if err != nil {
@@ -193,21 +286,8 @@ func (r *Request) mediaType() (string, error) {
 	return typ, nil
 }
 
-func bindAs[T any](bind func(any) error) (T, error) {
-	var v T
-	if err := bind(&v); err != nil {
-		var zero T
-		return zero, err
-	}
-	return v, nil
-}
-
-func bindValues(v any, tag string, values url.Values) error {
-	return bindFields(v, tag, func(name string) []string {
-		return values[name]
-	})
-}
-
+// bindFields binds values to exported struct fields using the given tag.
+// Fields without a matching tag or input value are skipped.
 func bindFields(v any, tag string, lookup func(string) []string) error {
 	rv := reflect.ValueOf(v).Elem()
 	t := rv.Type()
@@ -232,6 +312,8 @@ func bindFields(v any, tag string, lookup func(string) []string) error {
 	return nil
 }
 
+// bindValue converts and assigns values to rv.
+// It panics if the field type is unsupported.
 func bindValue(rv reflect.Value, values []string) error {
 	if rv.Kind() == reflect.Pointer {
 		p := reflect.New(rv.Type().Elem())

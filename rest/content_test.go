@@ -163,7 +163,7 @@ func TestResponseHeadSkipsDeferredProducers(t *testing.T) {
 	renderer := &trackingRenderer{}
 	reader := &trackingReader{reader: strings.NewReader("streamed")}
 
-	mux := newMux(rest.Options{Renderer: renderer})
+	mux := newMux(rest.Options{Views: renderer})
 	mux.Get("/render", func(c *rest.Context) error { return c.Render("page", nil) })
 	mux.Get("/stream", func(c *rest.Context) error { return c.Stream(reader, "text/plain") })
 	handler := serveStandard(t, mux)

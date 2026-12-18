@@ -19,27 +19,40 @@ const (
 	maxHeaderBytes    = 1 << 20
 )
 
-func (app *App) Run() error {
+func (app *App) Run(addr ...string) error {
+	if len(addr) > 1 {
+		return errors.New("luna: Run accepts at most one address")
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	return app.RunContext(ctx)
+	return app.RunContext(ctx, addr...)
 }
 
-func (app *App) RunContext(ctx context.Context) error {
+func (app *App) RunContext(ctx context.Context, addr ...string) error {
+	if len(addr) > 1 {
+		return errors.New("luna: RunContext accepts at most one address")
+	}
 	if err := app.prepare(); err != nil {
 		return err
 	}
 
-	slog.SetDefault(app.logger)
+	slog.SetDefault(app.kernel.Logger)
 
-	addr := app.config.Server.addr()
+	listenAddr := app.config.Server.addr()
+	if len(addr) == 1 && addr[0] != "" {
+		listenAddr = addr[0]
+	}
 
-	listener, err := net.Listen("tcp", addr)
+	listener, err := net.Listen("tcp", listenAddr)
 	if err != nil {
-		app.logger.Error("listen failed", "addr", addr, "error", err)
+		app.kernel.Logger.Error("listen failed", "addr", listenAddr, "error", err)
+		cleanupCtx, cancel := app.shutdownContext(context.Background())
+		cleanupErr := app.runShutdownHooks(cleanupCtx)
+		cancel()
 
-		return err
+		return errors.Join(err, cleanupErr)
 	}
 
 	return app.serve(ctx, listener)
@@ -60,7 +73,7 @@ func (app *App) serve(ctx context.Context, listener net.Listener) error {
 	select {
 	case err := <-served:
 		if !normalServeExit(err) {
-			app.logger.Error("server failed", "error", err)
+			app.kernel.Logger.Error("server failed", "error", err)
 			return errors.Join(err, app.Close())
 		}
 

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"log/slog"
 	"slices"
+
+	"github.com/Cappucci-no/luna/internal/requestid"
 )
 
 type contextKey struct{}
@@ -134,6 +136,16 @@ type handler struct {
 
 func (h handler) Handle(ctx context.Context, record slog.Record) error {
 	attrs := stored(ctx).logged
+	id := requestid.From(ctx)
+	if id != "" {
+		attrs = slices.DeleteFunc(slices.Clone(attrs), func(attr slog.Attr) bool {
+			return attr.Key == "request_id"
+		})
+		if len(h.grouped) != 0 || !recordHasAttr(record, "request_id") {
+			attrs = append([]slog.Attr{slog.String("request_id", id)}, attrs...)
+		}
+	}
+
 	switch {
 	case len(attrs) == 0:
 		return h.Handler.Handle(ctx, record)
@@ -173,6 +185,22 @@ func (h handler) WithGroup(name string) slog.Handler {
 	}
 
 	return h.with(func(inner slog.Handler) slog.Handler { return inner.WithGroup(name) })
+}
+
+func recordHasAttr(record slog.Record, key string) bool {
+	if record.NumAttrs() == 0 {
+		return false
+	}
+
+	found := false
+	record.Attrs(func(attr slog.Attr) bool {
+		if attr.Key == key {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 func (h handler) with(apply func(slog.Handler) slog.Handler) handler {

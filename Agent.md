@@ -2,6 +2,36 @@
 
 Luna 在保留完整功能语义的前提下，追求框架源码零不必要开销，而不是零功能成本。衡量标准是：每个字段、类型、helper 和分支都有不可替代的职责，而不是代码行数最少。
 
+## 注释
+
+最终统一模板
+公开 API：
+
+```
+// Method describes what the method does.
+//
+//	result := usage()
+```
+
+内部函数：
+
+```
+// function describes what the function does.
+```
+
+有特殊行为的 API：
+
+```
+// Method describes what the method does.
+// It panics if the target is invalid.
+//
+//	err := usage()
+```
+
+不使用 `@param`、`@return`、Example: 等冗余标签，也不使用大段分隔符。
+
+一句描述，一个示例，必要时补充行为约束。 这就是我推荐 Luna 长期统一采用的注释风格。
+
 ## 约束由结构表达
 
 - 能用类型、接口契约、构造流程和不变式保证的前提，不在运行时反复判断。

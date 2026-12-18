@@ -22,15 +22,15 @@ func serve(t *testing.T, app *App, request *http.Request) *httptest.ResponseReco
 	t.Helper()
 
 	response := httptest.NewRecorder()
-	app.Mux.ServeHTTP(response, request)
+	app.ServeHTTP(response, request)
 
 	return response
 }
 
 func TestAppRoutingAndMiddleware(t *testing.T) {
 	options := applicationOptions()
-	options.Middleware = func(chain *rest.Chain) {
-		chain.Append(func(c *rest.Context, next rest.Handler) error {
+	options.Middleware = func(m *Middleware) {
+		m.Global.Append(func(c *rest.Context, next rest.Handler) error {
 			c.Header("X-Global", "yes")
 			return next(c)
 		})
@@ -51,7 +51,7 @@ func TestAppRoutingAndMiddleware(t *testing.T) {
 
 		{"/api/users/42", 200, "yes", "yes"},
 
-		{"/missing", 404, "", ""},
+		{"/missing", 404, "yes", ""},
 	} {
 		response := serve(t, app, httptest.NewRequest("GET", test.path, nil))
 		if response.Code != test.code || response.Header().Get("X-Global") != test.global ||
@@ -67,11 +67,11 @@ func TestAppCopiesRequestPolicy(t *testing.T) {
 	configured := &Config{}
 	options.Configure = func(c *Config) {
 		configured = c
-		c.Server.MaxInputVars = 1
+		c.REST.Limits.Fields = 1
 	}
 
 	app := New(options)
-	configured.Server.MaxInputVars = 100
+	configured.REST.Limits.Fields = 100
 
 	app.Post("/", func(c *rest.Context) error {
 		_, err := c.Req.FormValue("name")

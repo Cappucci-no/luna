@@ -1,6 +1,8 @@
 package rest_test
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -33,8 +35,8 @@ func TestDefaultConfigPinsRequestPolicy(t *testing.T) {
 	if !config.DisallowUnknownJSONFields {
 		t.Fatal("unknown JSON fields must be rejected by default")
 	}
-	if config.AccessLog.Enabled {
-		t.Fatal("the access log must be off by default")
+	if config.RequestID || config.AccessLog {
+		t.Fatal("request ID and access log must be opt-in")
 	}
 }
 
@@ -148,5 +150,47 @@ func TestRouteTimeoutZeroDisablesDeadline(t *testing.T) {
 	response := serve(serveStandard(t, mux), "GET", "/stream", "", "")
 	if response.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d: %s", response.Code, http.StatusOK, response.Body.String())
+	}
+}
+
+func TestRouteTimeoutContextLivesThroughDeferredResponse(t *testing.T) {
+	var (
+		requestContext   context.Context
+		afterNextErr     error
+		responseWriteErr error
+	)
+	mux := newMux(rest.Options{Middleware: func(chain *rest.Chain) {
+		chain.Append(func(c *rest.Context, next rest.Handler) error {
+			err := next(c)
+			afterNextErr = c.Req.Context().Err()
+			return err
+		})
+	}})
+	mux.Get("/", func(c *rest.Context) error {
+		requestContext = c.Req.Context()
+		return c.StreamFunc(func(r *rest.Response) error {
+			responseWriteErr = requestContext.Err()
+			_, err := r.WriteString("ok")
+			return err
+		})
+	}).Timeout(time.Second)
+
+	response := serve(serveStandard(t, mux), "GET", "/", "", "")
+	if response.Code != http.StatusOK || response.Body.String() != "ok" {
+		t.Fatalf("response: %d %q", response.Code, response.Body.String())
+	}
+	if afterNextErr != nil {
+		t.Fatalf("global middleware observed canceled context after next: %v", afterNextErr)
+	}
+	if responseWriteErr != nil {
+		t.Fatalf("deferred response producer observed canceled context: %v", responseWriteErr)
+	}
+	select {
+	case <-requestContext.Done():
+	default:
+		t.Fatal("route timeout context was not canceled after ServeHTTP returned")
+	}
+	if err := requestContext.Err(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("context error after ServeHTTP = %v, want %v", err, context.Canceled)
 	}
 }

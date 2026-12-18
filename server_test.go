@@ -168,14 +168,12 @@ func TestCloseStopsServer(t *testing.T) {
 	}
 }
 
-func TestNewRejectsNegativeServerTimeouts(t *testing.T) {
-	defer func() {
-		if recover() == nil {
-			t.Fatal("negative timeout was accepted")
-		}
-	}()
+func TestRunRejectsNegativeServerTimeouts(t *testing.T) {
+	app := New(Options{Configure: func(c *Config) { c.REST.BodyTimeout = -time.Second }})
 
-	New(Options{Configure: func(c *Config) { c.Server.BodyTimeout = -time.Second }})
+	if err := app.Run(); err == nil {
+		t.Fatal("negative timeout was accepted")
+	}
 }
 
 func TestLimitedCapsConcurrentConnections(t *testing.T) {

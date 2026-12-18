@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"errors"
-	"log/slog"
 	"net"
 	"net/http"
 	"slices"
@@ -13,11 +12,11 @@ import (
 	"github.com/Cappucci-no/luna/validation"
 )
 
-var ErrResponseCommitted = errors.New("rest: response already committed")
-
-var ErrResponseFinalizing = errors.New("rest: response is finalizing")
-
-var errNoErrorReply = errors.New("rest: error handler declared no reply")
+var (
+	ErrResponseCommitted  = errors.New("rest: response already committed")
+	ErrResponseFinalizing = errors.New("rest: response is finalizing")
+	errNoErrorReply       = errors.New("rest: error handler declared no reply")
+)
 
 var (
 	errNotFound             = &httpError{code: http.StatusNotFound}
@@ -31,6 +30,9 @@ type (
 	Errors struct {
 		rules   []errorRule
 		handler ErrorHandler
+
+		Ignore func(error) bool
+		Report func(context.Context, error)
 	}
 
 	errorRule struct {
@@ -51,10 +53,6 @@ type (
 
 	statusBody struct {
 		Message string `json:"message"`
-	}
-
-	reportedError struct {
-		error
 	}
 )
 
@@ -145,15 +143,26 @@ func statusOf(err error) (int, error) {
 	}
 
 	he, ok := errors.AsType[*httpError](err)
-	if !ok {
-		return http.StatusInternalServerError, err
+	if ok {
+		if he.err != nil {
+			return he.code, he.err
+		}
+
+		return he.code, err
 	}
 
-	if he.err != nil {
-		return he.code, he.err
+	if _, ok := errors.AsType[*http.MaxBytesError](err); ok ||
+		errors.Is(err, ErrTooManyFields) ||
+		errors.Is(err, ErrTooManyFiles) ||
+		errors.Is(err, ErrUploadsTooLarge) {
+		return http.StatusRequestEntityTooLarge, err
 	}
 
-	return he.code, err
+	if e, ok := errors.AsType[net.Error](err); ok && e.Timeout() {
+		return http.StatusRequestTimeout, err
+	}
+
+	return http.StatusInternalServerError, err
 }
 
 func bindError(err error) error {
@@ -187,22 +196,10 @@ func newErrors(configure func(*Errors)) *Errors {
 		configure(table)
 	}
 
-	return &Errors{rules: slices.Clone(table.rules), handler: table.handler}
-}
-
-func logError(c *Context, message string, err error) {
-	if _, reported := errors.AsType[reportedError](err); reported {
-		return
+	return &Errors{
+		rules:   slices.Clone(table.rules),
+		handler: table.handler,
+		Ignore:  table.Ignore,
+		Report:  table.Report,
 	}
-
-	slog.ErrorContext(c.Req.Context(), message,
-		"method", c.Req.Method(), "path", c.Req.Path(), "error", err)
-}
-
-func logHandlerFailure(c *Context, err, handlerErr error) {
-	slog.ErrorContext(c.Req.Context(), "error handler failed",
-		"method", c.Req.Method(),
-		"path", c.Req.Path(),
-		"error", err,
-		"handler_error", handlerErr)
 }

@@ -2,24 +2,32 @@ package rest
 
 import (
 	"context"
+	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"time"
+
+	"github.com/Cappucci-no/luna/internal/requestid"
 )
+
+// ErrBodyNotReady is returned when middleware tries to consume a request body
+// before the dispatcher has matched a route and applied its limits.
+var ErrBodyNotReady = errors.New("rest: request body is not available before route dispatch")
 
 type Request struct {
 	raw *http.Request
+	id  string
 
 	limits                    Limits
 	multipartMemory           int64
 	disallowUnknownJSONFields bool
-	ipResolver                IPResolver
+	proxies                   Proxies
 
-	controller    *http.ResponseController
-	bodyTimeout   time.Duration
-	deadlineArmed bool
+	deadlineWriter http.ResponseWriter
+	bodyTimeout    time.Duration
+	deadlineArmed  bool
+	bodyArmed      bool
 
 	query      url.Values
 	queryState inputState
@@ -38,30 +46,55 @@ func (r *Request) Context() context.Context {
 }
 
 func (r *Request) SetContext(ctx context.Context) {
+	if r.id != "" && requestid.From(ctx) != r.id {
+		ctx = requestid.With(ctx, r.id)
+	}
 	r.raw = r.raw.WithContext(ctx)
 }
 
-func (r *Request) Method() string { return r.raw.Method }
+// ID returns the active request ID or an empty string when disabled.
+//
+//	id := c.Req.ID()
+func (r *Request) ID() string {
+	return r.id
+}
 
-func (r *Request) Path() string { return r.raw.URL.Path }
+func (r *Request) Method() string {
+	return r.raw.Method
+}
 
-func (r *Request) Host() string { return r.raw.Host }
+func (r *Request) Path() string {
+	return r.raw.URL.Path
+}
+
+func (r *Request) Host() string {
+	return r.raw.Host
+}
 
 func (r *Request) Scheme() string {
 	if r.raw.TLS != nil {
 		return "https"
 	}
-
 	return "http"
 }
 
-func (r *Request) Param(name string) string { return r.raw.PathValue(name) }
+func (r *Request) Param(name string) string {
+	return r.raw.PathValue(name)
+}
 
-func (r *Request) Header(name string) string { return r.raw.Header.Get(name) }
+func (r *Request) Header(name string) string {
+	return r.raw.Header.Get(name)
+}
 
-func (r *Request) HeaderValues(name string) []string { return r.raw.Header.Values(name) }
+func (r *Request) HeaderValues(name string) []string {
+	return r.raw.Header.Values(name)
+}
 
 func (r *Request) Body() io.Reader {
+	if !r.bodyArmed {
+		return errorReader{err: ErrBodyNotReady}
+	}
+
 	r.armReadDeadline()
 
 	return r.raw.Body
@@ -73,7 +106,7 @@ func (r *Request) armReadDeadline() {
 	}
 
 	r.deadlineArmed = true
-	_ = r.controller.SetReadDeadline(time.Now().Add(r.bodyTimeout))
+	_ = http.NewResponseController(r.deadlineWriter).SetReadDeadline(time.Now().Add(r.bodyTimeout))
 }
 
 func (r *Request) clearReadDeadline() {
@@ -81,7 +114,7 @@ func (r *Request) clearReadDeadline() {
 		return
 	}
 
-	_ = r.controller.SetReadDeadline(time.Time{})
+	_ = http.NewResponseController(r.deadlineWriter).SetReadDeadline(time.Time{})
 }
 
 func (r *Request) QueryValues() (url.Values, error) {
@@ -110,15 +143,32 @@ func (r *Request) Cookie(name string) (*http.Cookie, error) {
 }
 
 func (r *Request) ClientIP() string {
-	remote := r.raw.RemoteAddr
-	if r.ipResolver != nil {
-		return r.ipResolver(remote)
+	return r.proxies.clientIP(r.raw)
+}
+
+type errorReader struct {
+	err error
+}
+
+func (r errorReader) Read([]byte) (int, error) {
+	return 0, r.err
+}
+
+// applyPolicy merges request limits and installs the route timeout. It is
+// called only after ServeMux has selected a route (or a miss is final).
+func (c *Context) applyPolicy(limits Limits, timeout time.Duration) {
+	c.Req.limits = limits
+
+	if !c.Req.bodyArmed {
+		c.Req.bodyArmed = true
+		if limit := limits.Body; limit > 0 && c.Req.raw.Body != nil && c.Req.raw.Body != http.NoBody {
+			c.Req.raw.Body = http.MaxBytesReader(c.Response.writer, c.Req.raw.Body, limit)
+		}
 	}
 
-	host, _, err := net.SplitHostPort(remote)
-	if err != nil {
-		return remote
+	if timeout > 0 && c.cancel == nil {
+		ctx, cancel := context.WithTimeout(c.Req.Context(), timeout)
+		c.Req.SetContext(ctx)
+		c.cancel = cancel
 	}
-
-	return host
 }

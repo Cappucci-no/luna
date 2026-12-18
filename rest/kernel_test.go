@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -34,22 +35,86 @@ func captureLogs(t *testing.T, buffer *bytes.Buffer) {
 	t.Cleanup(func() { slog.SetDefault(previous) })
 }
 
-func newMux(options ...rest.Options) *rest.Mux {
+type testHarness struct {
+	*rest.Router
+
+	config     rest.Config
+	errors     rest.Errors
+	global     rest.Chain
+	proxies    []string
+	files      fs.FS
+	views      rest.Views
+	once       sync.Once
+	kernel     *rest.Kernel
+	compileErr error
+}
+
+func newMux(options ...rest.Options) *testHarness {
 	opts := rest.Options{}
 	if len(options) != 0 {
 		opts = options[0]
 	}
 
-	return rest.New(opts)
+	config := rest.DefaultConfig()
+	if opts.Config != nil {
+		opts.Config(&config)
+	}
+	var configuredErrors rest.Errors
+	if opts.Errors != nil {
+		opts.Errors(&configuredErrors)
+	}
+	var global rest.Chain
+	if opts.Middleware != nil {
+		opts.Middleware(&global)
+	}
+
+	router := rest.NewRouter()
+	if opts.Routes != nil {
+		opts.Routes(router)
+	}
+
+	return &testHarness{
+		Router:  router,
+		config:  config,
+		errors:  configuredErrors,
+		global:  global,
+		proxies: opts.Proxies,
+		files:   opts.Files,
+		views:   opts.Views,
+	}
 }
 
-func serveStandard(t *testing.T, mux *rest.Mux) *rest.Mux {
+func (m *testHarness) ServeHTTP(w http.ResponseWriter, request *http.Request) {
+	m.once.Do(func() {
+		handler, err := m.Router.Handler()
+		proxies, proxyErr := rest.ParseProxies(m.proxies...)
+		if err != nil || proxyErr != nil {
+			m.compileErr = errors.Join(err, proxyErr)
+			return
+		}
+		m.kernel = &rest.Kernel{
+			Config:  &m.config,
+			Handler: handler.Through(m.global...),
+			Errors:  m.errors,
+			Proxies: proxies,
+			Files:   m.files,
+			Views:   m.views,
+		}
+	})
+	if m.compileErr != nil {
+		http.Error(w, m.compileErr.Error(), http.StatusInternalServerError)
+		return
+	}
+	m.kernel.ServeHTTP(w, request)
+}
+
+func serveStandard(t *testing.T, mux *testHarness) *testHarness {
 	t.Helper()
 
 	return mux
 }
 
-func serve(mux *rest.Mux, method, target, contentType, body string) *httptest.ResponseRecorder {
+func serve(mux *testHarness, method, target, contentType, body string) *httptest.ResponseRecorder {
 	request := httptest.NewRequest(method, target, strings.NewReader(body))
 	if contentType != "" {
 		request.Header.Set("Content-Type", contentType)
@@ -59,6 +124,55 @@ func serve(mux *rest.Mux, method, target, contentType, body string) *httptest.Re
 	mux.ServeHTTP(response, request)
 
 	return response
+}
+
+func pass(t *testing.T, mux *testHarness, request *http.Request) *httptest.ResponseRecorder {
+	t.Helper()
+
+	response := httptest.NewRecorder()
+	mux.ServeHTTP(response, request)
+
+	return response
+}
+
+func TestDispatchMatchesServeMux(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /users/{id}", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-User", r.PathValue("id"))
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	kernel := rest.New(rest.Options{
+		Routes: func(r *rest.Router) {
+			r.Get("/users/{id}", func(c *rest.Context) error {
+				c.Header("X-User", c.Req.Param("id"))
+				return c.NoContent()
+			})
+		},
+	})
+
+	for _, tc := range []struct{ method, path string }{
+		{"POST", "/users/1"},
+		{"GET", "/users//1?q=2"},
+		{"GET", "/missing"},
+		{"GET", "/users/a%2Fb"},
+		{"HEAD", "/users/2"},
+	} {
+		want := httptest.NewRecorder()
+		mux.ServeHTTP(want, httptest.NewRequest(tc.method, tc.path, nil))
+
+		got := httptest.NewRecorder()
+		kernel.ServeHTTP(got, httptest.NewRequest(tc.method, tc.path, nil))
+		if got.Code != want.Code {
+			t.Errorf("%s %s: status = %d, want %d", tc.method, tc.path, got.Code, want.Code)
+		}
+
+		for _, name := range []string{"Allow", "Location", "X-User"} {
+			if got.Header().Get(name) != want.Header().Get(name) {
+				t.Errorf("%s %s: %s = %q, want %q", tc.method, tc.path, name, got.Header().Get(name), want.Header().Get(name))
+			}
+		}
+	}
 }
 
 func TestReplies(t *testing.T) {
@@ -98,8 +212,8 @@ func TestStandardMissesUseStandardSemantics(t *testing.T) {
 		body   string
 		allow  string
 	}{
-		{"missing route", "GET", "/missing", 404, "404 page not found\n", ""},
-		{"method mismatch", "POST", "/users", 405, "Method Not Allowed\n", "GET, HEAD"},
+		{"missing route", "GET", "/missing", 404, `{"message":"Not Found"}`, ""},
+		{"method mismatch", "POST", "/users", 405, `{"message":"Method Not Allowed"}`, "GET, HEAD"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			mux := newMux()
@@ -191,192 +305,6 @@ func TestConcurrentRequests(t *testing.T) {
 	}
 
 	group.Wait()
-}
-
-type accessRecord struct {
-	Level      string  `json:"level"`
-	Message    string  `json:"msg"`
-	Method     string  `json:"method"`
-	Path       string  `json:"path"`
-	Route      string  `json:"route"`
-	Status     int     `json:"status"`
-	DurationMS float64 `json:"duration_ms"`
-}
-
-func accessLines(t *testing.T, buffer *bytes.Buffer) []accessRecord {
-	t.Helper()
-
-	var records []accessRecord
-	for _, line := range strings.Split(strings.TrimSpace(buffer.String()), "\n") {
-		if line == "" {
-			continue
-		}
-
-		var record accessRecord
-		if err := json.Unmarshal([]byte(line), &record); err != nil {
-			t.Fatalf("decode %q: %v", line, err)
-		}
-		if record.Message != "request completed" {
-			continue
-		}
-		records = append(records, record)
-	}
-
-	return records
-}
-
-func TestAccessLogRecordsCompletedRequest(t *testing.T) {
-	var out bytes.Buffer
-	captureLogs(t, &out)
-
-	mux := newMux(rest.Options{Config: func(c *rest.Config) {
-		c.AccessLog.Enabled = true
-	}})
-	mux.Get("/users/{id}", func(c *rest.Context) error { return c.Text("ok") })
-
-	response := serve(serveStandard(t, mux), "GET", "/users/42", "", "")
-	if response.Code != 200 {
-		t.Fatalf("status = %d, want 200", response.Code)
-	}
-
-	records := accessLines(t, &out)
-	if len(records) != 1 {
-		t.Fatalf("records = %d, want 1: %+v", len(records), records)
-	}
-
-	record := records[0]
-	if record.Message != "request completed" {
-		t.Fatalf("message = %q", record.Message)
-	}
-	if record.Level != "INFO" {
-		t.Fatalf("level = %q, want INFO", record.Level)
-	}
-	if record.Method != "GET" || record.Path != "/users/42" || record.Route != "/users/{id}" {
-		t.Fatalf("request = %+v", record)
-	}
-	if record.Status != 200 {
-		t.Fatalf("status = %d, want 200", record.Status)
-	}
-	if record.DurationMS < 0 {
-		t.Fatalf("duration = %v, want non-negative", record.DurationMS)
-	}
-}
-
-func TestAccessLogLevelFollowsStatus(t *testing.T) {
-	var out bytes.Buffer
-	captureLogs(t, &out)
-
-	mux := newMux(rest.Options{Config: func(c *rest.Config) {
-		c.AccessLog.Enabled = true
-	}})
-	mux.Get("/warn", func(c *rest.Context) error { return c.Status(404).JSON(map[string]string{"error": "missing"}) })
-	mux.Get("/error", func(c *rest.Context) error { return errors.New("kaput") })
-
-	handler := serveStandard(t, mux)
-	serve(handler, "GET", "/warn", "", "")
-	serve(handler, "GET", "/error", "", "")
-
-	records := accessLines(t, &out)
-	if len(records) != 2 {
-		t.Fatalf("records = %d, want 2: %+v", len(records), records)
-	}
-	if records[0].Level != "WARN" || records[0].Status != 404 {
-		t.Fatalf("client error record = %+v", records[0])
-	}
-	if records[1].Level != "ERROR" || records[1].Status != 500 {
-		t.Fatalf("server error record = %+v", records[1])
-	}
-}
-
-func TestAccessLogReportsAbortedRequestAs500(t *testing.T) {
-	var out bytes.Buffer
-	captureLogs(t, &out)
-
-	mux := newMux(rest.Options{Config: func(c *rest.Config) {
-		c.AccessLog.Enabled = true
-	}})
-	mux.Get("/abort", func(c *rest.Context) error { panic(http.ErrAbortHandler) })
-
-	func() {
-		defer func() {
-			if recovered := recover(); recovered != http.ErrAbortHandler {
-				t.Fatalf("recovered = %v, want http.ErrAbortHandler", recovered)
-			}
-		}()
-
-		serveStandard(t, mux).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/abort", nil))
-	}()
-
-	records := accessLines(t, &out)
-	if len(records) != 1 {
-		t.Fatalf("records = %d, want 1: %+v", len(records), records)
-	}
-	if records[0].Status != 500 || records[0].Level != "ERROR" {
-		t.Fatalf("aborted record = %+v", records[0])
-	}
-}
-
-func TestAccessLogSkipsConfiguredPaths(t *testing.T) {
-	var out bytes.Buffer
-	captureLogs(t, &out)
-
-	mux := newMux(rest.Options{Config: func(c *rest.Config) {
-		c.AccessLog.Enabled = true
-		c.AccessLog.SkipPaths = []string{"/health"}
-	}})
-	mux.Get("/health", func(c *rest.Context) error { return c.Text("ok") })
-	mux.Get("/greeting", func(c *rest.Context) error { return c.Text("hi") })
-
-	handler := serveStandard(t, mux)
-	serve(handler, "GET", "/health", "", "")
-	if records := accessLines(t, &out); len(records) != 0 {
-		t.Fatalf("skipped path recorded: %+v", records)
-	}
-
-	serve(handler, "GET", "/greeting", "", "")
-	records := accessLines(t, &out)
-	if len(records) != 1 || records[0].Path != "/greeting" {
-		t.Fatalf("records = %+v", records)
-	}
-}
-
-func TestNewSnapshotsAccessLogSkipPaths(t *testing.T) {
-	var out bytes.Buffer
-	captureLogs(t, &out)
-
-	skipPaths := []string{"/health"}
-	mux := newMux(rest.Options{Config: func(c *rest.Config) {
-		c.AccessLog.Enabled = true
-		c.AccessLog.SkipPaths = skipPaths
-	}})
-	skipPaths[0] = "/changed"
-	mux.Get("/health", func(c *rest.Context) error { return c.Text("ok") })
-	mux.Get("/changed", func(c *rest.Context) error { return c.Text("changed") })
-
-	handler := serveStandard(t, mux)
-	serve(handler, "GET", "/health", "", "")
-	if records := accessLines(t, &out); len(records) != 0 {
-		t.Fatalf("health path recorded after caller changed source slice: %+v", records)
-	}
-
-	serve(handler, "GET", "/changed", "", "")
-	records := accessLines(t, &out)
-	if len(records) != 1 || records[0].Path != "/changed" {
-		t.Fatalf("records = %+v", records)
-	}
-}
-
-func TestAccessLogIsOffByDefault(t *testing.T) {
-	var out bytes.Buffer
-	captureLogs(t, &out)
-
-	mux := newMux()
-	mux.Get("/greeting", func(c *rest.Context) error { return c.Text("hi") })
-
-	serve(serveStandard(t, mux), "GET", "/greeting", "", "")
-	if records := accessLines(t, &out); len(records) != 0 {
-		t.Fatalf("records written while disabled: %+v", records)
-	}
 }
 
 func benchmarkRequest(method, target string) *http.Request {

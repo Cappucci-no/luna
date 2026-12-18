@@ -14,44 +14,46 @@ import (
 	"github.com/Cappucci-no/luna/rest"
 )
 
+// App assembles Luna's REST router, HTTP kernel, services, and lifecycle.
+// Routing methods are promoted from the embedded Router so simple applications
+// can register handlers directly on App without hiding the Router API.
 type App struct {
-	*rest.Mux
+	*rest.Router
 
+	kernel       rest.Kernel
 	config       Config
-	logger       *slog.Logger
 	builder      ServicesBuilder
 	server       *http.Server
+	global       rest.Chain
+	startupErr   error
+	buildOnce    sync.Once
 	shutdownOnce sync.Once
 	shutdownErr  error
-
-	buildOnce sync.Once
-	startErr  error
-	hooksOnce sync.Once
-	hooksErr  error
-	hooksMu   sync.Mutex
-	hooks     []func(context.Context) error
+	hooksOnce    sync.Once
+	hooksErr     error
+	hooksMu      sync.Mutex
+	hooks        []func(context.Context) error
 }
 
+// Options configures a Luna application. Configure is the common entry point
+// for module-oriented applications; the remaining fields mirror the package's
+// component composition.
 type Options struct {
-	Configure func(*Config)
-
-	Middleware func(*rest.Chain)
-
-	Errors func(*rest.Errors)
-
-	Routes func(*rest.Router)
-
-	Services ServicesBuilder
-
-	Logger *slog.Logger
-
-	IPResolver rest.IPResolver
-
-	Files fs.FS
-
-	Renderer rest.Renderer
+	Config     *Config
+	Configure  func(*Config)
+	Routes     func(*rest.Router)
+	Middleware func(*Middleware)
+	Errors     func(*rest.Errors)
+	Services   ServicesBuilder
+	Logger     *slog.Logger
+	Views      rest.Views
+	Files      fs.FS
 }
 
+// New assembles configuration, router declarations, middleware configuration,
+// and error mappings. It does not listen, connect to services, or compile the
+// route table; those startup steps happen once in Run, Serve, or the first
+// direct ServeHTTP call.
 func New(options ...Options) *App {
 	if len(options) > 1 {
 		panic("luna: New accepts at most one Options")
@@ -63,57 +65,96 @@ func New(options ...Options) *App {
 	}
 
 	config := DefaultConfig()
+	if opts.Config != nil {
+		config = *opts.Config
+	}
 	if opts.Configure != nil {
 		opts.Configure(&config)
 	}
-	if err := config.Server.validate(); err != nil {
-		panic(err)
+
+	router := rest.NewRouter()
+	if opts.Routes != nil {
+		opts.Routes(router)
 	}
 
-	logger, logErr := opts.Logger, error(nil)
-	if logger == nil {
-		logger, logErr = config.Log.logger(os.Stderr)
-	} else {
-
-		logger = slog.New(log.Handler(logger.Handler()))
+	var configured Middleware
+	if opts.Middleware != nil {
+		opts.Middleware(&configured)
 	}
-	if logger != nil {
+	global := append(rest.Chain(nil), configured.Global...)
+	proxies := append([]string(nil), configured.Proxies...)
 
-		logger = logger.With("app", config.App.Name, "env", config.App.Env)
+	var errorConfig rest.Errors
+	if opts.Errors != nil {
+		opts.Errors(&errorConfig)
 	}
 
-	request := config.restConfig()
+	logger, logErr := buildLogger(config, opts.Logger)
+	trusted, proxyErr := rest.ParseProxies(proxies...)
+
+	startupErr := errors.Join(
+		logErr,
+		config.Server.validate(),
+		config.REST.Validate(),
+		proxyErr,
+		validateGlobal(global),
+	)
+
 	app := &App{
-		Mux: rest.New(rest.Options{
-			Config: func(target *rest.Config) {
-				*target = request
-			},
-			Routes:     opts.Routes,
-			Middleware: opts.Middleware,
-			Errors:     opts.Errors,
-			IPResolver: opts.IPResolver,
-			Files:      opts.Files,
-			Renderer:   opts.Renderer,
-		}),
-		config:   config,
-		logger:   logger,
-		startErr: logErr,
-		builder:  opts.Services,
+		Router:  router,
+		config:  config,
+		builder: opts.Services,
+		global:  global,
+		kernel: rest.Kernel{
+			Logger:  logger,
+			Errors:  errorConfig,
+			Views:   opts.Views,
+			Files:   opts.Files,
+			Proxies: trusted,
+		},
+		startupErr: startupErr,
 	}
+	app.kernel.Config = &app.config.REST
 	app.server = &http.Server{
-		Handler:           app.Mux,
+		Handler:           app,
 		ReadHeaderTimeout: readHeaderTimeout,
 		IdleTimeout:       idleTimeout,
 		MaxHeaderBytes:    maxHeaderBytes,
+		ErrorLog:          slog.NewLogLogger(app.kernel.Logger.Handler(), slog.LevelError),
 	}
-	if app.logger != nil {
-
-		app.server.ErrorLog = slog.NewLogLogger(app.logger.Handler(), slog.LevelError)
-	}
-
-	app.Mux.SetPrepare(app.prepare)
 
 	return app
+}
+
+func buildLogger(config Config, supplied *slog.Logger) (*slog.Logger, error) {
+	var (
+		logger *slog.Logger
+		err    error
+	)
+
+	if supplied != nil {
+		logger = slog.New(log.Handler(supplied.Handler()))
+	} else {
+		logger, err = config.Log.logger(os.Stderr)
+		if err != nil {
+			logger = slog.Default()
+		}
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	return logger.With("app", config.App.Name, "env", config.App.Env), err
+}
+
+func validateGlobal(chain rest.Chain) error {
+	for i, middleware := range chain {
+		if middleware == nil {
+			return fmt.Errorf("luna: global middleware at index %d is nil", i)
+		}
+	}
+
+	return nil
 }
 
 func Run(options ...Options) error {
@@ -128,7 +169,7 @@ func Main(options ...Options) {
 }
 
 func (app *App) Logger() *slog.Logger {
-	return app.logger
+	return app.kernel.Logger
 }
 
 func (app *App) Config() Config {
@@ -147,21 +188,58 @@ func (app *App) OnShutdown(hook func(context.Context) error) {
 
 func (app *App) prepare() error {
 	app.buildOnce.Do(func() {
-		if app.startErr != nil || app.builder == nil {
+		if app.startupErr != nil {
+			app.startupErr = fmt.Errorf("luna: application startup: %w", app.startupErr)
 			return
 		}
 
-		services, err := app.builder(app)
+		// Compile before building services so a route declaration error cannot
+		// leave externally acquired resources without a running server to own
+		// their shutdown.
+		handler, err := app.Router.Handler()
 		if err != nil {
-			app.startErr = fmt.Errorf("luna: build services: %w", err)
-
+			app.startupErr = err
 			return
 		}
 
-		app.Mux.SetBusiness(services)
+		if app.builder != nil {
+			services, err := app.builder(app)
+			if err != nil {
+				cleanupCtx, cancel := app.shutdownContext(context.Background())
+				cleanupErr := app.runShutdownHooks(cleanupCtx)
+				cancel()
+				app.startupErr = errors.Join(
+					fmt.Errorf("luna: build services: %w", err),
+					cleanupErr,
+				)
+				return
+			}
+			if services != nil {
+				app.kernel.Scope = func(req *rest.Request) context.Context {
+					return context.WithValue(req.Context(), servicesKey{}, services)
+				}
+			}
+		}
+
+		app.kernel.Handler = handler.Through(app.global...)
+		app.global = nil
+		app.builder = nil
 	})
 
-	return app.startErr
+	return app.startupErr
+}
+
+type servicesKey struct{}
+
+func (app *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if err := app.prepare(); err != nil {
+		app.kernel.Logger.ErrorContext(r.Context(), "application unavailable",
+			"method", r.Method, "path", r.URL.Path, "error", err)
+		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
+	app.kernel.ServeHTTP(w, r)
 }
 
 func (app *App) runShutdownHooks(ctx context.Context) error {

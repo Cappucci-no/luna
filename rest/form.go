@@ -27,7 +27,7 @@ type Form struct {
 }
 
 func (r *Request) FormValue(name string) (string, error) {
-	form, err := r.form()
+	form, err := r.form("")
 	if err != nil {
 		return "", err
 	}
@@ -35,7 +35,7 @@ func (r *Request) FormValue(name string) (string, error) {
 }
 
 func (r *Request) FormFile(name string) (multipart.File, *multipart.FileHeader, error) {
-	form, err := r.form()
+	form, err := r.form("")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -127,16 +127,20 @@ func (u *Upload) detect() {
 	})
 }
 
-func (r *Request) form() (Form, error) {
+func (r *Request) form(mediaType string) (Form, error) {
 	if r.formState.done {
 		return r.formBody, r.formState.err
 	}
+	if !r.bodyArmed {
+		return r.formBody, ErrBodyNotReady
+	}
 	r.formState.done = true
 
-	mediaType, err := r.mediaType()
-	if err != nil {
-		r.formState.err = err
-		return r.formBody, r.formState.err
+	if mediaType == "" {
+		mediaType, r.formState.err = r.mediaType()
+		if r.formState.err != nil {
+			return r.formBody, r.formState.err
+		}
 	}
 
 	switch mediaType {

@@ -111,7 +111,6 @@ func (r *Response) WriteString(s string) (int, error) {
 func (r *Response) Flush() error {
 	if !r.Committed() {
 		if r.producing {
-
 			r.commit(r.StatusCode())
 		} else if err := r.write(r.ctx); err != nil {
 			return err
@@ -254,6 +253,9 @@ func (r *Response) commit(status int) {
 	r.finalize()
 	r.validate(status)
 	r.publishMetadata()
+	if id := r.ctx.Req.ID(); id != "" && r.writer.Header().Get(RequestIDHeader) == "" {
+		r.writer.Header().Set(RequestIDHeader, id)
+	}
 
 	r.phase = phaseCommitted
 	r.writer.WriteHeader(status)

@@ -3,6 +3,7 @@ package rest
 import (
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"time"
 )
 
@@ -13,13 +14,18 @@ type Config struct {
 
 	BodyTimeout time.Duration
 
+	// RequestID propagates an incoming request ID or generates one before Scope.
+	RequestID bool
+
+	// AccessLog records completed requests at AccessLogLevel (INFO by default).
+	AccessLog      bool
+	AccessLogLevel slog.Level
+
 	Limits Limits
 
 	MultipartMemory int64
 
 	DisallowUnknownJSONFields bool
-
-	AccessLog AccessLog
 }
 
 type Limits struct {
@@ -49,7 +55,7 @@ func (l Limits) merge(o Limits) Limits {
 	return l
 }
 
-func (c Config) validate() error {
+func (c Config) Validate() error {
 	if c.Timeout < 0 || c.BodyTimeout < 0 {
 		return fmt.Errorf("rest: timeouts must not be negative")
 	}
@@ -66,14 +72,6 @@ func (c Config) validate() error {
 	return nil
 }
 
-type AccessLog struct {
-	Enabled bool
-
-	SkipPaths []string
-}
-
-type IPResolver func(remoteAddr string) string
-
 type Options struct {
 	Config     func(*Config)
 	Routes     func(*Router)
@@ -81,16 +79,17 @@ type Options struct {
 
 	Errors func(*Errors)
 
-	IPResolver IPResolver
+	Proxies []string
 
 	Files fs.FS
 
-	Renderer Renderer
+	Views Views
 }
 
 func DefaultConfig() Config {
 	return Config{
 		BodyTimeout: 60 * time.Second,
+
 		Limits: Limits{
 			Body:    8 << 20,
 			Uploads: 64 << 20,

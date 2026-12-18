@@ -41,3 +41,26 @@ func TestUserErrorsUseApplicationMapping(t *testing.T) {
 		t.Fatalf("duplicate user: %d %s", status, body)
 	}
 }
+
+func TestConcurrentUserCreation(t *testing.T) {
+	app := newApp()
+	const input = `{"name":"Ada","email":"ada@example.com","password":"Password1","birthday":"1990-01-01","terms":true}`
+	const n = 16
+	results := make(chan int, n)
+	for range n {
+		go func() {
+			req := httptest.NewRequest(http.MethodPost, "/users", strings.NewReader(input))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			app.ServeHTTP(w, req)
+			results <- w.Code
+		}()
+	}
+	counts := map[int]int{}
+	for range n {
+		counts[<-results]++
+	}
+	if counts[http.StatusCreated] != 1 || counts[http.StatusConflict] != n-1 {
+		t.Fatal(counts)
+	}
+}

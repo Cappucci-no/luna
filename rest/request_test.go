@@ -52,21 +52,27 @@ func TestRequestSetContextReplacesContext(t *testing.T) {
 	}
 }
 
-func TestClientIPUsesConfiguredResolver(t *testing.T) {
+func TestClientIPUsesTrustedProxies(t *testing.T) {
 	for _, test := range []struct {
-		name     string
-		resolver rest.IPResolver
-		want     string
+		name    string
+		proxies []string
+		remote  string
+		forward string
+		want    string
 	}{
-		{"default", nil, "198.51.100.8"},
-		{"configured", func(remote string) string { return "resolved:" + remote }, "resolved:198.51.100.8:4321"},
+		{"untrusted peer", nil, "198.51.100.8:4321", "203.0.113.9", "198.51.100.8"},
+		{"trusted peer", []string{"198.51.100.8/32"}, "198.51.100.8:4321", "203.0.113.9", "203.0.113.9"},
+		{"trusted chain", []string{"198.51.100.8/32", "203.0.113.0/24"}, "198.51.100.8:4321", "192.0.2.7, 203.0.113.9", "192.0.2.7"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			mux := newMux(rest.Options{IPResolver: test.resolver})
+			mux := newMux(rest.Options{Proxies: test.proxies})
 			mux.Get("/", func(c *rest.Context) error { return c.Text(c.Req.ClientIP()) })
 
 			request := httptest.NewRequest(http.MethodGet, "/", nil)
-			request.RemoteAddr = "198.51.100.8:4321"
+			request.RemoteAddr = test.remote
+			if test.forward != "" {
+				request.Header.Set("X-Forwarded-For", test.forward)
+			}
 			response := httptest.NewRecorder()
 			mux.ServeHTTP(response, request)
 

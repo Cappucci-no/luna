@@ -11,9 +11,13 @@ import (
 	"net/http"
 )
 
-type Renderer interface {
+// Views renders named templates through Context.Render.
+type Views interface {
 	Render(context.Context, io.Writer, string, any) error
 }
+
+// Renderer is kept as an alias for the previous template renderer name.
+type Renderer = Views
 
 func (r *Response) JSON(v any) error {
 	data, err := json.Marshal(v)
@@ -76,12 +80,12 @@ func (r *Response) Render(name string, data any) error {
 }
 
 func renderTemplate(c *Context, name string, data any) error {
-	if c.renderer == nil {
+	if c.kernel == nil || c.kernel.Views == nil {
 		return errors.New("rest: renderer is not configured")
 	}
 
 	var buf bytes.Buffer
-	if err := c.renderer.Render(c.Req.Context(), &buf, name, data); err != nil {
+	if err := c.kernel.Views.Render(c.Req.Context(), &buf, name, data); err != nil {
 		return err
 	}
 

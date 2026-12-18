@@ -1,6 +1,6 @@
 # Luna
 
-A small Go web toolkit built on `net/http`: composable routing, request binding, and a deliberately asymmetric request/response API.
+A small Go web toolkit built on `net/http`: composable routing, request binding, and a deliberately asymmetric request/response API. Its core is split into a router that compiles declarations, a kernel that owns the HTTP lifecycle, and a `Context`/`Handler` API for application code.
 
 Requires Go 1.27 or newer. The HTTP layer uses the standard library.
 
@@ -47,7 +47,7 @@ c.Req.Validate[CreateUser]()
 ```
 
 `Request` is a view over the `*http.Request`: it exposes the values a handler needs
-(`Method`, `Path`, `Param`, `Host`, `RawQuery`, `Scheme`, `RemoteAddr`, `Header`,
+(`Method`, `Path`, `Param`, `Host`, `Scheme`, `ClientIP`, `Query`, `Header`, `Cookie`,
 `Body`, `Context`) and keeps the raw request for standard-library interoperability.
 `Param` reads `PathValue`, so captured values keep `http.ServeMux` semantics. `Body()`
 returns an `io.Reader`; when `Config.Limits.Body` is positive the request sits behind
@@ -118,7 +118,7 @@ app := luna.New(luna.Options{
 The message comes from `http.StatusText`, never from `err.Error()`, so persistence
 details and other internal causes stay out of the client reply. `Map` accepts
 standard 4xx and 5xx statuses; a nil target or any other status panics while the
-application is built. `rest.Options.Errors` is the same hook when using the Mux
+application is built. `rest.Options.Errors` is the same hook when using the REST core
 directly.
 
 Register rules in priority order: the first match handles the error. When the
@@ -135,7 +135,7 @@ e.Render(user.ErrDuplicate, func(c *rest.Context, err error) error {
 })
 ```
 
-Mappings are copied into the Mux at construction. An unmatched error goes to the
+Mappings are copied into the kernel's error policy at startup. An unmatched error goes to the
 handler installed with `Default`, or to `DefaultErrorHandler` when none is set:
 
 ```go
@@ -160,33 +160,69 @@ including an unmapped application error that implements `StatusCode`, into:
 {"message":"Internal Server Error"}
 ```
 
+Mappings are not a substitute for reporting. Error rendering and error reporting
+are separate: `Errors.Handle` only chooses and writes the reply, while the kernel
+reports failures at the boundary where they occur. Each distinct failure is
+reported through `Errors.Report`, when set, and recorded in the kernel logger;
+`Ignore` is evaluated independently for every error, including panics. Access
+logging remains independent and still records every completed request.
+
+- A normal handler or middleware error whose final response is a 5xx is logged as
+  `request failed` and reported once. A mapped 4xx response is not reported as a
+  server failure.
+- If the error handler returns an error, panics, or returns nil without declaring
+  a reply, both the original error and the error-handler failure are logged under
+  `error handler failed` and passed to `Errors.Report`. Suppressing the original
+  with `Ignore` does not suppress the error-handler failure.
+- If writing the error reply fails, both the original error and the write failure
+  are logged under `error response failed`. The write failure is reported at this
+  boundary; the original error is reported there too unless it was already
+  reported for an earlier 5xx decision. A panic in `Report` or `Ignore` is logged
+  and never recursively reported.
+
+```go
+luna.New(luna.Options{
+	Errors: func(e *rest.Errors) {
+		e.Ignore = func(err error) bool { return errors.Is(err, context.Canceled) }
+		e.Report = func(ctx context.Context, err error) {
+			slog.ErrorContext(ctx, "application error", "error", err)
+		}
+	},
+})
+```
+
 An `ErrorHandler` returns `error`. Returning nil accepts the reply it declared,
-and the Mux commits that reply after the handler returns. Returning an error,
+and the kernel commits that reply after the handler returns. Returning an error,
 panicking, or returning nil without declaring a reply makes the error handler
-itself fail. While the reply is uncommitted, the Mux discards it and writes a
+itself fail. While the reply is uncommitted, the kernel discards it and writes a
 fixed `500` with `{"message":"Internal Server Error"}` through the framework
 path, bypassing custom renderers and `OnResponse` callbacks. The original error
-and the handler failure are both recorded, and the custom error handler is not
-invoked again. If the error handler already committed its reply when it fails,
-the Mux logs both errors and aborts the connection through
-`http.ErrAbortHandler`, so a second status cannot be sent.
+and the handler failure are both recorded and both passed to `Errors.Report`, and
+the custom error handler is not invoked again. If the error handler already
+committed its reply when it fails, or if writing an uncommitted error reply fails,
+the kernel records and reports the failure and aborts the connection through
+`http.ErrAbortHandler`, so a second status cannot be sent. `Ignore` affects only
+reporting: it never stops the fallback or abort path. If a fallback reply itself
+fails to write, that write error is also logged and reported before aborting.
 
 `DefaultErrorHandler` follows the same signature and returns the reply write
 error, or `ErrResponseCommitted` when the response is already committed.
-`Map`, `Render` and `Default` are the whole configuration surface: rules match in
-registration order, `Default` handles what no rule matches, and the fixed `500`
-above is the only path the framework keeps for itself, so a failing error handler
-can never recurse. Everything is configured before serving; the Mux copies the
-registration when it is built. Handler, middleware, response-write and
-error-handler panics are recovered and logged with the panic value and stack. `http.ErrAbortHandler` is forwarded to the
+`Map`, `Render`, `Default`, `Ignore` and `Report` are the configuration surface:
+rules match in registration order, `Default` handles what no rule matches, and
+the fixed `500` above is the only path the framework keeps for itself, so a
+failing error handler can never recurse. Everything is configured before serving;
+the kernel receives its error policy at startup. Handler, middleware,
+response-write and error-handler panics are recovered and logged with the panic
+value and stack. Recovery is built into the kernel, so applications do not need
+to register a recovery middleware. `http.ErrAbortHandler` is forwarded to the
 server. A business error after a response is committed is logged without
-replacing the reply; a panic or write failure after commitment aborts the
-connection so a partial reply cannot continue.
+replacing the reply and is still evaluated for `Errors.Report`; a panic or write
+failure after commitment aborts the connection so a partial reply cannot continue.
 
 ## Routing
 
 ```go
-app := luna.New() // embeds *rest.Mux
+app := luna.New() // embeds *rest.Router
 
 app.Prefix("/api").Middleware(auth).Group(func(api *rest.Router) {
 	api.Get("/users/{id}", showUser)
@@ -196,14 +232,21 @@ app.Prefix("/api").Middleware(auth).Group(func(api *rest.Router) {
 
 Patterns follow `http.ServeMux`: `/{$}` matches only the root, `/docs/` matches a subtree, `{id}` matches one segment, `{path...}` captures the remainder, and GET also matches HEAD.
 
-- `Options.Middleware` applies to every matched route; the `http.ServeMux` replies for unmatched paths and wrong methods never enter the pipeline and do not run middleware.
+- Global middleware runs in the kernel before the dispatcher matches a route. It wraps matched handlers, 404s, 405s, and the standard library's trailing-slash redirects, and may end a request early. `c.Req.Param` is readable only after a route has matched.
 - `Router.Middleware` returns an independent scope; only routes registered through it receive those middleware. Discarding the return value registers nothing.
-- `Options.Routes` registers a module's routes while the `App` is built, so a `func(*rest.Router)` composes from `luna.New` without a second wiring step.
+- `Options.Routes` registers a module's routes while `New` is called; routes may also be added directly on `app` afterwards. The route table is compiled and frozen by startup, not by `New`.
+- `Options.Middleware` is also where global middleware and trusted proxies are declared, using `luna.Middleware`.
 
 ```go
-app := luna.New(luna.Options{Routes: func(r *rest.Router) {
-	r.Prefix("/api/v1").Group(api.Register)
-}})
+app := luna.New(luna.Options{
+	Routes: func(r *rest.Router) {
+		r.Prefix("/api/v1").Group(api.Register)
+	},
+	Middleware: func(m *luna.Middleware) {
+		m.Global.Append(requestID)
+		m.Proxies = []string{"127.0.0.1", "10.0.0.0/8"}
+	},
+})
 
 app.Get("/users", func(c *rest.Context) error { return c.JSON(listUsers(c)) })
 
@@ -213,7 +256,8 @@ if err := app.Run(); err != nil {
 ```
 - `Route.Middleware` adds middleware to a single route.
 - Derived scopes share the route table and keep their own `Prefix`, `Host`, and `Name` attributes.
-- Register routes before the first request; the first request mounts the route table on the internal `http.ServeMux`, and registering afterwards panics.
+- `Run`, `Serve`, and the first direct `ServeHTTP` call compile the route table once. Registering a route afterwards panics. Invalid declarations, duplicate names, nil handlers, and invalid middleware are returned as startup errors instead of panicking in the request path when using `Run` or `Serve`.
+- Route-level `Timeout` and `Limits` apply after `ServeMux` selects the route, so global middleware cannot make a route bypass those limits by reading the body before `next`. Global middleware that reads `Body` or `Form*` before calling `next` receives `ErrBodyNotReady`; route policy arms the body first.
 
 `Router` also provides `Handle`/`HandleFunc` for standard `http.Handler` values.
 
@@ -298,13 +342,12 @@ app := luna.New(luna.Options{
 		c.Server.Host = "127.0.0.1"
 		c.Server.Port = 9090
 		c.Server.MaxConnections = 4096
-		c.Server.MaxFileUploads = 10
-		c.Server.MaxInputVars = 500
-		c.Server.BodyTimeout = 30 * time.Second
+		c.REST.Limits.Files = 10
+		c.REST.Limits.Fields = 500
+		c.REST.BodyTimeout = 30 * time.Second
 		c.Log.Format = "json"
-		c.Log.Access.Enabled = true
 	},
-	Renderer: renderer,
+	Views: renderer,
 })
 ```
 
@@ -312,6 +355,7 @@ app := luna.New(luna.Options{
 type Config struct {
 	App    AppConfig
 	Server ServerConfig
+	REST   rest.Config
 	Log    LogConfig
 }
 
@@ -320,13 +364,14 @@ type ServerConfig struct {
 	Port            int
 	ShutdownTimeout time.Duration
 	MaxConnections  int
-	MaxFileUploads  int
-	MaxInputVars    int
-	BodyTimeout     time.Duration
 }
 ```
 
-`Configure` receives `DefaultConfig()`. `App` is application metadata modules read through `App.Config()`; the framework attaches `Name` and `Env` to every log line and otherwise leaves the value to the application. `Server` states the facts only the transport can know — the socket, the connection cap, the request size and form limits — and `luna` derives the REST request policy from it once, at construction, so a limit is stated in one place and a mutation after `New` cannot reach the running app.
+`New` starts with `DefaultConfig()` or a copy of the complete `Options.Config`,
+then applies `Configure`. Server settings cover the listener, connection cap and
+shutdown. Move the former `Server.MaxFileUploads`, `Server.MaxInputVars` and
+`Server.BodyTimeout` settings to `REST.Limits.Files`, `REST.Limits.Fields` and
+`REST.BodyTimeout` respectively. The application owns the resulting configuration.
 
 Per-request policy is `rest.Config`: plain values, no functions and no runtime
 dependencies, so a caller can derive, compare, or serialize it. A standalone core
@@ -336,10 +381,12 @@ configures it directly:
 type Config struct {
 	Timeout                   time.Duration
 	BodyTimeout               time.Duration
+	RequestID                 bool
+	AccessLog                 bool
+	AccessLogLevel            slog.Level
 	Limits                    Limits
 	MultipartMemory           int64
 	DisallowUnknownJSONFields bool
-	AccessLog                 AccessLog
 }
 
 type Limits struct {
@@ -361,14 +408,32 @@ r.Get("/events", stream).Timeout(0) // no deadline: the reply streams
 
 Fields left at zero keep the configured limit. `Route.Timeout(0)` disables the deadline for that route only, which a streaming reply needs; a handler must still return once its context is done, because Go cannot interrupt one that ignores it. An expired deadline answers 503.
 
-A handler deadline is opt-in because it is not free: `context.WithTimeout` costs
-about 160 ns and four allocations per request, whether or not the handler runs
-long. `Timeout` therefore defaults to zero, and the transport's `ReadTimeout` and
-`WriteTimeout` bound a slow connection without a per-request cost. `BodyTimeout`
-defaults to 60 s and is armed only when the handler first reads the body, so a
-request that carries none pays nothing.
+The handler timeout defaults to zero. The body read timeout defaults to 60 s
+and starts on the first body read.
 
-Runtime dependencies are flat fields of `luna.Options` and of the `rest.Options` a standalone core builds: `IPResolver` maps a remote address to a client address, `Files` selects the `fs.FS` used by `File`/`Download` (otherwise the OS path is used), and `Renderer` is required before `Render`.  REST carries no logger; see Logging.
+Runtime dependencies are declared where the application is assembled. `luna.Options` accepts `Views` for `Render`, `Files` for the filesystem used by `File`/`Download` (otherwise the OS path is used), `Logger` for application logging, and `Middleware` for both `Global` middleware and `Proxies`. Trusted proxies accept IP addresses, CIDR prefixes, and `"*"`; an untrusted `X-Forwarded-For` is ignored, while a trusted peer chain is walked from right to left. A malformed proxy entry is a startup error. The standalone `rest.Kernel` exposes the same resolved components as fields (`Views`, `Files`, `Proxies`, `Logger`, `Scope`), while `rest.New` accepts the corresponding options and derives a kernel for small services.
+
+### Environment and presets
+
+Use `github.com/Cappucci-no/luna/config` to read settings at startup.
+
+```go
+env := config.ReadEnv(config.Root())
+cfg := luna.DefaultConfig()
+cfg.Server.Port = env.Int("PORT", cfg.Server.Port)
+cfg.REST.RequestID = env.Bool("REQUEST_ID", false)
+if err := env.Err(); err != nil {
+	return err
+}
+
+app := luna.New(luna.Options{Config: &cfg})
+```
+
+The Laravel Go-compatible settings moved to
+`github.com/Cappucci-no/luna/config/preset`. Use `preset.FromEnv(env)` for
+the component configuration and check `env.Err()` after reading all settings.
+Context helpers now live at `preset.WithContext` and `preset.From`.
+Applications choose which settings to pass to their services.
 
 ## Logging
 
@@ -385,7 +450,6 @@ app := luna.New(luna.Options{
 type LogConfig struct {
 	Level  slog.Level
 	Format string // "text" (zero value), "json", or "pretty"
-	Access rest.AccessLog
 }
 ```
 
@@ -399,8 +463,8 @@ type LogConfig struct {
 
 ```
 17:10:01.000 INFO  GET    /health         200  128µs
-17:10:01.002 WARN  GET    /users/42       404   92µs route=/users/{id} request_id=01JH8K3X7M
-17:10:01.010 ERROR POST   /orders         500   1.42s request_id=01JH8K3X7M
+17:10:01.002 INFO  GET    /users/42       404   92µs route=/users/{id} request_id=01JH8K3X7M
+17:10:01.010 INFO  POST   /orders         500   1.42s request_id=01JH8K3X7M
 17:10:01.011 INFO  services: started addr=:8080
 ```
 
@@ -421,35 +485,41 @@ A value that spans lines, such as a panic stack, opens a block of its own: the k
                    │ 	/runtime/debug/stack.go:26
 ```
 
-A recovered panic is logged once with its cause and stack; the reply path does not record the same panic again. An ordinary error that becomes a 5xx reply is logged once as `request failed` after the error handler resolves the status. When the `ErrorHandler` itself fails, an `error handler failed` record carries both the original `error` and `handler_error`; a panic inside it is also recorded with its stack. A failed fallback write is recorded before the connection aborts, and the access row still reports the status the client received.
+A recovered panic is logged once with its cause and stack; the reply path does not record the same panic again. An ordinary error that becomes a 5xx reply is logged once as `request failed` after the error handler resolves the status. When the `ErrorHandler` itself fails, an `error handler failed` record carries both the original `error` and `handler_error`; a panic inside it is also recorded with its stack. A failed fallback write is recorded before the connection aborts, and the access row still reports the final status.
 
-Logging belongs to the application, not to the HTTP layer. Luna writes through the standard library's `log/slog`, so a handler logs with `slog.InfoContext(c.Req.Context(), ...)` and no module carries its own logger: REST error and panic reports, the application services graph and any future database, cache or queue package all share the process logger.
+Logging belongs to the application, not to the HTTP layer. Luna writes through the standard library's `log/slog`, so a handler logs with `slog.InfoContext(c.Req.Context(), ...)` or `c.Logger()` and no module carries its own logger: REST error and panic reports, the application services graph and any future database, cache or queue package all share the process logger.
 
 `luna.Options.Logger` overrides `Config.Log` outright when supplied; the two never both apply. `Run` installs the resulting logger as `slog.Default`, `New` and `Serve` leave the process logger untouched, and `rest.New` never changes it either. An application embedded through `Serve` therefore keeps its host's logging, while `luna.Runtime.Logger` still returns the application logger for code that runs outside a request.
 
 `Run` also logs its own failures — a failed listen or an abnormal server exit — at error level before returning the error, so the application only has to choose an exit code. Note that `slog.SetDefault` routes the standard library `log` package through the same handler at info level, so `log.Fatal` would report a startup failure as an info record; use `slog.Error` or the returned error instead.
 
-### Access log
+### Access log and request ID
 
-The framework records each completed request itself, because only the REST core knows the status a request actually sent — including a status an `ErrorHandler` produced — and it also runs while a request aborts:
-
-```go
-Configure: func(c *luna.Config) {
-	c.Log.Access.Enabled = true
-	c.Log.Access.SkipPaths = []string{"/health"}
-},
-```
+Both features default to off. Enable either independently in `Configure`.
 
 ```go
-type AccessLog struct {
-	Enabled   bool
-	SkipPaths []string
-}
+c.REST.RequestID = true
+c.REST.AccessLog = true
+c.REST.AccessLogLevel = slog.LevelInfo
 ```
 
-The record is written once the reply is final, at `INFO` below 400, `WARN` for a 4xx and `ERROR` for a 5xx. It carries `method`, `path`, `status` and `duration_ms`, plus `route` when the matched pattern differs from the path, `size` when a body was sent, and every attribute the request context carries through `log.With` — so a request id added by middleware appears without the framework knowing that middleware. A request aborted before it declared a status is recorded as 500.
+Standalone kernels use the same fields on `rest.Config`. The access level
+defaults to INFO and is independent of `App.Env`. The kernel times the request
+only when the logger accepts that level. It records the final status and size
+after the response is written.
 
-Requests that `http.ServeMux` answers before reaching a route — unmatched paths, wrong methods, redirects — never enter the pipeline and are not recorded; register a route for them when they must appear.
+With request IDs disabled the kernel skips generation and header propagation.
+When enabled, the kernel establishes the ID before `Scope`. A valid incoming
+`X-Request-Id` (1–128 characters from `A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `:`)
+is preserved; an absent or unusable value is replaced with a random 32-character
+lowercase hexadecimal ID.
+
+The ID is available as `c.Req.ID()` and `rest.RequestID(ctx)`, and is written to
+the response's `X-Request-Id` header unless the handler has already set a
+non-empty value. Changing the request context with `c.Req.SetContext` or
+`Kernel.Scope` preserves the ID. Access records include the ID when present, and a logger
+assembled through `luna.New` (or wrapped with `log.Handler`) adds `request_id`
+once to every other record logged with the request's context.
 
 ### Request context
 
@@ -481,6 +551,10 @@ Context attributes always land at the top level of the record, so `slog.WithGrou
 
 ## Application services
 
+Pass dependencies directly to handler constructors where practical. Configure
+`Options.Services` to share a graph through the request context. The application
+installs no service scope when the builder is omitted.
+
 ```go
 // services.New builds the application's own graph once, at startup.
 func New(runtime luna.Runtime) (*Services, error) {
@@ -509,11 +583,11 @@ app.Get("/users/{id}", func(c *rest.Context) error {
 })
 ```
 
-`Options.Services` builds an application value on the first `Run` or `Serve` and publishes it to every request through `Context.Business`, wrapped by the typed `ServicesOf`. Nothing is stored in a package variable and nothing is rebuilt per request: a handler pays one type assertion and, when the application does not use services, nothing at all.
+`Options.Services` builds an application value once at startup — in `Run`, `Serve`, or the first direct `ServeHTTP` call — after route compilation succeeds, and publishes it to every request through the request scope read by the typed `ServicesOf`. Nothing is stored in a package variable and nothing is rebuilt per request: a handler pays one type assertion and, when the application does not use services, nothing at all.
 
 `luna.Runtime` is what a constructor may use while the graph is being built: `Logger` (the application logger), `Config` (the resolved `luna.Config`) and `OnShutdown`. Hooks run once, after the server stops and in reverse registration order, so a service that depends on another is torn down first; `Shutdown` passes its context, and `Close` supplies a fresh one bounded by `Config.ShutdownTimeout`. A failing hook never hides the others, and every failure is joined into the shutdown result.
 
-A build failure is permanent: `Run` and `Serve` return it instead of serving a half-configured application. Keep the framework's serializable settings in `rest.Config` and the application's own configuration inside its services value; the two layers stay separate.
+A build failure is permanent: `Run`, `Serve`, and direct `ServeHTTP` report it instead of serving a half-configured application. Shutdown hooks registered before a failed service build are run during cleanup, and if listening fails after services were built, their shutdown hooks are run as well. Keep the framework's serializable settings in `rest.Config` and the application's own configuration inside its services value; the two layers stay separate.
 
 ## Server lifecycle
 
@@ -537,55 +611,30 @@ return app.Run()
 
 `Run` listens on `Config.Server` (`Host` and `Port` joined for `net.Listen`), caps concurrently served connections at `MaxConnections`, and handles SIGINT/SIGTERM. `Shutdown(ctx)` performs one shared graceful drain; `Close` stops immediately by closing the server's listeners and connections without waiting for active handlers. Construction performs no I/O. A library never calls `os.Exit`, so `Run` returns its error and `Main` — the function that says it exits — is the only thing that terminates the process.
 
+`luna.New(options...)`, `luna.Run(options...)`, and `luna.Main(options...)` accept zero or one `Options`. On an `App`, `Run(addr...)` and `RunContext(ctx, addr...)` accept zero or one listen address; a non-empty single address overrides `Config.Server.Host` and `Port`. Passing more than one address returns an error. `New` builds configuration, the router, middleware, error policy, and the logger but defers route compilation and service construction; `Run`, `Serve`, and the first direct `ServeHTTP` call perform that preparation once. A startup failure is sticky: later calls return the same failure and serve 503 through direct `ServeHTTP`. `New` itself returns `*App`; invalid options are reported when startup runs.
+
+Route compilation precedes optional service construction so declarations cannot acquire service resources for a server that never started. The kernel receives the fully compiled handler with global middleware already wrapped around it, and the router and kernel do not reference each other. A `Kernel` assembled as a struct literal uses the same execution path; if `Handler` is nil it answers 404.
+
 ## Performance
 
-The numbers below come from the harness kept under `.tmp/bench2` (not shipped): a
-fresh server process per cell, `GOMAXPROCS=4`, loopback HTTP/1.1 keep-alive,
-400 ms warm-up, 1.5 s measured, five rounds, medians reported, every response
-validated. 225 cells, 30.9 M requests, 0 errors. Treat them as ratios within one
-run — the same configuration moved ±20% between runs on a loaded machine — not as
-absolute capacity.
+Each pooled context owns its ServeMux probe. To measure dispatch, middleware,
+binding, streaming and error paths with and without request IDs, run
 
-Median requests per second. `Luna` is a full `luna.New(...).Run()` and `REST core` a
-standalone `rest.New()` on `http.Server`, both serving the same three routes as the
-baselines with the shipped defaults (no handler deadline, access log off):
+```sh
+go test ./rest -run '^$' -bench '^BenchmarkCore' -benchmem -count 5
+```
 
-| scenario | concurrency | net/http ServeMux | REST core | Luna | Fiber v3 | Gin |
-|---|---|---|---|---|---|---|
-| static text | 1 | 38 186 | 37 735 | 38 665 | 45 701 | 37 802 |
-| static text | 32 | 120 165 | 119 068 | 119 779 | 119 493 | 119 053 |
-| static text | 128 | 116 696 | 117 760 | 117 346 | 117 371 | 117 347 |
-| path param | 1 | 38 059 | 37 837 | 38 662 | 45 089 | 38 203 |
-| path param | 32 | 120 717 | 119 275 | 120 233 | 120 151 | 119 805 |
-| path param | 128 | 117 882 | 117 687 | 117 773 | 117 566 | 117 693 |
-| JSON reply | 1 | 38 053 | 36 800 | 37 463 | 43 499 | 36 905 |
-| JSON reply | 32 | 118 976 | 119 343 | 118 487 | 117 407 | 118 809 |
-| JSON reply | 128 | 117 178 | 117 005 | 116 955 | 118 530 | 117 066 |
+The shipped in-process benchmarks compare REST core requests with the equivalent
+bare `http.ServeMux` handler for static text, path parameters, and JSON, including
+allocation counts:
 
-Reading: over a real loopback HTTP cycle Luna sits within ±2% of a bare `ServeMux`
-and of Gin at every concurrency — the framework's own per-request cost is a small
-fraction of one request's syscalls. Fiber, which speaks HTTP directly through
-fasthttp, is 14–18% faster at concurrency 1 and loses that advantage once the
-connection path saturates. Concurrency 128 cells converge on ~117 k for every
-implementation because the load generator on the same ten-core box becomes the
-limit, so those cells only show that nothing collapses under saturation.
+```sh
+go test ./rest -run '^$' -bench 'Benchmark(StaticText|ServeMuxStatic|ParamText|ServeMuxParamText|ParamJSON|ServeMuxParamJSON)$' -benchmem
+```
 
-Per request the difference is visible, measured with `go test -bench` on one static
-text reply over `httptest`:
-
-| configuration | ns/op | allocations |
-|---|---|---|
-| bare `http.ServeMux` handler | 74 | 1 (48 B) |
-| REST core, shipped defaults | 162 | 1 (52 B) |
-| REST core, `BodyTimeout` armed, body never read | 167 | 1 (52 B) |
-| REST core, `Timeout: 30s` | 361 | 6 (648 B) |
-| REST core, access log on | 1 196 | 2 (370 B) |
-
-The framework's own cost is therefore about 88 ns beyond `ServeMux`, with one
-allocation: route match, the pooled `rest.Context`, header writing and the reply
-phase machine. Two settings add a fixed per-request price — a handler deadline
-(~200 ns, five allocations) and the access log (~1 µs, the record's encoding and
-write) — so both are off unless asked for.
+Use repeated `-count` runs and isolate the machine before treating a result as a
+ratio. The benchmarks cover probe and `Context` reuse on a single goroutine; run
+the race detector and concurrent request tests for safety under parallel load.
 
 ## Transport
 
@@ -603,10 +652,14 @@ rest ──▶ net/http            (zero third-party dependencies)
   └────▶ log (stdlib only)
 ```
 
-`Mux` implements `http.Handler`. The first request mounts every registered route on an
-internal `http.ServeMux` and turns each `rest.Pattern` into its pattern string, so
-routing, method selection, trailing-slash redirects, and `{name}` / `{name...}` path
-values keep the standard library's semantics instead of a parallel implementation.
+`Kernel` implements `http.Handler`. A `Router` compiles every registered route into
+a private `http.ServeMux` and returns a `Handler` backed by an internal dispatcher;
+the kernel receives that compiled handler at startup. Each `rest.Pattern` becomes
+the corresponding ServeMux pattern, so routing, method selection, trailing-slash
+redirects, and `{name}` / `{name...}` path values keep the standard library's
+semantics instead of a parallel implementation. The dispatcher preserves `Allow`
+for 405 replies and `Location` plus status for redirects, translates misses into
+Luna errors, and applies route middleware, limits, and timeouts after a match.
 `Request` is a view over `*http.Request` and `Response` a phase machine over
 `http.ResponseWriter`, so no adapter layer sits between the core and the transport.
 
@@ -624,21 +677,30 @@ GOWORK=off go test ./...
 
 `examples/hello` runs the whole application.
 
-A library host that owns its own server can use the core alone:
+A library host that owns its own server can use the router and kernel directly:
 
 ```go
-mux := rest.New()
-mux.Get("/health", health)
+router := rest.NewRouter()
+router.Get("/health", health)
 
-return http.ListenAndServe(":8080", mux)
+handler, err := router.Handler()
+if err != nil {
+	return err
+}
+
+kernel := &rest.Kernel{Handler: handler}
+
+return http.ListenAndServe(":8080", kernel)
 ```
 
-`rest.New` accepts zero or one `Options`; a second is a programming error and panics.
-`Mux.SetPrepare(func() error)` installs a startup hook that runs once, before the first
-request routes; `luna` uses it to build the business container, so a host that serves
-the Mux directly performs the same startup as one that calls `Run`.
-`Options.Routes` registers the module's routes while the Mux is built, the same field
-`luna.Options` passes through, so a `func(*rest.Router)` composes in both cases.
+`Router.Handler` validates declarations, duplicate names, handlers, and middleware,
+then compiles and freezes the table; registering or recompiling after that is a
+programming error. For small services, `rest.New(options...)` accepts zero or one
+`Options` and builds this same router-plus-kernel pipeline with sensible defaults.
+A second `Options` argument or invalid configuration panics at construction.
+`rest.Options.Routes` registers module routes while the kernel is built, and
+`rest.Kernel` exposes `Config`, `Errors`, `Logger`, `Proxies`, `Views`, `Files`, and
+`Scope` as fields for hosts that assemble the components themselves.
 
 ## Transport capabilities
 
@@ -659,7 +721,7 @@ Native handlers and file serving receive `Response.HTTPWriter()`, a constrained
 `http.ResponseWriter` that shares the pending header map and routes status, body, and
 flush operations through `Response`. The standard library therefore owns the protocol
 details — ranges, conditional requests, HEAD handling — while `Response` keeps
-ownership of the phase, status, and size that the access log reports.
+ownership of the phase, status, and size that the kernel's access log reports.
 
 ## Check
 

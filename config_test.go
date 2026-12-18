@@ -89,8 +89,8 @@ func TestRequestAttributesReachFrameworkLog(t *testing.T) {
 
 	options := applicationOptions()
 	options.Logger = logger
-	options.Middleware = func(chain *rest.Chain) {
-		chain.Append(func(c *rest.Context, next rest.Handler) error {
+	options.Middleware = func(m *Middleware) {
+		m.Global.Append(func(c *rest.Context, next rest.Handler) error {
 			c.Req.SetContext(log.With(c.Req.Context(), "tenant", "acme"))
 
 			return next(c)
@@ -139,13 +139,13 @@ func TestDefaultConfigPinsApplicationSettings(t *testing.T) {
 	if config.Server.Port != 8080 || config.Server.MaxConnections != 8192 {
 		t.Fatalf("server socket: %+v", config.Server)
 	}
-	if config.Server.MaxFileUploads != 20 || config.Server.MaxInputVars != 1000 {
+	if config.REST.Limits.Files != 20 || config.REST.Limits.Fields != 1000 {
 		t.Fatalf("server form limits: %+v", config.Server)
 	}
-	if config.Server.BodyTimeout != 60*time.Second || config.Server.ShutdownTimeout != 10*time.Second {
+	if config.REST.BodyTimeout != 60*time.Second || config.Server.ShutdownTimeout != 10*time.Second {
 		t.Fatalf("server timeouts: %+v", config.Server)
 	}
-	if config.Log.Level != slog.LevelInfo || config.Log.Format != "text" || config.Log.Access.Enabled {
+	if config.Log.Level != slog.LevelInfo || config.Log.Format != "text" {
 		t.Fatalf("logging: %+v", config.Log)
 	}
 }
@@ -182,9 +182,7 @@ func TestServerConfigValidate(t *testing.T) {
 		{"port above range", func(c *ServerConfig) { c.Port = 70000 }},
 		{"negative port", func(c *ServerConfig) { c.Port = -1 }},
 		{"negative shutdown timeout", func(c *ServerConfig) { c.ShutdownTimeout = -time.Second }},
-		{"negative body timeout", func(c *ServerConfig) { c.BodyTimeout = -time.Second }},
 		{"negative connections", func(c *ServerConfig) { c.MaxConnections = -1 }},
-		{"limits below no limit", func(c *ServerConfig) { c.MaxInputVars = int(rest.NoLimit) - 1 }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			config := DefaultConfig().Server
@@ -197,28 +195,82 @@ func TestServerConfigValidate(t *testing.T) {
 	}
 }
 
-func TestRestConfigDerivesServerSettings(t *testing.T) {
+func TestAppUsesRESTSettings(t *testing.T) {
 	config := DefaultConfig()
-	config.Server.MaxInputVars = 7
-	config.Server.MaxFileUploads = 3
-	config.Server.BodyTimeout = 5 * time.Second
-	config.Log.Access = rest.AccessLog{Enabled: true, SkipPaths: []string{"/health"}}
+	config.REST.Limits.Fields = 7
+	config.REST.Limits.Files = 3
+	config.REST.BodyTimeout = 5 * time.Second
+	config.App.Env = "local"
 
-	request := config.restConfig()
+	app := New(Options{Config: &config})
+	request := app.kernel.Config
 	if request.Limits.Fields != 7 || request.Limits.Files != 3 {
 		t.Fatalf("limits = %+v", request.Limits)
 	}
 	if request.BodyTimeout != 5*time.Second {
 		t.Fatalf("BodyTimeout = %v", request.BodyTimeout)
 	}
-	if !request.AccessLog.Enabled || request.AccessLog.SkipPaths[0] != "/health" {
-		t.Fatalf("access log = %+v", request.AccessLog)
-	}
-
 	defaults := rest.DefaultConfig()
 	if request.Timeout != defaults.Timeout || request.Limits.Body != defaults.Limits.Body ||
 		request.MultipartMemory != defaults.MultipartMemory {
 		t.Fatal("REST defaults were replaced instead of derived")
+	}
+}
+
+func TestAccessLogIncludesRequestContextAttributes(t *testing.T) {
+	var out bytes.Buffer
+
+	options := applicationOptions()
+	options.Configure = func(c *Config) {
+		c.App.Name = "orders"
+		c.App.Env = "local"
+		c.REST.RequestID = true
+		c.REST.AccessLog = true
+	}
+	options.Logger = slog.New(slog.NewJSONHandler(&out, nil))
+	options.Middleware = func(m *Middleware) {
+		m.Global.Append(func(c *rest.Context, next rest.Handler) error {
+			c.Req.SetContext(log.With(c.Req.Context(), "tenant", "acme"))
+			return next(c)
+		})
+	}
+
+	app := New(options)
+	logger := app.Logger()
+	app.Get("/orders/{id}", func(c *rest.Context) error {
+		logger.InfoContext(c.Req.Context(), "order loaded", "order", c.Req.Param("id"))
+		return c.Status(http.StatusCreated).JSON(map[string]string{"id": c.Req.Param("id")})
+	})
+
+	request := httptest.NewRequest(http.MethodGet, "/orders/42", nil)
+	request.Header.Set(rest.RequestIDHeader, "req-7")
+	response := serve(t, app, request)
+	if response.Code != http.StatusCreated || response.Body.String() != `{"id":"42"}` {
+		t.Fatalf("response: %d %q", response.Code, response.Body.String())
+	}
+	if got := response.Header().Get(rest.RequestIDHeader); got != "req-7" {
+		t.Fatalf("response request ID = %q", got)
+	}
+
+	logged := out.String()
+	for _, want := range []string{
+		`"msg":"request completed"`,
+		`"msg":"order loaded"`,
+		`"level":"INFO"`,
+		`"method":"GET"`,
+		`"path":"/orders/42"`,
+		`"status":201`,
+		`"route":"/orders/{id}"`,
+		`"tenant":"acme"`,
+		`"request_id":"req-7"`,
+		`"app":"orders"`,
+	} {
+		if !strings.Contains(logged, want) {
+			t.Errorf("logged %q, want it to contain %q", logged, want)
+		}
+	}
+	if got := strings.Count(logged, `"request_id":"req-7"`); got != 2 {
+		t.Errorf("request_id appears %d times, want 2; logged %q", got, logged)
 	}
 }
 

@@ -3,7 +3,6 @@ package main
 import (
 	"log"
 	"net/http"
-	"strconv"
 
 	"github.com/Cappucci-no/luna"
 	"github.com/Cappucci-no/luna/examples/hello/routes"
@@ -36,28 +35,34 @@ func (f *createUser) Rules() validation.Rules {
 }
 
 func main() {
-	if err := newApp().Run(); err != nil {
+	if err := newApp().Run(":8888"); err != nil {
 		log.Fatal(err)
 	}
 }
 
 func newApp() *luna.App {
 	app := luna.New(luna.Options{
+		Configure: func(c *luna.Config) {
+			c.Log.Format = "pretty"
+			c.App.Env = "local"
+			c.REST.RequestID = true
+			c.REST.AccessLog = true
+		},
 		Errors: func(errors *rest.Errors) {
 			errors.Map(user.ErrNotFound, http.StatusNotFound)
 			errors.Map(user.ErrDuplicate, http.StatusConflict)
 		},
 	})
-	users := map[string]user.User{}
+	var users user.Store
 
 	app.Get("/health", func(c *rest.Context) error {
 		return c.Text("ok")
 	})
 
 	app.Get("/users/{id}", func(c *rest.Context) error {
-		found, ok := users[c.Req.Param("id")]
-		if !ok {
-			return user.ErrNotFound
+		found, err := users.Find(c.Req.Param("id"))
+		if err != nil {
+			return err
 		}
 		return c.JSON(found)
 	})
@@ -67,13 +72,11 @@ func newApp() *luna.App {
 		if err != nil {
 			return err
 		}
-		for _, existing := range users {
-			if existing.Email == input.Email {
-				return user.ErrDuplicate
-			}
+		created, err := users.Create(input.Name, input.Email)
+		if err != nil {
+			return err
 		}
-		created := user.User{ID: strconv.Itoa(len(users) + 1), Name: input.Name, Email: input.Email}
-		users[created.ID] = created
+
 		return c.Status(http.StatusCreated).Header("X-Created", "true").JSON(created)
 	})
 

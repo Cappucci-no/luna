@@ -21,41 +21,6 @@ func TestContextRouteReportsPattern(t *testing.T) {
 	}
 }
 
-type businessServices struct{ Name string }
-
-func TestSetBusinessReachesHandler(t *testing.T) {
-	mux := newMux()
-	mux.SetBusiness(&businessServices{Name: "luna"})
-	mux.Get("/", func(c *rest.Context) error {
-		services, ok := c.Business().(*businessServices)
-		if !ok {
-			return errors.New("business value missing")
-		}
-
-		return c.Text(services.Name)
-	})
-
-	response := serve(serveStandard(t, mux), "GET", "/", "", "")
-	if response.Code != http.StatusOK || response.Body.String() != "luna" {
-		t.Fatalf("response: %d %q", response.Code, response.Body.String())
-	}
-}
-
-func TestBusinessDefaultsToNil(t *testing.T) {
-	mux := newMux()
-	mux.Get("/", func(c *rest.Context) error {
-		if c.Business() != nil {
-			return errors.New("unexpected business value")
-		}
-
-		return c.NoContent()
-	})
-
-	if response := serve(serveStandard(t, mux), "GET", "/", "", ""); response.Code != http.StatusNoContent {
-		t.Fatalf("status = %d, want %d", response.Code, http.StatusNoContent)
-	}
-}
-
 func TestContextFilesReadsConfiguredFS(t *testing.T) {
 	mux := newMux(rest.Options{
 		Files: fstest.MapFS{"greeting.txt": &fstest.MapFile{Data: []byte("hello from fs")}},
