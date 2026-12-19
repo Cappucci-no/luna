@@ -29,10 +29,7 @@ func stored(ctx context.Context) set {
 }
 
 func With(ctx context.Context, args ...any) context.Context {
-	return withLogged(ctx, slog.Group("", args...).Value.Group()...)
-}
-
-func withLogged(ctx context.Context, attrs ...slog.Attr) context.Context {
+	attrs := slog.Group("", args...).Value.Group()
 	s := stored(ctx)
 	s.logged = merge(s.logged, attrs)
 
@@ -138,34 +135,44 @@ func (h handler) Handle(ctx context.Context, record slog.Record) error {
 	attrs := stored(ctx).logged
 	id := requestid.From(ctx)
 	if id != "" {
-		attrs = slices.DeleteFunc(slices.Clone(attrs), func(attr slog.Attr) bool {
-			return attr.Key == "request_id"
-		})
-		if len(h.grouped) != 0 || !recordHasAttr(record, "request_id") {
-			attrs = append([]slog.Attr{slog.String("request_id", id)}, attrs...)
+		for i, attr := range attrs {
+			if attr.Key == "request_id" {
+				attrs = slices.Delete(slices.Clone(attrs), i, i+1)
+				break
+			}
+		}
+		if len(h.grouped) == 0 && recordHasAttr(record, "request_id") {
+			id = ""
 		}
 	}
 
-	switch {
-	case len(attrs) == 0:
+	if len(attrs) == 0 && id == "" {
 		return h.Handler.Handle(ctx, record)
-	case len(h.grouped) == 0:
+	}
+
+	if len(h.grouped) == 0 {
 		record = record.Clone()
+		if id != "" {
+			record.AddAttrs(slog.String("request_id", id))
+		}
 		record.AddAttrs(attrs...)
 
 		return h.Handler.Handle(ctx, record)
 	}
 
-	inner := h.ungrouped.WithAttrs(attrs)
+	// WithAttrs owns its slice. Keep the context immutable across log calls.
+	fields := make([]slog.Attr, 0, len(attrs)+1)
+	if id != "" {
+		fields = append(fields, slog.String("request_id", id))
+	}
+	fields = append(fields, attrs...)
+
+	inner := h.ungrouped.WithAttrs(fields)
 	for _, apply := range h.grouped {
 		inner = apply(inner)
 	}
 
 	return inner.Handle(ctx, record)
-}
-
-func (h handler) Enabled(ctx context.Context, level slog.Level) bool {
-	return h.Handler.Enabled(ctx, level)
 }
 
 func (h handler) WithAttrs(attrs []slog.Attr) slog.Handler {
@@ -176,7 +183,7 @@ func (h handler) WithAttrs(attrs []slog.Attr) slog.Handler {
 		return h
 	}
 
-	return h.with(func(inner slog.Handler) slog.Handler { return inner.WithAttrs(attrs) })
+	return h.with(func(inner slog.Handler) slog.Handler { return inner.WithAttrs(slices.Clone(attrs)) })
 }
 
 func (h handler) WithGroup(name string) slog.Handler {
@@ -188,10 +195,6 @@ func (h handler) WithGroup(name string) slog.Handler {
 }
 
 func recordHasAttr(record slog.Record, key string) bool {
-	if record.NumAttrs() == 0 {
-		return false
-	}
-
 	found := false
 	record.Attrs(func(attr slog.Attr) bool {
 		if attr.Key == key {

@@ -128,10 +128,9 @@ func Validate[S any](ctx context.Context, target *S, fields ...FieldRules) (Erro
 }
 
 type run struct {
-	rules  Rules
-	data   map[string]any
-	usesIn bool
-	lookup func(path string) (any, bool)
+	rules   Rules
+	partial bool
+	lookup  func(path string) (any, bool)
 }
 
 func newRun(rules Rules, in Input) (*run, error) {
@@ -140,7 +139,7 @@ func newRun(rules Rules, in Input) (*run, error) {
 	}
 	r := &run{rules: rules}
 	if in.Data != nil {
-		r.data, r.usesIn = in.Data, true
+		r.partial = true
 		r.lookup = func(path string) (any, bool) { return lookupPath(in.Data, path) }
 	} else {
 		target, err := structValue(in.Target)
@@ -149,7 +148,7 @@ func newRun(rules Rules, in Input) (*run, error) {
 		}
 		r.lookup = func(path string) (any, bool) { return lookupStruct(target, path) }
 	}
-	if !r.rules.set {
+	if r.rules.fields == nil {
 		if provider, ok := in.Target.(interface{ Rules() Rules }); ok {
 			r.rules = provider.Rules()
 		}
@@ -162,7 +161,7 @@ func (r *run) check(ctx context.Context) (Errors, error) {
 	for _, spec := range r.rules.fields {
 		for _, target := range r.expand(spec.pattern) {
 			field := r.field(target)
-			messages, err := r.checkField(ctx, field, spec.rules)
+			messages, err := r.checkField(ctx, field, spec)
 			if err != nil {
 				return nil, err
 			}
@@ -179,23 +178,16 @@ func (r *run) check(ctx context.Context) (Errors, error) {
 	return failed, nil
 }
 
-func (r *run) checkField(ctx context.Context, field Field, rules []Rule) ([]string, error) {
-	bail := slices.ContainsFunc(rules, func(rule Rule) bool {
-		b, ok := rule.(interface{ Bail() bool })
-		return ok && b.Bail()
-	})
+func (r *run) checkField(ctx context.Context, field Field, spec fieldRuleSpec) ([]string, error) {
 	var messages []string
-	for _, rule := range rules {
-		if b, ok := rule.(interface{ Bail() bool }); ok && b.Bail() {
-			continue
-		}
+	for _, rule := range spec.rules {
 		implicit, isImplicit := rule.(interface{ Implicit() bool })
 		implicitOn := isImplicit && implicit.Implicit()
 		if implicitOn {
-			if !field.Present && r.usesIn {
+			if !field.Present && r.partial {
 				continue
 			}
-		} else if isBlank(field.Value) {
+		} else if !field.Present {
 			continue
 		}
 		err := rule.Validate(ctx, field)
@@ -209,7 +201,7 @@ func (r *run) checkField(ctx context.Context, field Field, rules []Rule) ([]stri
 		for _, failure := range failures {
 			messages = append(messages, r.message(field, failure))
 		}
-		if bail || implicitOn {
+		if spec.bail || implicitOn {
 			break
 		}
 	}
@@ -270,16 +262,21 @@ func (r *run) expandInto(segments, prefix []string, label string, out *[]fieldTa
 	if !ok {
 		return
 	}
-	for i := 0; i < count; i++ {
-		sub := append(slices.Clip(prefix), strconv.Itoa(i))
-		if len(rest) == 0 {
-			lbl := label
-			if _, l := r.rules.typeOf(strings.Join(append(slices.Clip(prefix), "*"), ".")); l != "" {
-				lbl = l
-			}
-			*out = append(*out, fieldTarget{path: strings.Join(sub, "."), typ: elemType, label: lbl, index: i})
-			continue
+	if len(rest) == 0 {
+		base := strings.Join(prefix, ".")
+		if _, name := r.rules.typeOf(joinPath(base, "*")); name != "" {
+			label = name
 		}
+		for i := range count {
+			path := joinPath(base, strconv.Itoa(i))
+			*out = append(*out, fieldTarget{path: path, typ: elemType, label: label, index: i})
+		}
+
+		return
+	}
+
+	for i := range count {
+		sub := append(slices.Clip(prefix), strconv.Itoa(i))
 		r.expandInto(rest, sub, label, out)
 	}
 }

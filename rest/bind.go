@@ -46,7 +46,7 @@ func (r *Request) BindXML[T any]() (T, error) {
 	return v, err
 }
 
-// BindForm binds form values and uploaded files.
+// BindForm binds the form values and uploaded files.
 //
 //	form, err := c.Req.BindForm[Form]()
 func (r *Request) BindForm[T any]() (T, error) {
@@ -189,23 +189,6 @@ func (r *Request) BindFormInto(v any) error {
 	return r.bindForm(v, "")
 }
 
-// bindForm reuses the media type already parsed by BindInto.
-func (r *Request) bindForm(v any, mediaType string) error {
-	form, err := r.form(mediaType)
-	if err != nil {
-		return err
-	}
-
-	if err := bindFields(v, "form", func(key string) []string {
-		return form.Values[key]
-	}); err != nil {
-		return err
-	}
-
-	bindUploads(v, form.Files)
-	return nil
-}
-
 // BindPathInto binds the path parameters into v.
 //
 //	var params Params
@@ -277,11 +260,28 @@ func (r *Request) ValidateInto(v any) error {
 	return nil
 }
 
+// bindForm reuses the media type already parsed by BindInto.
+func (r *Request) bindForm(v any, mediaType string) error {
+	form, err := r.form(mediaType)
+	if err != nil {
+		return err
+	}
+
+	if err := bindFields(v, "form", func(key string) []string {
+		return form.Values[key]
+	}); err != nil {
+		return err
+	}
+
+	bindUploads(v, form.Files)
+	return nil
+}
+
 // mediaType returns the parsed Content-Type of the request.
 func (r *Request) mediaType() (string, error) {
 	typ, _, err := mime.ParseMediaType(r.raw.Header.Get("Content-Type"))
 	if err != nil {
-		return "", &httpError{code: http.StatusUnsupportedMediaType, err: err}
+		return "", Error{Status: http.StatusUnsupportedMediaType, Err: err}
 	}
 	return typ, nil
 }
@@ -377,4 +377,21 @@ func bindValue(rv reflect.Value, values []string) error {
 	}
 
 	return nil
+}
+
+// bindError marks malformed input while preserving decoder and transport failures.
+func bindError(err error) error {
+	if _, ok := errors.AsType[*json.InvalidUnmarshalError](err); ok {
+		return err
+	}
+	if _, ok := errors.AsType[*xml.UnsupportedTypeError](err); ok {
+		return err
+	}
+
+	code := requestStatus(err, http.StatusBadRequest)
+	if code == http.StatusInternalServerError {
+		return err
+	}
+
+	return Error{Status: code, Err: err}
 }

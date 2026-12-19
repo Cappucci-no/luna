@@ -53,7 +53,7 @@ func (p *probe) Write(body []byte) (int, error) {
 // them with a private ServeMux, and returns the dispatcher entry point.
 func (t *table) compile() (Handler, error) {
 	var problems []error
-	names := make(map[string]*Route, len(t.routes))
+	names := make(map[string]*Route)
 	for _, route := range t.routes {
 		if route.name == "" {
 			continue
@@ -61,7 +61,7 @@ func (t *table) compile() (Handler, error) {
 		if previous, exists := names[route.name]; exists {
 			problems = append(problems, fmt.Errorf(
 				"duplicate route name %q on %s and %s",
-				route.name, previous.pattern.String(), route.pattern.String(),
+				route.name, previous.pattern(), route.pattern(),
 			))
 			continue
 		}
@@ -71,21 +71,21 @@ func (t *table) compile() (Handler, error) {
 	d := &dispatcher{mux: http.NewServeMux()}
 	for _, route := range t.routes {
 		if route.handler == nil {
-			problems = append(problems, fmt.Errorf("route %s has no handler", route.pattern.String()))
+			problems = append(problems, fmt.Errorf("route %s has no handler", route.pattern()))
 			continue
 		}
 		if route.timeout != nil && *route.timeout < 0 {
-			problems = append(problems, fmt.Errorf("route %s has a negative timeout", route.pattern.String()))
+			problems = append(problems, fmt.Errorf("route %s has a negative timeout", route.pattern()))
 			continue
 		}
 		if err := validateChain(route.chain); err != nil {
-			problems = append(problems, fmt.Errorf("route %s middleware: %w", route.pattern.String(), err))
+			problems = append(problems, fmt.Errorf("route %s middleware: %w", route.pattern(), err))
 			continue
 		}
 
 		handler := route.handler.Through(route.chain...)
 		entry := &match{route: route, handler: handler}
-		if err := registerRoute(d.mux, route.pattern.String(), entry); err != nil {
+		if err := registerRoute(d.mux, route.pattern(), entry); err != nil {
 			problems = append(problems, err)
 		}
 	}
@@ -94,9 +94,8 @@ func (t *table) compile() (Handler, error) {
 		return nil, fmt.Errorf("rest: route compilation failed: %w", errors.Join(problems...))
 	}
 
-	t.names = names
+	t.routes = nil
 	t.handler = d.dispatch
-	t.sealed = true
 
 	return t.handler, nil
 }
@@ -169,7 +168,7 @@ func (d *dispatcher) dispatch(c *Context) error {
 	}
 
 	if status >= http.StatusBadRequest && status <= 599 {
-		return &httpError{code: status}
+		return Error{Status: status}
 	}
 
 	return errNotFound

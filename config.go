@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"os"
 	"strconv"
 	"time"
 
@@ -62,6 +63,9 @@ type LogConfig struct {
 	Format string
 }
 
+// DefaultConfig returns independent settings for a new application.
+//
+//	cfg := luna.DefaultConfig()
 func DefaultConfig() Config {
 	return Config{
 		App: AppConfig{
@@ -81,17 +85,38 @@ func DefaultConfig() Config {
 	}
 }
 
-func (logConfig LogConfig) logger(out io.Writer) (*slog.Logger, error) {
-	options := &slog.HandlerOptions{Level: logConfig.Level}
+func buildLogger(config Config, supplied *slog.Logger) (*slog.Logger, error) {
+	var (
+		logger *slog.Logger
+		err    error
+	)
 
-	switch logConfig.Format {
-	case "", "text":
-		return slog.New(log.Handler(slog.NewTextHandler(out, options))), nil
-	case "json":
-		return slog.New(log.Handler(slog.NewJSONHandler(out, options))), nil
-	case "pretty":
-		return slog.New(log.Handler(log.Pretty(out, options))), nil
-	default:
-		return nil, fmt.Errorf("luna: unsupported log format %q", logConfig.Format)
+	if supplied != nil {
+		logger = slog.New(log.Handler(supplied.Handler()))
+	} else {
+		logger, err = config.Log.logger(os.Stderr)
+		if err != nil {
+			logger = slog.Default()
+		}
 	}
+
+	return logger.With("app", config.App.Name, "env", config.App.Env), err
+}
+
+func (c LogConfig) logger(out io.Writer) (*slog.Logger, error) {
+	options := &slog.HandlerOptions{Level: c.Level}
+	var handler slog.Handler
+
+	switch c.Format {
+	case "", "text":
+		handler = slog.NewTextHandler(out, options)
+	case "json":
+		handler = slog.NewJSONHandler(out, options)
+	case "pretty":
+		handler = log.Pretty(out, options)
+	default:
+		return nil, fmt.Errorf("luna: unsupported log format %q", c.Format)
+	}
+
+	return slog.New(log.Handler(handler)), nil
 }

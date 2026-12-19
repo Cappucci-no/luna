@@ -2,6 +2,7 @@ package luna
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 
 	"github.com/Cappucci-no/luna/rest"
@@ -31,6 +32,31 @@ func BuildServices[T any](build func(Runtime) (T, error)) ServicesBuilder {
 
 		return services, nil
 	}
+}
+
+type servicesKey struct{}
+
+// buildServices runs after route compilation and before the first request.
+// A builder that wires dependencies directly leaves the request scope empty.
+func (app *App) buildServices() error {
+	build := app.builder
+	app.builder = nil
+	if build == nil {
+		return nil
+	}
+
+	services, err := build(app)
+	if err != nil {
+		return fmt.Errorf("luna: build services: %w", err)
+	}
+
+	if services != nil {
+		app.kernel.Scope = func(req *rest.Request) context.Context {
+			return context.WithValue(req.Context(), servicesKey{}, services)
+		}
+	}
+
+	return nil
 }
 
 // ServicesOf returns the application services if they have type T.

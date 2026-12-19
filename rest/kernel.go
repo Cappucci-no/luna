@@ -11,6 +11,8 @@ import (
 	"time"
 )
 
+var errNoErrorReply = errors.New("rest: error handler declared no reply")
+
 var ErrInvalidBodyLimit = errors.New("rest: invalid request body limit")
 
 // Kernel is Luna's HTTP core. It owns request acquisition, panic recovery,
@@ -70,10 +72,15 @@ func New(options ...Options) *Kernel {
 		panic(err)
 	}
 
+	var policy Errors
+	if opts.Errors != nil {
+		opts.Errors(&policy)
+	}
+
 	return &Kernel{
 		Config:  &config,
 		Handler: handler.Through(middleware...),
-		Errors:  *newErrors(opts.Errors),
+		Errors:  policy,
 		Proxies: proxies,
 		Views:   opts.Views,
 		Files:   opts.Files,
@@ -102,10 +109,11 @@ func (k *Kernel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		handler = func(*Context) error { return errNotFound }
 	}
 
-	c := k.acquire(r, w)
+	config := k.config()
+	c := k.acquire(r, w, config)
 	defer c.release()
 
-	if config := k.config(); config.AccessLog {
+	if config.AccessLog {
 		logger := k.logger()
 		if logger.Enabled(r.Context(), config.AccessLogLevel) {
 			defer k.record(c, time.Now(), config.AccessLogLevel, logger)
@@ -121,16 +129,17 @@ func (k *Kernel) record(c *Context, start time.Time, level slog.Level, logger *s
 	if !c.Committed() {
 		status = http.StatusInternalServerError
 	}
-	attrs := []slog.Attr{
+	var storage [7]slog.Attr
+	attrs := append(storage[:0],
 		slog.String("method", c.Req.Method()),
 		slog.String("path", path),
 		slog.Int("status", status),
 		slog.Float64("duration_ms", float64(time.Since(start).Microseconds())/1000),
-	}
+	)
 	if id := c.Req.ID(); id != "" {
 		attrs = append(attrs, slog.String("request_id", id))
 	}
-	if route := c.Route(); route != "" && route != c.Req.Path() {
+	if route := c.Route(); route != "" && route != path {
 		attrs = append(attrs, slog.String("route", route))
 	}
 	if size := c.Size(); size > 0 {
@@ -190,8 +199,6 @@ func (k *Kernel) fail(c *Context, err error) {
 		k.report(c, err)
 		return
 	}
-
-	c.Response.reset()
 
 	handlerErr := k.run(c, "error handler panic", func() error {
 		return k.Errors.Handle(c, err)

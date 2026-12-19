@@ -30,7 +30,7 @@ import (
 // unset.
 type Env struct {
 	vars   map[string]string
-	dotenv map[string]string
+	dotenv map[string]string // Immutable file values shared by overlays.
 
 	problems []error
 	reported map[string]bool
@@ -99,7 +99,7 @@ func (e *Env) With(vars map[string]string) *Env {
 
 	return &Env{
 		vars:     merged,
-		dotenv:   maps.Clone(e.dotenv),
+		dotenv:   e.dotenv,
 		problems: slices.Clone(e.problems),
 		reported: maps.Clone(e.reported),
 	}

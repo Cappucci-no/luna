@@ -54,11 +54,11 @@ func TestResponseFinalizerPanicFallsBackWithoutRerunning(t *testing.T) {
 func TestResponseErrorHandlerIsNotInvokedTwice(t *testing.T) {
 	var handled int
 	mux := newMux(rest.Options{Errors: func(e *rest.Errors) {
-		e.Default(func(c *rest.Context, _ error) error {
+		e.Render = func(c *rest.Context, _ error) error {
 			handled++
 
 			return c.Status(http.StatusInternalServerError).Text("handled")
-		})
+		}
 	}})
 	mux.Get("/", func(c *rest.Context) error {
 		c.OnResponse(func(*rest.Response) { panic("finalizer failed") })

@@ -12,7 +12,6 @@ type FieldRules interface {
 }
 
 type Rules struct {
-	set    bool
 	fields []fieldRuleSpec
 	labels map[string]string
 	types  map[string]reflect.Type
@@ -21,20 +20,27 @@ type Rules struct {
 type fieldRuleSpec struct {
 	pattern string
 	rules   []Rule
+	bail    bool
 }
 
+// For compiles field declarations, including bail markers, for repeated validation.
+// An explicit empty set overrides the target's Rules method.
+//
+//	rules := validation.For(input, rule.Field(&input.Name, rule.Required))
 func For[S any](target *S, fields ...FieldRules) Rules {
-	rv := reflect.ValueOf(target)
-	if !rv.IsValid() || rv.Kind() != reflect.Pointer || rv.IsNil() {
+	if target == nil {
 		panic(fmt.Sprintf("validation: For requires a non-nil pointer to a struct, not %T", target))
 	}
-	elem := rv.Elem()
+	elem := reflect.ValueOf(target).Elem()
 	if elem.Kind() != reflect.Struct {
 		panic(fmt.Sprintf("validation: For requires a pointer to a struct, not %T", target))
 	}
 
 	index := indexFields(elem)
-	rs := Rules{set: true, fields: make([]fieldRuleSpec, 0, len(fields)), types: map[string]reflect.Type{}}
+	rs := Rules{
+		fields: make([]fieldRuleSpec, 0, len(fields)),
+		types:  make(map[string]reflect.Type, len(fields)),
+	}
 	resolve := func(ptr any) string { return index.lookup(ptr).path }
 	for _, entry := range fields {
 		if entry == nil {
@@ -50,7 +56,7 @@ func For[S any](target *S, fields ...FieldRules) Rules {
 
 func addFieldRules(rs *Rules, resolve func(any) string, path string, fieldType reflect.Type, list []Rule) {
 	rs.types[path] = fieldType
-	var dest *[]Rule
+	var dest *fieldRuleSpec
 	for _, r := range list {
 		if r == nil {
 			continue
@@ -73,20 +79,25 @@ func addFieldRules(rs *Rules, resolve func(any) string, path string, fieldType r
 			r = resolver.ResolveField(resolve)
 		}
 		if dest == nil {
-			dest = rs.fieldRulesPtr(path, len(list))
+			dest = rs.fieldSpec(path, len(list))
 		}
-		*dest = append(*dest, r)
+		if marker, ok := r.(interface{ Bail() bool }); ok && marker.Bail() {
+			dest.bail = true
+			continue
+		}
+
+		dest.rules = append(dest.rules, r)
 	}
 }
 
-func (rs *Rules) fieldRulesPtr(pattern string, capHint int) *[]Rule {
+func (rs *Rules) fieldSpec(pattern string, capHint int) *fieldRuleSpec {
 	for i := range rs.fields {
 		if rs.fields[i].pattern == pattern {
-			return &rs.fields[i].rules
+			return &rs.fields[i]
 		}
 	}
 	rs.fields = append(rs.fields, fieldRuleSpec{pattern: pattern, rules: make([]Rule, 0, capHint)})
-	return &rs.fields[len(rs.fields)-1].rules
+	return &rs.fields[len(rs.fields)-1]
 }
 
 func (rs *Rules) describe(path, label string) {
@@ -253,7 +264,7 @@ func structValue(target any) (reflect.Value, error) {
 
 func lookupStruct(value reflect.Value, path string) (any, bool) {
 	cur := value
-	for _, segment := range strings.Split(path, ".") {
+	for segment := range strings.SplitSeq(path, ".") {
 		for cur.Kind() == reflect.Pointer || cur.Kind() == reflect.Interface {
 			if cur.IsNil() {
 				return nil, false
@@ -284,11 +295,8 @@ func lookupStruct(value reflect.Value, path string) (any, bool) {
 		}
 		cur = cur.Elem()
 	}
-	if cur.Kind() == reflect.Pointer {
-		if cur.IsNil() {
-			return nil, false
-		}
-		return cur.Interface(), true
+	if cur.Kind() == reflect.Pointer && cur.IsNil() {
+		return nil, false
 	}
 	return cur.Interface(), true
 }
@@ -305,7 +313,7 @@ func fieldByName(t reflect.Type, name string) int {
 
 func lookupPath(data map[string]any, path string) (any, bool) {
 	var cur any = data
-	for _, segment := range strings.Split(path, ".") {
+	for segment := range strings.SplitSeq(path, ".") {
 		switch node := cur.(type) {
 		case map[string]any:
 			value, ok := node[segment]

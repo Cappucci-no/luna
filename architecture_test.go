@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -317,5 +319,33 @@ func TestWithoutServicesSkipsScope(t *testing.T) {
 	}
 	if app.kernel.Scope != nil {
 		t.Fatal("installed an unused request scope")
+	}
+}
+
+// Check production dependencies, including indirect imports, without test fixtures.
+func TestComponentBoundaries(t *testing.T) {
+	const module = "github.com/Cappucci-no/luna"
+	for _, tc := range []struct {
+		pkg     string
+		allowed string
+	}{
+		{".", "rest log validation internal/requestid"},
+		{"./rest", "validation internal/requestid"},
+		{"./config", ""},
+		{"./config/preset", "config"},
+		{"./log", "internal/requestid"},
+		{"./validation", ""},
+		{"./validation/rule", "validation"},
+	} {
+		out, err := exec.Command("go", "list", "-f", `{{join .Deps " "}}`, tc.pkg).Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for _, dep := range strings.Fields(string(out)) {
+			if dep == module || strings.HasPrefix(dep, module+"/") && !slices.Contains(strings.Fields(tc.allowed), strings.TrimPrefix(dep, module+"/")) {
+				t.Errorf("%s unexpectedly depends on %s", tc.pkg, dep)
+			}
+		}
 	}
 }

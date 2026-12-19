@@ -28,7 +28,7 @@ func (c *Context) Route() string {
 		return ""
 	}
 
-	return c.probe.matched.route.pattern.Path
+	return c.probe.matched.route.path
 }
 
 func (c *Context) Files() fs.FS {
@@ -68,9 +68,8 @@ func (c *Context) release() {
 	contexts.Put(c)
 }
 
-func (k *Kernel) acquire(r *http.Request, w http.ResponseWriter) *Context {
+func (k *Kernel) acquire(r *http.Request, w http.ResponseWriter, config *Config) *Context {
 	c := contexts.Get().(*Context)
-	config := k.config()
 	var id string
 	if config.RequestID {
 		id = requestID(r.Header)

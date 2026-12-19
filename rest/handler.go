@@ -5,20 +5,31 @@ import (
 	"slices"
 )
 
-type Handler func(c *Context) error
+type (
+	// Handler defines the method for handling HTTP requests.
+	Handler func(c *Context) error
 
-type Middleware func(c *Context, next Handler) error
+	// Middleware defines the method for wrapping a Handler.
+	Middleware func(c *Context, next Handler) error
 
-type Chain []Middleware
+	// A Chain is an ordered collection of middleware.
+	Chain []Middleware
+)
 
+// Append appends middleware to the end of the chain.
 func (c *Chain) Append(middleware ...Middleware) {
 	*c = append(*c, middleware...)
 }
 
+// Prepend prepends middleware to the beginning of the chain.
 func (c *Chain) Prepend(middleware ...Middleware) {
 	*c = slices.Concat(middleware, *c)
 }
 
+// Through returns a Handler wrapped with the given middleware.
+// Middleware executes in the order provided.
+//
+//	handler.Through(mw1, mw2)
 func (h Handler) Through(middleware ...Middleware) Handler {
 	for i := len(middleware) - 1; i >= 0; i-- {
 		next, curr := h, middleware[i]
@@ -30,6 +41,10 @@ func (h Handler) Through(middleware ...Middleware) Handler {
 	return h
 }
 
+// WrapHandler converts an http.Handler into a Handler.
+// It returns ErrResponseCommitted if the response is already committed.
+//
+//	handler := rest.WrapHandler(http.FileServer(files))
 func WrapHandler(handler http.Handler) Handler {
 	return func(c *Context) error {
 		if c.Committed() {
@@ -44,8 +59,4 @@ func WrapHandler(handler http.Handler) Handler {
 
 		return nil
 	}
-}
-
-func WrapHandlerFunc(handler http.HandlerFunc) Handler {
-	return WrapHandler(handler)
 }

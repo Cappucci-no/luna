@@ -114,7 +114,7 @@ func serveStandard(t *testing.T, mux *testHarness) *testHarness {
 	return mux
 }
 
-func serve(mux *testHarness, method, target, contentType, body string) *httptest.ResponseRecorder {
+func serve(mux http.Handler, method, target, contentType, body string) *httptest.ResponseRecorder {
 	request := httptest.NewRequest(method, target, strings.NewReader(body))
 	if contentType != "" {
 		request.Header.Set("Content-Type", contentType)
@@ -413,4 +413,72 @@ func BenchmarkServeMuxParamJSON(b *testing.B) {
 	for range b.N {
 		mux.ServeHTTP(recorder, request)
 	}
+}
+
+func TestRouterFreezesOnlyAfterSuccessfulCompilation(t *testing.T) {
+	router := rest.NewRouter()
+	handle := func(c *rest.Context) error { return c.NoContent() }
+	router.Get("/one", handle).Name("one")
+	second := router.Get("/two", handle).Name("one")
+
+	if _, err := router.Handler(); err == nil {
+		t.Fatal("duplicate route name accepted")
+	}
+
+	second.Name("two")
+	for range 2 {
+		handler, err := router.Handler()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		response := httptest.NewRecorder()
+		kernel := rest.Kernel{Handler: handler}
+		kernel.ServeHTTP(response, httptest.NewRequest("GET", "/two", nil))
+		if response.Code != http.StatusNoContent {
+			t.Fatalf("status = %d", response.Code)
+		}
+	}
+
+	defer func() {
+		if recover() == nil {
+			t.Fatal("compiled route remained mutable")
+		}
+	}()
+	second.Name("changed")
+}
+
+func TestRouterScopeAfterFreeze(t *testing.T) {
+	r := rest.NewRouter()
+	if _, err := r.Handler(); err != nil {
+		t.Fatal(err)
+	}
+
+	next := func(c *rest.Context, h rest.Handler) error { return h(c) }
+	api := r.Prefix("/api").Host("example.com").Name("api.").
+		Middleware(next).Timeout(0).Limits(rest.Limits{Fields: 5})
+
+	api.Group(func(group *rest.Router) {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("derived router accepted a route after compilation")
+			}
+		}()
+		group.Get("/users", func(c *rest.Context) error { return c.NoContent() })
+	})
+}
+
+func TestRouterDeriveDuringCompilation(t *testing.T) {
+	r := rest.NewRouter()
+	r.Get("/health", func(c *rest.Context) error { return c.NoContent() })
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if _, err := r.Prefix("/api").Name("api.").Handler(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
 }

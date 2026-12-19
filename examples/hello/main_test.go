@@ -6,10 +6,12 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/Cappucci-no/luna"
 )
 
 func TestUserErrorsUseApplicationMapping(t *testing.T) {
-	app := newApp()
+	app := luna.New(options())
 
 	serve := func(method, path, body string) (int, string) {
 		t.Helper()
@@ -43,7 +45,7 @@ func TestUserErrorsUseApplicationMapping(t *testing.T) {
 }
 
 func TestConcurrentUserCreation(t *testing.T) {
-	app := newApp()
+	app := luna.New(options())
 	const input = `{"name":"Ada","email":"ada@example.com","password":"Password1","birthday":"1990-01-01","terms":true}`
 	const n = 16
 	results := make(chan int, n)
@@ -62,5 +64,52 @@ func TestConcurrentUserCreation(t *testing.T) {
 	}
 	if counts[http.StatusCreated] != 1 || counts[http.StatusConflict] != n-1 {
 		t.Fatal(counts)
+	}
+}
+
+func TestUserBindingAndValidation(t *testing.T) {
+	app := luna.New(options())
+	for _, tc := range []struct {
+		body   string
+		status int
+	}{
+		{`{"name":`, http.StatusBadRequest},
+		{`{"name":"Ada"}`, http.StatusUnprocessableEntity},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/users", strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		app.ServeHTTP(response, req)
+
+		if response.Code != tc.status || response.Header().Get("X-Created") != "" {
+			t.Fatalf("POST /users: got %d %s, want %d without creation header", response.Code, response.Body, tc.status)
+		}
+	}
+
+	response := httptest.NewRecorder()
+	app.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/users/1", nil))
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("invalid input created a user: %d %s", response.Code, response.Body)
+	}
+}
+
+func TestOptionsIsolateApplicationStores(t *testing.T) {
+	opts := options()
+	first, second := luna.New(opts), luna.New(opts)
+	input := `{"name":"Ada","email":"ada@example.com","password":"Password1","birthday":"1990-01-01","terms":true}`
+	req := httptest.NewRequest(http.MethodPost, "/users", strings.NewReader(input))
+	req.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	first.ServeHTTP(response, req)
+	if response.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", response.Code, response.Body)
+	}
+
+	for app, want := range map[*luna.App]int{first: http.StatusOK, second: http.StatusNotFound} {
+		response := httptest.NewRecorder()
+		app.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/users/1", nil))
+		if response.Code != want {
+			t.Fatalf("GET /users/1 returned %d, want %d", response.Code, want)
+		}
 	}
 }

@@ -42,9 +42,9 @@ func (r *Request) FormFile(name string) (multipart.File, *multipart.FileHeader, 
 
 	files := form.Files[name]
 	if len(files) == 0 {
-		return nil, nil, &httpError{
-			code: http.StatusBadRequest,
-			err:  http.ErrMissingFile,
+		return nil, nil, Error{
+			Status: http.StatusBadRequest,
+			Err:    http.ErrMissingFile,
 		}
 	}
 

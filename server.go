@@ -20,10 +20,6 @@ const (
 )
 
 func (app *App) Run(addr ...string) error {
-	if len(addr) > 1 {
-		return errors.New("luna: Run accepts at most one address")
-	}
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -48,19 +44,18 @@ func (app *App) RunContext(ctx context.Context, addr ...string) error {
 	listener, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		app.kernel.Logger.Error("listen failed", "addr", listenAddr, "error", err)
-		cleanupCtx, cancel := app.shutdownContext(context.Background())
-		cleanupErr := app.runShutdownHooks(cleanupCtx)
-		cancel()
-
-		return errors.Join(err, cleanupErr)
+		return errors.Join(err, app.cleanup())
 	}
 
 	return app.serve(ctx, listener)
 }
 
+// Serve owns listener, including when startup fails, and drains on cancellation.
+//
+//	err := app.Serve(ctx, listener)
 func (app *App) Serve(ctx context.Context, listener net.Listener) error {
 	if err := app.prepare(); err != nil {
-		return err
+		return errors.Join(err, listener.Close())
 	}
 
 	return app.serve(ctx, listener)
@@ -68,11 +63,18 @@ func (app *App) Serve(ctx context.Context, listener net.Listener) error {
 
 func (app *App) serve(ctx context.Context, listener net.Listener) error {
 	served := make(chan error, 1)
-	go func() { served <- app.server.Serve(limited(listener, app.config.Server.MaxConnections)) }()
+	go func() {
+		err := app.server.Serve(limited(listener, app.config.Server.MaxConnections))
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+
+		served <- err
+	}()
 
 	select {
 	case err := <-served:
-		if !normalServeExit(err) {
+		if err != nil {
 			app.kernel.Logger.Error("server failed", "error", err)
 			return errors.Join(err, app.Close())
 		}
@@ -87,10 +89,6 @@ func (app *App) serve(ctx context.Context, listener net.Listener) error {
 
 		return app.drainServe(drainCtx, served)
 	}
-}
-
-func normalServeExit(err error) bool {
-	return errors.Is(err, http.ErrServerClosed)
 }
 
 func (app *App) shutdownContext(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -120,23 +118,14 @@ func (app *App) drainServe(ctx context.Context, served <-chan error) error {
 
 	select {
 	case err := <-served:
-		if normalServeExit(err) {
-			err = nil
-		}
-
 		return errors.Join(shutdownErr, err)
 	case <-ctx.Done():
 		select {
 		case err := <-served:
-			if normalServeExit(err) {
-				err = nil
-			}
-
 			return errors.Join(shutdownErr, err)
 		default:
+			return errors.Join(shutdownErr, ctx.Err(), app.Close())
 		}
-
-		return errors.Join(shutdownErr, ctx.Err(), app.Close())
 	}
 }
 
@@ -154,23 +143,20 @@ func (app *App) Shutdown(ctx context.Context) error {
 }
 
 func (app *App) Close() error {
-	err := app.server.Close()
-
-	hookCtx, cancel := context.WithTimeout(context.Background(), app.config.Server.ShutdownTimeout)
-	defer cancel()
-
-	return errors.Join(err, app.runShutdownHooks(hookCtx))
+	return errors.Join(app.server.Close(), app.cleanup())
 }
 
 type capListener struct {
 	net.Listener
-	slots chan struct{}
+	slots  chan struct{}
+	closed chan struct{}
+	once   sync.Once
 }
 
 type capConn struct {
 	net.Conn
-	once    sync.Once
-	release func()
+	once  sync.Once
+	slots chan struct{}
 }
 
 func limited(listener net.Listener, max int) net.Listener {
@@ -178,11 +164,19 @@ func limited(listener net.Listener, max int) net.Listener {
 		return listener
 	}
 
-	return &capListener{Listener: listener, slots: make(chan struct{}, max)}
+	return &capListener{
+		Listener: listener,
+		slots:    make(chan struct{}, max),
+		closed:   make(chan struct{}),
+	}
 }
 
 func (l *capListener) Accept() (net.Conn, error) {
-	l.slots <- struct{}{}
+	select {
+	case l.slots <- struct{}{}:
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
 
 	conn, err := l.Listener.Accept()
 	if err != nil {
@@ -191,12 +185,18 @@ func (l *capListener) Accept() (net.Conn, error) {
 		return nil, err
 	}
 
-	return &capConn{Conn: conn, release: func() { <-l.slots }}, nil
+	return &capConn{Conn: conn, slots: l.slots}, nil
+}
+
+// Close also wakes Accept calls waiting for a free connection slot.
+func (l *capListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return l.Listener.Close()
 }
 
 func (c *capConn) Close() error {
 	err := c.Conn.Close()
-	c.once.Do(c.release)
+	c.once.Do(func() { <-c.slots })
 
 	return err
 }

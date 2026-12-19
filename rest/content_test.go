@@ -188,3 +188,23 @@ func TestResponseHeadSkipsDeferredProducers(t *testing.T) {
 		t.Fatalf("GET skipped producers: renderer=%d reads=%d", renderer.calls, reader.reads)
 	}
 }
+
+func TestEncodingErrorsReachHandlerBeforeCommit(t *testing.T) {
+	mux := newMux()
+	mux.Get("/encode", func(c *rest.Context) error {
+		c.Status(http.StatusNoContent)
+		if c.JSON(make(chan int)) == nil || c.XML(make(chan int)) == nil {
+			t.Error("invalid input must return an encoding error")
+		}
+		if c.Committed() {
+			t.Error("encoding committed the response")
+		}
+
+		return c.Status(http.StatusOK).Text("recovered")
+	})
+
+	response := serve(serveStandard(t, mux), http.MethodGet, "/encode", "", "")
+	if response.Code != http.StatusOK || response.Body.String() != "recovered" {
+		t.Fatalf("response = %d %q", response.Code, response.Body.String())
+	}
+}

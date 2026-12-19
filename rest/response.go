@@ -1,9 +1,15 @@
 package rest
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
+)
+
+var (
+	ErrResponseCommitted  = errors.New("rest: response already committed")
+	ErrResponseFinalizing = errors.New("rest: response is finalizing")
 )
 
 type Response struct {
@@ -37,6 +43,7 @@ type responsePhase uint8
 
 const (
 	phasePending responsePhase = iota
+	phaseError                 // The resolved status alone does not constitute a reply.
 	phaseFinalizing
 	phaseFinalized
 	phaseCommitted
@@ -51,6 +58,7 @@ func (r *Response) Status(code int) *Response {
 	}
 
 	checkStatus(code)
+	r.phase = phasePending
 	r.status = code
 	return r
 }
@@ -91,7 +99,7 @@ func (r *Response) Size() int64 {
 }
 
 func (r *Response) OnResponse(fn func(*Response)) {
-	if fn != nil && r.phase == phasePending {
+	if fn != nil && (r.phase == phasePending || r.phase == phaseError) {
 		r.finalizers = append(r.finalizers, fn)
 	}
 }
@@ -151,11 +159,10 @@ func (r *Response) set(next reply) error {
 }
 
 func (r *Response) declared() bool {
-	return r.status != 0 || r.pending.status != 0 || r.pending.contentType != "" ||
-		r.pending.location != "" || r.pending.disposition != "" ||
-		r.pending.body != nil || r.pending.text != "" || r.pending.produce != nil
+	return r.pending.status != 0 || r.status != 0 && r.phase != phaseError
 }
 
+// reset discards stale reply metadata before rendering an error.
 func (r *Response) reset() {
 	r.status = 0
 	r.pending = reply{}

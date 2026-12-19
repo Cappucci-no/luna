@@ -10,7 +10,6 @@ import (
 	"os"
 	"sync"
 
-	"github.com/Cappucci-no/luna/log"
 	"github.com/Cappucci-no/luna/rest"
 )
 
@@ -50,6 +49,13 @@ type Options struct {
 	Files      fs.FS
 }
 
+// Middleware configures application-level HTTP middleware and the trusted
+// reverse proxies used to determine client IP addresses.
+type Middleware struct {
+	Global  rest.Chain
+	Proxies []string
+}
+
 // New assembles configuration, router declarations, middleware configuration,
 // and error mappings. It does not listen, connect to services, or compile the
 // route table; those startup steps happen once in Run, Serve, or the first
@@ -82,7 +88,6 @@ func New(options ...Options) *App {
 		opts.Middleware(&configured)
 	}
 	global := append(rest.Chain(nil), configured.Global...)
-	proxies := append([]string(nil), configured.Proxies...)
 
 	var errorConfig rest.Errors
 	if opts.Errors != nil {
@@ -90,7 +95,7 @@ func New(options ...Options) *App {
 	}
 
 	logger, logErr := buildLogger(config, opts.Logger)
-	trusted, proxyErr := rest.ParseProxies(proxies...)
+	trusted, proxyErr := rest.ParseProxies(configured.Proxies...)
 
 	startupErr := errors.Join(
 		logErr,
@@ -126,27 +131,6 @@ func New(options ...Options) *App {
 	return app
 }
 
-func buildLogger(config Config, supplied *slog.Logger) (*slog.Logger, error) {
-	var (
-		logger *slog.Logger
-		err    error
-	)
-
-	if supplied != nil {
-		logger = slog.New(log.Handler(supplied.Handler()))
-	} else {
-		logger, err = config.Log.logger(os.Stderr)
-		if err != nil {
-			logger = slog.Default()
-		}
-	}
-	if logger == nil {
-		logger = slog.Default()
-	}
-
-	return logger.With("app", config.App.Name, "env", config.App.Env), err
-}
-
 func validateGlobal(chain rest.Chain) error {
 	for i, middleware := range chain {
 		if middleware == nil {
@@ -168,14 +152,23 @@ func Main(options ...Options) {
 	}
 }
 
+// Logger returns the application logger with its name and environment attached.
+//
+//	logger := app.Logger()
 func (app *App) Logger() *slog.Logger {
 	return app.kernel.Logger
 }
 
+// Config returns a copy of the resolved settings.
+//
+//	cfg := app.Config()
 func (app *App) Config() Config {
 	return app.config
 }
 
+// OnShutdown registers a hook during startup. Hooks run once in reverse order.
+//
+//	app.OnShutdown(func(context.Context) error { return db.Close() })
 func (app *App) OnShutdown(hook func(context.Context) error) {
 	if hook == nil {
 		return
@@ -202,34 +195,17 @@ func (app *App) prepare() error {
 			return
 		}
 
-		if app.builder != nil {
-			services, err := app.builder(app)
-			if err != nil {
-				cleanupCtx, cancel := app.shutdownContext(context.Background())
-				cleanupErr := app.runShutdownHooks(cleanupCtx)
-				cancel()
-				app.startupErr = errors.Join(
-					fmt.Errorf("luna: build services: %w", err),
-					cleanupErr,
-				)
-				return
-			}
-			if services != nil {
-				app.kernel.Scope = func(req *rest.Request) context.Context {
-					return context.WithValue(req.Context(), servicesKey{}, services)
-				}
-			}
+		if err := app.buildServices(); err != nil {
+			app.startupErr = errors.Join(err, app.cleanup())
+			return
 		}
 
 		app.kernel.Handler = handler.Through(app.global...)
 		app.global = nil
-		app.builder = nil
 	})
 
 	return app.startupErr
 }
-
-type servicesKey struct{}
 
 func (app *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err := app.prepare(); err != nil {
@@ -240,6 +216,14 @@ func (app *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	app.kernel.ServeHTTP(w, r)
+}
+
+// cleanup gives hooks a deadline when no caller supplied a shutdown context.
+func (app *App) cleanup() error {
+	ctx, cancel := app.shutdownContext(context.Background())
+	defer cancel()
+
+	return app.runShutdownHooks(ctx)
 }
 
 func (app *App) runShutdownHooks(ctx context.Context) error {

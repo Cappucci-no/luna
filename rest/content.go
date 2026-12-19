@@ -16,9 +16,6 @@ type Views interface {
 	Render(context.Context, io.Writer, string, any) error
 }
 
-// Renderer is kept as an alias for the previous template renderer name.
-type Renderer = Views
-
 func (r *Response) JSON(v any) error {
 	data, err := json.Marshal(v)
 	if err != nil {

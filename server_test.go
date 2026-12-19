@@ -253,3 +253,59 @@ func TestLimitedLeavesListenerAlone(t *testing.T) {
 		t.Fatal("a zero cap must not wrap the listener")
 	}
 }
+
+func TestLimitedCloseUnblocksAcceptAtCapacity(t *testing.T) {
+	raw, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	listener := limited(raw, 1)
+	defer listener.Close()
+
+	client, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	conn, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := listener.Accept()
+		done <- err
+	}()
+
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("Accept returned %v, want net.ErrClosed", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Accept still waiting for a slot after Close")
+	}
+}
+
+func TestServeClosesListenerOnStartupFailure(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	app := New(serveOptions(-time.Second))
+	if err := app.Serve(context.Background(), listener); err == nil {
+		t.Fatal("Serve accepted a negative shutdown timeout")
+	}
+	if err := listener.Close(); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("listener remained open after startup failure: %v", err)
+	}
+}

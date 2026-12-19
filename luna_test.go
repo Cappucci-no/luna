@@ -92,7 +92,7 @@ func TestAppCustomErrorMapping(t *testing.T) {
 	missing := errors.New("business error")
 	options := applicationOptions()
 	options.Errors = func(errors *rest.Errors) {
-		errors.Render(missing, func(c *rest.Context, err error) error {
+		errors.RenderFor(missing, func(c *rest.Context, err error) error {
 			if err != missing {
 				t.Fatalf("business error changed: %v", err)
 			}

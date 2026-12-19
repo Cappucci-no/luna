@@ -3,6 +3,7 @@ package log_test
 import (
 	"bytes"
 	"context"
+	"io"
 	"log/slog"
 	"strings"
 	"testing"
@@ -154,5 +155,15 @@ func TestRequestIDRemainsTopLevelWhenRecordCarriesOne(t *testing.T) {
 	want := "level=INFO msg=Charged. request_id=req-123 billing.request_id=upstream-id billing.cents=500\n"
 	if out.String() != want {
 		t.Errorf("logged %q, want %q", out.String(), want)
+	}
+}
+
+func BenchmarkRequestLog(b *testing.B) {
+	logger := slog.New(log.Handler(slog.NewTextHandler(io.Discard, nil)))
+	ctx := log.With(requestid.With(b.Context(), "req-123"), "tenant", "acme")
+
+	b.ReportAllocs()
+	for b.Loop() {
+		logger.InfoContext(ctx, "completed")
 	}
 }
