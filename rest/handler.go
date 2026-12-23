@@ -39,16 +39,21 @@ func (h Handler) Through(middleware ...Middleware) Handler {
 	for i := len(middleware) - 1; i >= 0; i-- {
 		next, curr := h, middleware[i]
 		h = func(c *Context) error {
-			return unwrapReply(curr(c, next))
+			return c.kernel.boundary(c, "middleware panic", func() error {
+				return unwrapReply(curr(c, next))
+			})
 		}
 	}
 
 	return h
 }
 
-// handle resolves a terminal response before control returns to the caller.
+// handle resolves a terminal response and normalizes errors before control
+// returns to the caller.
 func (h Handler) handle(c *Context) error {
-	return unwrapReply(h(c))
+	return c.kernel.boundary(c, "handler panic", func() error {
+		return unwrapReply(h(c))
+	})
 }
 
 // unwrapReply extracts the error from a directly returned reply.
@@ -66,14 +71,14 @@ func unwrapReply(err error) error {
 //	handler := rest.WrapHandler(http.FileServer(files))
 func WrapHandler(handler http.Handler) Handler {
 	return func(c *Context) error {
-		if c.Resp.Committed() {
+		if c.response.Committed() {
 			return ErrResponseCommitted
 		}
 
-		handler.ServeHTTP(&c.Resp, c.Req.raw)
+		handler.ServeHTTP(c, c.Req.raw)
 
-		if !c.Resp.Committed() {
-			c.Resp.WriteHeader(http.StatusOK)
+		if !c.response.Committed() {
+			c.response.WriteHeader(http.StatusOK)
 		}
 
 		return nil

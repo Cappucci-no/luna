@@ -34,7 +34,7 @@ must run serially. Separate applications can use different Configure callbacks.
 
 Remove Options.Env and change Configure to `func(*luna.Config)`.
 Move any required mappings into that callback. The hello example below
-preserves the previous key names. To use .env.testing load it explicitly.
+uses the current key names. To use .env.testing load it explicitly.
 
 Missing variables use the optional default or the type's zero value. String
 preserves empty values and literal null. Int, Int64, Bool and Duration panic
@@ -74,7 +74,7 @@ For independent applications or parallel tests, pass configuration values
 directly to Configure. ReadFile returns a map without exporting it. Variable
 expansion still consults the process. Use literal values in fully isolated tests.
 
-The hello app maps 21 settings directly in Configure. The first malformed
+The hello app maps 18 settings directly in Configure. The first malformed
 typed value stops New with a panic naming the key. Luna does not recover
 configuration panics. For recoverable errors, use env.Value before calling
 New and combine errors in the application if needed. Server and REST range
@@ -88,8 +88,9 @@ checks stay with their owning components.
 | App | APP_DEBUG | Boolean |
 | Server | SERVER_HOST, SERVER_PORT | Host and decimal port |
 | Server | SERVER_SHUTDOWN_TIMEOUT, SERVER_BODY_TIMEOUT, REST_TIMEOUT | Whole seconds or Go durations such as 250ms and 5s |
-| Capacity | SERVER_MAX_CONNECTIONS, SERVER_MAX_FILE_UPLOADS, SERVER_MAX_INPUT_VARS | Integer counts |
+| Server | SERVER_MAX_CONNECTIONS | Integer count |
+| REST | SERVER_MAX_FILE_UPLOADS, SERVER_MAX_INPUT_VARS | Integer counts |
 | REST | REST_MAX_BODY_BYTES, REST_MAX_UPLOAD_BYTES, REST_MULTIPART_MEMORY | Decimal bytes |
-| REST | REST_REQUEST_ID, REST_ACCESS_LOG, REST_DISALLOW_UNKNOWN_JSON_FIELDS | Boolean |
-| Logging | LOG_LEVEL, REST_ACCESS_LOG_LEVEL | slog level such as debug, info, warn or error |
+| REST | REST_DISALLOW_UNKNOWN_JSON_FIELDS | Boolean |
+| Logging | LOG_LEVEL | slog level such as debug, info, warn or error |
 | Logging | LOG_FORMAT | text, json or pretty |

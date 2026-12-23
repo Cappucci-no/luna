@@ -228,7 +228,7 @@ func (r *Router) Method(method, path string, handler Handler) *Route {
 // Handle registers an http.Handler with the given pattern.
 //
 //	r.Handle("GET /health", ...)
-//	// -> handeler is an http.Handler example:
+//	// -> handler is an http.Handler example:
 //	//     - any http.Handler implementation
 func (r *Router) Handle(pattern string, handler http.Handler) *Route {
 	method, path := splitPattern(pattern)
@@ -239,7 +239,7 @@ func (r *Router) Handle(pattern string, handler http.Handler) *Route {
 // HandleFunc registers an http.HandlerFunc with the given pattern.
 //
 //	r.HandleFunc("GET /health", ...)
-//	// -> handeler is an http.HandlerFunc example:
+//	// -> handler is an http.HandlerFunc example:
 //	//     - func(w http.ResponseWriter, r *http.Request) { ... }
 func (r *Router) HandleFunc(pattern string, handler http.HandlerFunc) *Route {
 	return r.Handle(pattern, handler)

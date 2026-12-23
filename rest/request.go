@@ -39,10 +39,17 @@ type inputState struct {
 	err  error
 }
 
+// Context returns the request context.
+//
+//	ctx := c.Req.Context()
 func (r *Request) Context() context.Context {
 	return r.raw.Context()
 }
 
+// SetContext replaces the request context while keeping the active request ID.
+// It panics if ctx is nil, matching http.Request.WithContext.
+//
+//	c.Req.SetContext(ctx)
 func (r *Request) SetContext(ctx context.Context) {
 	if r.id != "" && RequestID(ctx) != r.id {
 		ctx = withRequestID(ctx, r.id)
@@ -55,6 +62,14 @@ func (r *Request) SetContext(ctx context.Context) {
 //	id := c.Req.ID()
 func (r *Request) ID() string {
 	return r.id
+}
+
+// SetID sets the active request ID and carries it on the request context.
+//
+//	c.Req.SetID(id)
+func (r *Request) SetID(id string) {
+	r.id = id
+	r.raw = r.raw.WithContext(withRequestID(r.Context(), id))
 }
 
 func (r *Request) Method() string {
@@ -160,7 +175,7 @@ func (c *Context) applyPolicy(limits Limits, timeout time.Duration) {
 	if !c.Req.bodyArmed {
 		c.Req.bodyArmed = true
 		if limit := limits.Body; limit > 0 && c.Req.raw.Body != nil && c.Req.raw.Body != http.NoBody {
-			c.Req.raw.Body = http.MaxBytesReader(c.Resp.writer, c.Req.raw.Body, limit)
+			c.Req.raw.Body = http.MaxBytesReader(c, c.Req.raw.Body, limit)
 		}
 	}
 

@@ -7,7 +7,6 @@ import (
 	"encoding/xml"
 	"errors"
 	"io"
-	"io/fs"
 	"log/slog"
 	"mime"
 	"net/http"
@@ -19,13 +18,13 @@ var contexts = sync.Pool{New: func() any { return new(Context) }}
 // A Context holds the state of an HTTP request and response.
 // The kernel initializes it for each request. Its zero value is not usable.
 // It must not be accessed concurrently or retained after the request ends.
-// Use &c.Resp where an http.ResponseWriter is required.
+// Context implements http.ResponseWriter and http.Flusher directly.
 //
-//	c.Resp.Header().Set("Cache-Control", "no-store")
+//	c.Header().Set("Cache-Control", "no-store")
 //	return c.JSON(c.Req.Param("id"))
 type Context struct {
-	Req  Request
-	Resp Response
+	Req      Request
+	response response
 
 	kernel *Kernel
 	probe  probe
@@ -56,16 +55,15 @@ func (c *Context) Get(key string) any {
 	return c.values[key]
 }
 
+// Route returns the matched route pattern, or "" when no route matched.
+//
+//	route := c.Route()
 func (c *Context) Route() string {
 	if c.probe.matched == nil {
 		return ""
 	}
 
 	return c.probe.matched.route.path
-}
-
-func (c *Context) Files() fs.FS {
-	return c.kernel.Files
 }
 
 // Logger returns the logger configured on the request's kernel.
@@ -84,7 +82,7 @@ func (c *Context) JSON(v any) *reply {
 		return &reply{err: err}
 	}
 
-	return c.Resp.set(responseData{status: http.StatusOK, contentType: "application/json", body: data})
+	return c.response.set(responseData{status: http.StatusOK, contentType: "application/json", body: data})
 }
 
 // XML encodes an XML response.
@@ -96,14 +94,14 @@ func (c *Context) XML(v any) *reply {
 		return &reply{err: err}
 	}
 
-	return c.Resp.set(responseData{status: http.StatusOK, contentType: "application/xml; charset=utf-8", body: data})
+	return c.response.set(responseData{status: http.StatusOK, contentType: "application/xml; charset=utf-8", body: data})
 }
 
 // Text declares a plain text response.
 //
 //	return c.Text("ok")
 func (c *Context) Text(s string) *reply {
-	return c.Resp.set(responseData{
+	return c.response.set(responseData{
 		status:      http.StatusOK,
 		contentType: "text/plain; charset=utf-8",
 		text:        s,
@@ -114,7 +112,7 @@ func (c *Context) Text(s string) *reply {
 //
 //	return c.HTML(page)
 func (c *Context) HTML(s string) *reply {
-	return c.Resp.set(responseData{
+	return c.response.set(responseData{
 		status:      http.StatusOK,
 		contentType: "text/html; charset=utf-8",
 		text:        s,
@@ -129,28 +127,28 @@ func (c *Context) Blob(data []byte, contentType string) *reply {
 		contentType = http.DetectContentType(data)
 	}
 
-	return c.Resp.set(responseData{status: http.StatusOK, contentType: contentType, body: data})
+	return c.response.set(responseData{status: http.StatusOK, contentType: contentType, body: data})
 }
 
 // NoContent declares an empty 204 response.
 //
 //	return c.NoContent()
 func (c *Context) NoContent() *reply {
-	return c.Resp.set(responseData{status: http.StatusNoContent})
+	return c.response.set(responseData{status: http.StatusNoContent})
 }
 
 // Redirect declares a redirect with a default status of 302.
 //
 //	return c.Redirect("/login")
 func (c *Context) Redirect(location string) *reply {
-	return c.Resp.set(responseData{status: http.StatusFound, location: location})
+	return c.response.set(responseData{status: http.StatusFound, location: location})
 }
 
 // Render defers template rendering until response commitment.
 //
 //	return c.Render("home", data)
 func (c *Context) Render(name string, data any) *reply {
-	return c.Resp.set(responseData{
+	return c.response.set(responseData{
 		status:      http.StatusOK,
 		contentType: "text/html; charset=utf-8",
 		produce: func(c *Context) error {
@@ -169,7 +167,7 @@ func renderTemplate(c *Context, name string, data any) error {
 		return err
 	}
 
-	_, err := c.Resp.Write(buf.Bytes())
+	_, err := c.Write(buf.Bytes())
 
 	return err
 }
@@ -182,11 +180,11 @@ func (c *Context) Stream(reader io.Reader, contentType string) *reply {
 		contentType = "application/octet-stream"
 	}
 
-	return c.Resp.set(responseData{
+	return c.response.set(responseData{
 		status:      http.StatusOK,
 		contentType: contentType,
 		produce: func(c *Context) error {
-			_, err := io.Copy(&c.Resp, reader)
+			_, err := io.Copy(c, reader)
 
 			return err
 		},
@@ -196,11 +194,11 @@ func (c *Context) Stream(reader io.Reader, contentType string) *reply {
 // StreamFunc calls send when the response is written.
 //
 //	return c.StreamFunc(send)
-func (c *Context) StreamFunc(send func(*Response) error) *reply {
-	return c.Resp.set(responseData{
+func (c *Context) StreamFunc(send func(*Context) error) *reply {
+	return c.response.set(responseData{
 		status: http.StatusOK,
 		produce: func(c *Context) error {
-			return unwrapReply(send(&c.Resp))
+			return unwrapReply(send(c))
 		},
 	})
 }
@@ -209,7 +207,7 @@ func (c *Context) StreamFunc(send func(*Response) error) *reply {
 //
 //	return c.Download("reports/latest.pdf", "report.pdf")
 func (c *Context) Download(name, filename string) *reply {
-	return c.Resp.set(responseData{
+	return c.response.set(responseData{
 		status:      http.StatusOK,
 		isFile:      true,
 		file:        name,
@@ -221,13 +219,13 @@ func (c *Context) Download(name, filename string) *reply {
 //
 //	return c.File("avatar.png").Header("Cache-Control", "no-cache")
 func (c *Context) File(name string) *reply {
-	return c.Resp.set(responseData{status: http.StatusOK, isFile: true, file: name})
+	return c.response.set(responseData{status: http.StatusOK, isFile: true, file: name})
 }
 
 // serveFile lets net/http resolve HEAD, range and conditional requests.
 func (c *Context) serveFile(name string) {
-	target := &c.Resp
-	if files := c.Files(); files != nil {
+	target := &c.response
+	if files := c.kernel.Files; files != nil {
 		http.ServeFileFS(target, c.Req.raw, files, name)
 	} else {
 		http.ServeFile(target, c.Req.raw, name)
@@ -248,25 +246,20 @@ func (c *Context) release() {
 
 	clear(c.values)
 	clear(c.probe.header)
-	clear(c.Resp.header)
+	clear(c.response.header)
+	header := c.response.header
 	*c = Context{
-		values: c.values,
-		probe:  probe{header: c.probe.header},
-		Resp:   Response{header: c.Resp.header},
+		values:   c.values,
+		probe:    probe{header: c.probe.header},
+		response: response{header: header},
 	}
 	contexts.Put(c)
 }
 
 func (k *Kernel) acquire(r *http.Request, w http.ResponseWriter, config *Config) *Context {
 	c := contexts.Get().(*Context)
-	var id string
-	if config.RequestID {
-		id = requestID(r.Header)
-		r = r.WithContext(withRequestID(r.Context(), id))
-	}
 	c.Req = Request{
 		raw:                       r,
-		id:                        id,
 		limits:                    config.Limits,
 		multipartMemory:           config.MultipartMemory,
 		disallowUnknownJSONFields: config.DisallowUnknownJSONFields,
@@ -277,9 +270,16 @@ func (k *Kernel) acquire(r *http.Request, w http.ResponseWriter, config *Config)
 	if c.Req.bodyTimeout > 0 {
 		c.Req.deadlineWriter = w
 	}
-	c.Resp.writer = w
-	c.Resp.head = r.Method == http.MethodHead
-	c.Resp.ctx = c
+	header := c.response.header
+	if header == nil {
+		header = make(http.Header, 8)
+	}
+	c.response = response{
+		ctx:    c,
+		writer: w,
+		header: header,
+		head:   r.Method == http.MethodHead,
+	}
 	c.kernel = k
 
 	return c

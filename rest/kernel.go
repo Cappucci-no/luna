@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"net/http"
 	"runtime/debug"
-	"time"
 )
 
 var errNoErrorReply = errors.New("rest: error handler declared no reply")
@@ -113,39 +112,7 @@ func (k *Kernel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c := k.acquire(r, w, config)
 	defer c.release()
 
-	if config.AccessLog {
-		logger := k.logger()
-		if logger.Enabled(r.Context(), config.AccessLogLevel) {
-			defer k.record(c, time.Now(), config.AccessLogLevel, logger)
-		}
-	}
-
 	k.serve(c, handler)
-}
-
-func (k *Kernel) record(c *Context, start time.Time, level slog.Level, logger *slog.Logger) {
-	path := c.Req.Path()
-	status := c.Resp.StatusCode()
-	if !c.Resp.Committed() {
-		status = http.StatusInternalServerError
-	}
-	var storage [7]slog.Attr
-	attrs := append(storage[:0],
-		slog.String("method", c.Req.Method()),
-		slog.String("path", path),
-		slog.Int("status", status),
-		slog.Float64("duration_ms", float64(time.Since(start).Microseconds())/1000),
-	)
-	if id := c.Req.ID(); id != "" {
-		attrs = append(attrs, slog.String("request_id", id))
-	}
-	if route := c.Route(); route != "" && route != path {
-		attrs = append(attrs, slog.String("route", route))
-	}
-	if size := c.Resp.Size(); size > 0 {
-		attrs = append(attrs, slog.Int64("size", size))
-	}
-	logger.LogAttrs(c.Req.Context(), level, "request completed", attrs...)
 }
 
 func (k *Kernel) serve(c *Context, handler Handler) {
@@ -158,7 +125,8 @@ func (k *Kernel) serve(c *Context, handler Handler) {
 			return nil
 		})
 		if err != nil {
-			k.fail(c, err)
+			k.report(c, err)
+			k.abort(c)
 			return
 		}
 	}
@@ -167,11 +135,18 @@ func (k *Kernel) serve(c *Context, handler Handler) {
 		return handler.handle(c)
 	})
 	if err != nil {
-		k.fail(c, err)
-		return
+		if c.response.result.err != nil {
+			k.abort(c)
+			return
+		}
+		if unhandledError(err) != nil {
+			k.report(c, err)
+			k.abort(c)
+			return
+		}
 	}
 
-	if c.Resp.Committed() {
+	if c.response.Committed() {
 		return
 	}
 
@@ -180,77 +155,34 @@ func (k *Kernel) serve(c *Context, handler Handler) {
 		return
 	}
 
-	if c.Resp.Committed() {
+	if c.response.Committed() {
 		k.report(c, err)
 		panic(http.ErrAbortHandler)
 	}
 
-	k.fail(c, err)
+	if err != nil {
+		k.logBoundaryFailure(c, "response failed", "write_error", err, err)
+		k.reportToHook(c, err)
+	}
+	k.fallback(c)
 }
 
 func (k *Kernel) writeResponse(c *Context, stage string) error {
 	return k.run(c, stage, func() error {
-		return c.Resp.write()
+		return c.response.write()
 	})
 }
 
-func (k *Kernel) fail(c *Context, err error) {
-	if c.Resp.Committed() {
-		k.report(c, err)
+func (k *Kernel) abort(c *Context) {
+	if c.response.Committed() {
 		return
-	}
-
-	handlerErr := k.run(c, "error handler panic", func() error {
-		return k.Errors.Handle(c, err)
-	})
-	if handlerErr == nil && !c.Resp.declared() && !c.Resp.Committed() {
-		handlerErr = errNoErrorReply
-	}
-
-	if handlerErr != nil {
-		k.logBoundaryFailure(c, "error handler failed", "handler_error", err, handlerErr)
-		k.reportToHook(c, err)
-		k.reportToHook(c, handlerErr)
-		if c.Resp.Committed() {
-			panic(http.ErrAbortHandler)
-		}
-
-		k.fallback(c)
-		return
-	}
-
-	originalReported := false
-	if c.Resp.StatusCode() >= http.StatusInternalServerError {
-		k.report(c, err)
-		originalReported = true
-	}
-	if c.Resp.Committed() {
-		return
-	}
-
-	writeErr := k.writeResponse(c, "error response panic")
-	if writeErr == nil {
-		return
-	}
-	k.logBoundaryFailure(c, "error response failed", "write_error", err, writeErr)
-	if !originalReported {
-		k.reportToHook(c, err)
-	}
-	k.reportToHook(c, writeErr)
-	if c.Resp.Committed() {
-		panic(http.ErrAbortHandler)
 	}
 
 	k.fallback(c)
 }
 
 func (k *Kernel) fallback(c *Context) {
-	c.Resp.resetFallback()
-	c.Resp.pending = responseData{
-		status:      http.StatusInternalServerError,
-		contentType: "application/json",
-		body:        []byte(`{"message":"Internal Server Error"}`),
-	}
+	c.response.setFallback()
 
 	if err := k.writeResponse(c, "fallback response panic"); err != nil {
 		k.logger().ErrorContext(c.Req.Context(), "fallback response write failed",
@@ -270,6 +202,10 @@ func (p *panicFailure) Error() string {
 	return fmt.Sprintf("rest: %s: %v", p.stage, p.cause)
 }
 
+func (p *panicFailure) Unwrap() error {
+	return p.cause
+}
+
 func (k *Kernel) run(c *Context, stage string, fn func() error) (err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -279,7 +215,7 @@ func (k *Kernel) run(c *Context, stage string, fn func() error) (err error) {
 			}
 
 			failure := &panicFailure{stage: stage, cause: cause, stack: debug.Stack()}
-			if c.Resp.Committed() {
+			if c.response.Committed() {
 				k.report(c, failure)
 				panic(http.ErrAbortHandler)
 			}

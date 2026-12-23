@@ -42,21 +42,21 @@
 <path d="M1023 422V467" stroke="#637691" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
 <rect x="52" y="469" width="716" height="84" rx="13" fill="#e2f6f1" stroke="#97d5c8" stroke-width="1.5"/>
 <text x="410.0" y="503" text-anchor="middle" font-size="20" font-weight="650" fill="#096558">Context   /   业务入口</text>
-<text x="410.0" y="530" text-anchor="middle" font-size="16" font-weight="400" fill="#435872">c.Req 读取请求     ·     c.Resp 控制写入     ·     c.JSON 等方法声明响应</text>
+<text x="410.0" y="530" text-anchor="middle" font-size="16" font-weight="400" fill="#435872">c.Req 读取请求     ·     c.Header/Status 控制响应     ·     c.JSON 等方法声明响应</text>
 <text x="410" y="582" text-anchor="middle" font-size="16" font-weight="500" fill="#096558">Context 贯穿整个请求，完成后归还对象池</text>
 <rect x="818" y="602" width="410" height="84" rx="13" fill="#ffffff" stroke="#cdd9e7" stroke-width="1.5"/>
 <text x="1023.0" y="636" text-anchor="middle" font-size="20" font-weight="650" fill="#172e4d">执行链返回</text>
 <text x="1023.0" y="663" text-anchor="middle" font-size="16" font-weight="400" fill="#435872">unwrapReply 提取错误，中间件逐层返回</text>
 <path d="M1023 553V600" stroke="#637691" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
 <rect x="52" y="602" width="716" height="84" rx="13" fill="#ffffff" stroke="#cdd9e7" stroke-width="1.5"/>
-<text x="410.0" y="636" text-anchor="middle" font-size="20" font-weight="650" fill="#172e4d">直接输出   /   c.Resp.Write、Flush 或标准库 Handler</text>
+<text x="410.0" y="636" text-anchor="middle" font-size="20" font-weight="650" fill="#172e4d">直接输出 / c.Write、c.WriteHeader、Flush 或标准库 Handler</text>
 <text x="410.0" y="663" text-anchor="middle" font-size="16" font-weight="400" fill="#435872">可以提前提交。提交后发生错误只能记录或中止传输。</text>
 <path d="M102 553V600" stroke="#637691" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
 <rect x="52" y="752" width="350" height="84" rx="13" fill="#e2f6f1" stroke="#97d5c8" stroke-width="1.5"/>
 <text x="227.0" y="786" text-anchor="middle" font-size="20" font-weight="650" fill="#096558">待提交响应</text>
 <text x="227.0" y="813" text-anchor="middle" font-size="16" font-weight="400" fill="#435872">状态、响应头、内容或延迟生产函数</text>
 <rect x="462" y="752" width="353" height="84" rx="13" fill="#e8f1ff" stroke="#adc7ec" stroke-width="1.5"/>
-<text x="638.5" y="786" text-anchor="middle" font-size="20" font-weight="650" fill="#194b91">Kernel → Response</text>
+<text x="638.5" y="786" text-anchor="middle" font-size="20" font-weight="650" fill="#194b91">Kernel → 响应提交</text>
 <text x="638.5" y="813" text-anchor="middle" font-size="16" font-weight="400" fill="#435872">执行回调、校验并提交响应</text>
 <rect x="875" y="752" width="353" height="84" rx="13" fill="#fff1e7" stroke="#f0c4a5" stroke-width="1.5"/>
 <text x="1051.5" y="786" text-anchor="middle" font-size="20" font-weight="650" fill="#a04419">Errors.Handle</text>

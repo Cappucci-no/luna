@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Cappucci-no/luna/log"
+	"github.com/Cappucci-no/luna/middleware"
 	"github.com/Cappucci-no/luna/rest"
 )
 
@@ -226,15 +227,17 @@ func TestAccessLogIncludesRequestContextAttributes(t *testing.T) {
 	options.Configure = func(c *Config) {
 		c.App.Name = "orders"
 		c.App.Env = "local"
-		c.REST.RequestID = true
-		c.REST.AccessLog = true
 	}
 	options.Logger = slog.New(slog.NewJSONHandler(&out, nil))
 	options.Middleware = func(m *rest.Chain) {
-		m.Append(func(c *rest.Context, next rest.Handler) error {
-			c.Req.SetContext(log.With(c.Req.Context(), "tenant", "acme"))
-			return next(c)
-		})
+		m.Append(
+			middleware.RequestID(),
+			func(c *rest.Context, next rest.Handler) error {
+				c.Req.SetContext(log.With(c.Req.Context(), "tenant", "acme"))
+				return next(c)
+			},
+			middleware.AccessLog(nil),
+		)
 	}
 
 	app := New(options)
@@ -305,9 +308,11 @@ func TestApplicationLoggerPreservesWrappedHandlerSources(t *testing.T) {
 	options := Options{}
 	options.Configure = func(c *Config) {
 		c.App.Name = "orders"
-		c.REST.RequestID = true
 	}
 	options.Logger = supplied
+	options.Middleware = func(m *rest.Chain) {
+		m.Append(middleware.RequestID())
+	}
 	app := New(options)
 	app.Get("/orders", func(c *rest.Context) error {
 		app.Logger().InfoContext(c.Req.Context(), "order loaded")
@@ -352,9 +357,9 @@ func TestStandaloneKernelAccessLogIncludesRequestID(t *testing.T) {
 	t.Run("plain logger", func(t *testing.T) {
 		var out bytes.Buffer
 		kernel := &rest.Kernel{
-			Config:  &rest.Config{RequestID: true, AccessLog: true, AccessLogLevel: slog.LevelInfo},
-			Logger:  slog.New(slog.NewJSONHandler(&out, nil)),
-			Handler: func(c *rest.Context) error { return c.Text(c.Req.ID()) },
+			Logger: slog.New(slog.NewJSONHandler(&out, nil)),
+			Handler: rest.Handler(func(c *rest.Context) error { return c.Text(c.Req.ID()) }).
+				Through(middleware.RequestID(), middleware.AccessLog(nil)),
 		}
 
 		serveKernel(t, kernel)
@@ -368,12 +373,11 @@ func TestStandaloneKernelAccessLogIncludesRequestID(t *testing.T) {
 	t.Run("context-aware handler", func(t *testing.T) {
 		var out bytes.Buffer
 		kernel := &rest.Kernel{
-			Config: &rest.Config{RequestID: true, AccessLog: true, AccessLogLevel: slog.LevelInfo},
 			Logger: slog.New(log.Handler(slog.NewJSONHandler(&out, nil), requestAttrs)),
-			Handler: func(c *rest.Context) error {
+			Handler: rest.Handler(func(c *rest.Context) error {
 				c.Logger().InfoContext(c.Req.Context(), "order loaded")
 				return c.Text(c.Req.ID())
-			},
+			}).Through(middleware.RequestID(), middleware.AccessLog(nil)),
 		}
 
 		serveKernel(t, kernel)

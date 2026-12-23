@@ -27,13 +27,13 @@ func TestAppRoutingAndMiddleware(t *testing.T) {
 	options := Options{}
 	options.Middleware = func(m *rest.Chain) {
 		m.Append(func(c *rest.Context, next rest.Handler) error {
-			c.Resp.Header().Set("X-Global", "yes")
+			c.Header().Set("X-Global", "yes")
 			return next(c)
 		})
 	}
 	app := New(options)
 	app.Prefix("/api").Middleware(func(c *rest.Context, next rest.Handler) error {
-		c.Resp.Header().Set("X-Group", "yes")
+		c.Header().Set("X-Group", "yes")
 		return next(c)
 	}).Group(func(api *rest.Router) {
 		api.Get("/users/{id}", func(c *rest.Context) error { return c.Text(c.Req.Param("id")) })
@@ -107,7 +107,7 @@ func TestAppCustomErrorMapping(t *testing.T) {
 func TestAppMiddlewareCreatesRouteScope(t *testing.T) {
 	app := New()
 	app.Middleware(func(c *rest.Context, next rest.Handler) error {
-		c.Resp.Header().Set("X-Auth", "yes")
+		c.Header().Set("X-Auth", "yes")
 		return next(c)
 	}).Get("/private", func(c *rest.Context) error { return c.NoContent() })
 	app.Get("/public", func(c *rest.Context) error { return c.NoContent() })

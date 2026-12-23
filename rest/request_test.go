@@ -35,7 +35,7 @@ func TestRequestSetContextReplacesContext(t *testing.T) {
 		return next(c)
 	})
 
-	handler := serveStandard(t, mux)
+	handler := mux
 
 	if response := serve(handler, http.MethodGet, "/attached", "", ""); response.Code != http.StatusNoContent {
 		t.Fatalf("status: %d", response.Code)

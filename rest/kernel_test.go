@@ -1,7 +1,6 @@
 package rest_test
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -24,14 +23,6 @@ func quietLogs(t *testing.T) {
 
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
-	t.Cleanup(func() { slog.SetDefault(previous) })
-}
-
-func captureLogs(t *testing.T, buffer *bytes.Buffer) {
-	t.Helper()
-
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(buffer, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 }
 
@@ -108,12 +99,6 @@ func (m *testHarness) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 	m.kernel.ServeHTTP(w, request)
 }
 
-func serveStandard(t *testing.T, mux *testHarness) *testHarness {
-	t.Helper()
-
-	return mux
-}
-
 func serve(mux http.Handler, method, target, contentType, body string) *httptest.ResponseRecorder {
 	request := httptest.NewRequest(method, target, strings.NewReader(body))
 	if contentType != "" {
@@ -145,7 +130,7 @@ func TestDispatchMatchesServeMux(t *testing.T) {
 	kernel := rest.New(rest.Options{
 		Routes: func(r *rest.Router) {
 			r.Get("/users/{id}", func(c *rest.Context) error {
-				c.Resp.Header().Set("X-User", c.Req.Param("id"))
+				c.Header().Set("X-User", c.Req.Param("id"))
 				return c.NoContent()
 			})
 		},
@@ -193,7 +178,7 @@ func TestReplies(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			mux := newMux()
 			mux.Router.Get("/", test.handler)
-			handler := serveStandard(t, mux)
+			handler := mux
 
 			response := serve(handler, "GET", "/", "", "")
 			if response.Code != test.status || response.Body.String() != test.body {
@@ -218,7 +203,7 @@ func TestStandardMissesUseStandardSemantics(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			mux := newMux()
 			mux.Router.Get("/users", func(c *rest.Context) error { return c.NoContent() })
-			handler := serveStandard(t, mux)
+			handler := mux
 
 			response := serve(handler, test.method, test.path, "", "")
 			if response.Code != test.status || response.Body.String() != test.body {
@@ -235,7 +220,7 @@ func TestStandardMissesUseStandardSemantics(t *testing.T) {
 func TestBusinessErrorBecomesJSON500(t *testing.T) {
 	mux := newMux()
 	mux.Router.Get("/", func(c *rest.Context) error { return errors.New("secret") })
-	handler := serveStandard(t, mux)
+	handler := mux
 
 	response := serve(handler, "GET", "/", "", "")
 	if response.Code != 500 || response.Body.String() != `{"message":"Internal Server Error"}` {
@@ -265,7 +250,7 @@ func TestJSONBinding(t *testing.T) {
 
 		return c.JSON(input)
 	})
-	handler := serveStandard(t, mux)
+	handler := mux
 
 	response := serve(handler, "POST", "/users", "application/json", `{"name":"Ada","email":"ada@example.com"}`)
 	if response.Code != 200 || response.Body.String() != `{"name":"Ada","email":"ada@example.com"}` {
@@ -280,7 +265,7 @@ func TestValidationErrorBecomes422(t *testing.T) {
 
 		return err
 	})
-	handler := serveStandard(t, mux)
+	handler := mux
 
 	response := serve(handler, "POST", "/users", "application/json", `{"email":"bad"}`)
 	if response.Code != 422 {
@@ -291,7 +276,7 @@ func TestValidationErrorBecomes422(t *testing.T) {
 func TestConcurrentRequests(t *testing.T) {
 	mux := newMux()
 	mux.Router.Get("/users/{id}", func(c *rest.Context) error { return c.Text(c.Req.Param("id")) })
-	handler := serveStandard(t, mux)
+	handler := mux
 
 	var group sync.WaitGroup
 	for i := range 32 {

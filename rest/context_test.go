@@ -1,10 +1,10 @@
 package rest_test
 
 import (
-	"errors"
-	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"testing/fstest"
 
@@ -15,29 +15,19 @@ func TestContextRouteReportsPattern(t *testing.T) {
 	mux := newMux()
 	mux.Get("/users/{id}", func(c *rest.Context) error { return c.Text(c.Route()) })
 
-	response := serve(serveStandard(t, mux), "GET", "/users/7", "", "")
+	response := serve(mux, "GET", "/users/7", "", "")
 	if body := response.Body.String(); body != "/users/{id}" {
 		t.Fatalf("route = %q, want the pattern", body)
 	}
 }
 
-func TestContextFilesReadsConfiguredFS(t *testing.T) {
+func TestContextFileServesConfiguredFS(t *testing.T) {
 	mux := newMux(rest.Options{
-		Files: fstest.MapFS{"greeting.txt": &fstest.MapFile{Data: []byte("hello from fs")}},
+		Files: fstest.MapFS{
+			"greeting.txt": &fstest.MapFile{Data: []byte("hello from fs")},
+		},
 	})
-	mux.Router.Get("/", func(c *rest.Context) error {
-		files := c.Files()
-		if files == nil {
-			return errors.New("configured filesystem is missing")
-		}
-
-		data, err := fs.ReadFile(files, "greeting.txt")
-		if err != nil {
-			return err
-		}
-
-		return c.Text(string(data))
-	})
+	mux.Router.Get("/", func(c *rest.Context) error { return c.File("greeting.txt") })
 
 	response := pass(t, mux, httptest.NewRequest("GET", "/", nil))
 	if response.Code != http.StatusOK || response.Body.String() != "hello from fs" {
@@ -45,27 +35,24 @@ func TestContextFilesReadsConfiguredFS(t *testing.T) {
 	}
 }
 
-func TestContextFilesIsNilWithoutConfiguration(t *testing.T) {
+func TestContextFileServesOSPathWithoutConfiguredFS(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "greeting.txt")
+	if err := os.WriteFile(name, []byte("hello from disk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	mux := newMux()
-	mux.Router.Get("/", func(c *rest.Context) error {
-		if c.Files() != nil {
-			return errors.New("unexpected filesystem")
-		}
+	mux.Router.Get("/", func(c *rest.Context) error { return c.File(name) })
 
-		return c.NoContent()
-	})
-
-	if response := pass(t, mux, httptest.NewRequest("GET", "/", nil)); response.Code != http.StatusNoContent {
-		t.Fatalf("status = %d, want %d", response.Code, http.StatusNoContent)
+	response := pass(t, mux, httptest.NewRequest("GET", "/", nil))
+	if response.Code != http.StatusOK || response.Body.String() != "hello from disk" {
+		t.Fatalf("response: %d %q", response.Code, response.Body.String())
 	}
 }
 
-func TestContextSeparatesRequestAndResponse(t *testing.T) {
+func TestContextImplementsResponseWriterAndSeparatesRequestHeaders(t *testing.T) {
 	k := &rest.Kernel{Handler: func(c *rest.Context) error {
-		if _, ok := any(c).(http.ResponseWriter); ok {
-			t.Fatal("Context exposes the response writer directly")
-		}
-		var w http.ResponseWriter = &c.Resp
+		var w http.ResponseWriter = c
 		w.Header().Set("X-Source", "response")
 		return c.Text(c.Req.Header("X-Source")).Status(http.StatusCreated)
 	}}

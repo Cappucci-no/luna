@@ -3,7 +3,6 @@ package rest
 import (
 	"fmt"
 	"io/fs"
-	"log/slog"
 	"time"
 )
 
@@ -13,13 +12,6 @@ type Config struct {
 	Timeout time.Duration
 
 	BodyTimeout time.Duration
-
-	// RequestID propagates an incoming request ID or generates one before Scope.
-	RequestID bool
-
-	// AccessLog records completed requests at AccessLogLevel (INFO by default).
-	AccessLog      bool
-	AccessLogLevel slog.Level
 
 	Limits Limits
 

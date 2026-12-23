@@ -124,7 +124,7 @@ func (e *Errors) Handle(c *Context, err error) error {
 		}
 	}
 
-	if err := c.Resp.prepareError(err, code); err != nil {
+	if err := c.response.prepareError(err, code); err != nil {
 		return err
 	}
 
@@ -142,13 +142,17 @@ func (e *Errors) Handle(c *Context, err error) error {
 //
 //	return rest.DefaultErrorHandler(c, err)
 func DefaultErrorHandler(c *Context, err error) error {
-	if c.Resp.phase != phaseError {
-		if err := c.Resp.prepareError(err, 0); err != nil {
+	if c.response.phase != phaseError {
+		if err := c.response.prepareError(err, 0); err != nil {
 			return err
 		}
 	}
 
-	code := c.Resp.StatusCode()
+	return renderDefaultError(c, err)
+}
+
+func renderDefaultError(c *Context, err error) error {
+	code := c.response.StatusCode()
 	body := errorBody{Message: http.StatusText(code)}
 	if code == http.StatusUnprocessableEntity {
 		if invalid, ok := errors.AsType[validation.Errors](err); ok {
@@ -157,11 +161,11 @@ func DefaultErrorHandler(c *Context, err error) error {
 		}
 	}
 
-	return c.JSON(body).err
+	return c.Status(code).JSON(body).err
 }
 
 // prepareError applies the mapping or resolves the status from the error chain.
-func (r *Response) prepareError(err error, code int) error {
+func (r *response) prepareError(err error, code int) error {
 	switch r.phase {
 	case phaseCommitted:
 		return ErrResponseCommitted
@@ -172,7 +176,7 @@ func (r *Response) prepareError(err error, code int) error {
 	if code == 0 {
 		code = statusOf(err)
 	}
-	r.reset()
+	r.reset(true)
 	r.phase = phaseError
 	r.pending.status = code
 	return nil
@@ -219,4 +223,154 @@ func requestStatus(err error, fallback int) int {
 	}
 
 	return fallback
+}
+
+// handledError marks an error tree whose response has already been rendered.
+// It keeps the original tree observable through the standard error APIs.
+type handledError struct {
+	err error
+}
+
+func (e *handledError) Error() string {
+	return e.err.Error()
+}
+
+func (e *handledError) Unwrap() error {
+	return e.err
+}
+
+// boundary normalizes returned errors and recovers panics at one composed
+// layer before control returns to an outer middleware.
+func (k *Kernel) boundary(c *Context, stage string, fn func() error) error {
+	err := k.run(c, stage, fn)
+	if err := c.response.result.err; err != nil {
+		return err
+	}
+	if err == nil {
+		return nil
+	}
+	if failure, ok := err.(*panicFailure); ok {
+		return k.recoverFailure(c, failure)
+	}
+
+	return k.normalize(c, err)
+}
+
+func (k *Kernel) recoverFailure(c *Context, failure *panicFailure) error {
+	if err := c.response.prepareError(failure, http.StatusInternalServerError); err != nil {
+		return k.errorHandlerFailed(c, failure, err)
+	}
+	if err := renderDefaultError(c, failure); err != nil {
+		return k.errorHandlerFailed(c, failure, err)
+	}
+	k.report(c, failure)
+	if c.response.Committed() {
+		return c.response.terminate(failure)
+	}
+
+	return &handledError{err: failure}
+}
+
+func (k *Kernel) normalize(c *Context, err error) error {
+	unhandled := unhandledError(err)
+	if unhandled == nil {
+		return err
+	}
+
+	if c.response.Committed() {
+		k.report(c, unhandled)
+		return c.response.terminate(err)
+	}
+
+	handlerErr := k.run(c, "error handler panic", func() error {
+		return k.Errors.Handle(c, unhandled)
+	})
+	if handlerErr == nil && c.response.phase == phaseError {
+		handlerErr = errNoErrorReply
+	}
+	if handlerErr != nil {
+		return k.errorHandlerFailed(c, unhandled, handlerErr)
+	}
+
+	if c.response.StatusCode() >= http.StatusInternalServerError {
+		k.report(c, unhandled)
+	}
+	if c.response.Committed() {
+		return c.response.terminate(err)
+	}
+
+	return &handledError{err: err}
+}
+
+func (k *Kernel) errorHandlerFailed(c *Context, original, handlerErr error) error {
+	k.logBoundaryFailure(c, "error handler failed", "handler_error", original, handlerErr)
+	k.reportToHook(c, original)
+	k.reportToHook(c, handlerErr)
+
+	return c.response.terminate(errors.Join(original, handlerErr))
+}
+
+func (r *response) terminate(err error) error {
+	r.result.err = err
+	return err
+}
+
+// unhandledError returns only the parts of err outside handledError subtrees.
+// Wrappers around entirely new errors keep their original identity; mixed
+// trees contain only their new branches.
+func unhandledError(err error) error {
+	part, _ := collectUnhandled(err)
+	return part
+}
+
+// collectUnhandled returns the unhandled portion of err and whether the tree
+// contained a handled subtree.
+func collectUnhandled(err error) (error, bool) {
+	if err == nil {
+		return nil, false
+	}
+	switch err.(type) {
+	case *handledError:
+		return nil, true
+	}
+
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		var parts []error
+		processed := false
+		for _, child := range joined.Unwrap() {
+			part, handled := collectUnhandled(child)
+			processed = processed || handled
+			if part != nil {
+				parts = append(parts, part)
+			}
+		}
+		if !processed {
+			if len(parts) == 0 {
+				return nil, false
+			}
+			return err, false
+		}
+		switch len(parts) {
+		case 0:
+			return nil, true
+		case 1:
+			return parts[0], true
+		default:
+			return errors.Join(parts...), true
+		}
+	}
+
+	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
+		child := wrapped.Unwrap()
+		if child == nil {
+			return err, false
+		}
+		part, handled := collectUnhandled(child)
+		if !handled {
+			return err, false
+		}
+		return part, true
+	}
+
+	return err, false
 }

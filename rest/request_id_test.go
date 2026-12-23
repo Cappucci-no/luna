@@ -12,19 +12,24 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/Cappucci-no/luna/middleware"
 	"github.com/Cappucci-no/luna/rest"
 )
 
 func TestRequestIDGeneratedAndPropagated(t *testing.T) {
-	mux := newMux(rest.Options{Config: func(c *rest.Config) { c.RequestID = true }})
-	mux.Get("/id", func(c *rest.Context) error {
-		return c.JSON(map[string]string{
-			"id":      c.Req.ID(),
-			"context": rest.RequestID(c.Req.Context()),
-		})
+	kernel := rest.New(rest.Options{
+		Middleware: func(chain *rest.Chain) { chain.Append(middleware.RequestID()) },
+		Routes: func(r *rest.Router) {
+			r.Get("/id", func(c *rest.Context) error {
+				return c.JSON(map[string]string{
+					"id":      c.Req.ID(),
+					"context": rest.RequestID(c.Req.Context()),
+				})
+			})
+		},
 	})
 
-	response := serve(serveStandard(t, mux), http.MethodGet, "/id", "", "")
+	response := serve(kernel, http.MethodGet, "/id", "", "")
 	if response.Code != http.StatusOK {
 		t.Fatalf("status = %d", response.Code)
 	}
@@ -44,10 +49,14 @@ func TestRequestIDGeneratedAndPropagated(t *testing.T) {
 
 func TestRequestIDPreservesReasonableIncomingHeader(t *testing.T) {
 	var received string
-	mux := newMux(rest.Options{Config: func(c *rest.Config) { c.RequestID = true }})
-	mux.Get("/id", func(c *rest.Context) error {
-		received = c.Req.ID()
-		return c.Text(received)
+	kernel := rest.New(rest.Options{
+		Middleware: func(chain *rest.Chain) { chain.Append(middleware.RequestID()) },
+		Routes: func(r *rest.Router) {
+			r.Get("/id", func(c *rest.Context) error {
+				received = c.Req.ID()
+				return c.Text(received)
+			})
+		},
 	})
 
 	ids := []string{
@@ -59,7 +68,8 @@ func TestRequestIDPreservesReasonableIncomingHeader(t *testing.T) {
 	for _, id := range ids {
 		request := httptest.NewRequest(http.MethodGet, "/id", nil)
 		request.Header.Set(rest.RequestIDHeader, id)
-		response := pass(t, mux, request)
+		response := httptest.NewRecorder()
+		kernel.ServeHTTP(response, request)
 
 		if received != id || response.Body.String() != id || response.Header().Get(rest.RequestIDHeader) != id {
 			t.Fatalf("request ID = %q, body = %q, header = %q; want %q", received, response.Body.String(), response.Header().Get(rest.RequestIDHeader), id)
@@ -69,10 +79,14 @@ func TestRequestIDPreservesReasonableIncomingHeader(t *testing.T) {
 
 func TestRequestIDReplacesUnreasonableIncomingHeader(t *testing.T) {
 	var received string
-	mux := newMux(rest.Options{Config: func(c *rest.Config) { c.RequestID = true }})
-	mux.Get("/id", func(c *rest.Context) error {
-		received = c.Req.ID()
-		return c.Text(received)
+	kernel := rest.New(rest.Options{
+		Middleware: func(chain *rest.Chain) { chain.Append(middleware.RequestID()) },
+		Routes: func(r *rest.Router) {
+			r.Get("/id", func(c *rest.Context) error {
+				received = c.Req.ID()
+				return c.Text(received)
+			})
+		},
 	})
 
 	for _, invalid := range []string{
@@ -85,7 +99,8 @@ func TestRequestIDReplacesUnreasonableIncomingHeader(t *testing.T) {
 	} {
 		request := httptest.NewRequest(http.MethodGet, "/id", nil)
 		request.Header.Set(rest.RequestIDHeader, invalid)
-		response := pass(t, mux, request)
+		response := httptest.NewRecorder()
+		kernel.ServeHTTP(response, request)
 
 		id := response.Header().Get(rest.RequestIDHeader)
 		if len(id) != 32 || received != id || id == invalid || response.Body.String() != id {
@@ -97,16 +112,22 @@ func TestRequestIDReplacesUnreasonableIncomingHeader(t *testing.T) {
 	}
 }
 
-func TestRequestIDResponseHeaderOverrideAndEmptyFallback(t *testing.T) {
-	mux := newMux(rest.Options{Config: func(c *rest.Config) { c.RequestID = true }})
-	mux.Get("/custom", func(c *rest.Context) error {
-		return c.Text(c.Req.ID()).Header(rest.RequestIDHeader, "gateway-assigned")
-	})
-	mux.Get("/empty", func(c *rest.Context) error {
-		return c.Text(c.Req.ID()).Header(rest.RequestIDHeader, "")
+func TestRequestIDResponseHeaderOverrideAndEmptySuppression(t *testing.T) {
+	kernel := rest.New(rest.Options{
+		Middleware: func(chain *rest.Chain) { chain.Append(middleware.RequestID()) },
+		Routes: func(r *rest.Router) {
+			r.Get("/custom", func(c *rest.Context) error {
+				c.Header().Set(rest.RequestIDHeader, "gateway-assigned")
+				return c.Text(c.Req.ID())
+			})
+			r.Get("/empty", func(c *rest.Context) error {
+				c.Header().Del(rest.RequestIDHeader)
+				return c.Text(c.Req.ID())
+			})
+		},
 	})
 
-	response := serve(serveStandard(t, mux), http.MethodGet, "/custom", "", "")
+	response := serve(kernel, http.MethodGet, "/custom", "", "")
 	if got := response.Header().Get(rest.RequestIDHeader); got != "gateway-assigned" {
 		t.Fatalf("custom response request ID = %q", got)
 	}
@@ -114,24 +135,28 @@ func TestRequestIDResponseHeaderOverrideAndEmptyFallback(t *testing.T) {
 		t.Fatal("handler request ID changed with the response header override")
 	}
 
-	response = serve(serveStandard(t, mux), http.MethodGet, "/empty", "", "")
+	response = serve(kernel, http.MethodGet, "/empty", "", "")
 	id := response.Body.String()
-	if id == "" || response.Header().Get(rest.RequestIDHeader) != id {
-		t.Fatalf("empty header fallback: header = %q, body = %q", response.Header().Get(rest.RequestIDHeader), id)
+	if id == "" || response.Header().Get(rest.RequestIDHeader) != "" {
+		t.Fatalf("empty explicit override: header = %q, body = %q", response.Header().Get(rest.RequestIDHeader), id)
 	}
 }
 
 func TestRequestIDIsSetForEarlyCommitAndErrorResponses(t *testing.T) {
 	quietLogs(t)
-	mux := newMux(rest.Options{Config: func(c *rest.Config) { c.RequestID = true }})
-	mux.Get("/stream", func(c *rest.Context) error {
-		return c.StreamFunc(func(r *rest.Response) error {
-			_, err := r.WriteString("hello")
-			return err
-		})
+	kernel := rest.New(rest.Options{
+		Middleware: func(chain *rest.Chain) { chain.Append(middleware.RequestID()) },
+		Routes: func(r *rest.Router) {
+			r.Get("/stream", func(c *rest.Context) error {
+				return c.StreamFunc(func(r *rest.Context) error {
+					_, err := r.WriteString("hello")
+					return err
+				})
+			})
+			r.Get("/panic", func(*rest.Context) error { panic("boom") })
+			r.Get("/only-get", func(c *rest.Context) error { return c.NoContent() })
+		},
 	})
-	mux.Get("/panic", func(*rest.Context) error { panic("boom") })
-	mux.Get("/only-get", func(c *rest.Context) error { return c.NoContent() })
 
 	for _, test := range []struct {
 		method string
@@ -143,7 +168,7 @@ func TestRequestIDIsSetForEarlyCommitAndErrorResponses(t *testing.T) {
 		{http.MethodPost, "/only-get", http.StatusMethodNotAllowed},
 		{http.MethodGet, "/panic", http.StatusInternalServerError},
 	} {
-		response := serve(mux, test.method, test.path, "", "")
+		response := serve(kernel, test.method, test.path, "", "")
 		if response.Code != test.status {
 			t.Fatalf("%s %s: status = %d, want %d", test.method, test.path, response.Code, test.status)
 		}
@@ -156,15 +181,14 @@ func TestRequestIDIsSetForEarlyCommitAndErrorResponses(t *testing.T) {
 func TestRequestIDSurvivesScopeContextReplacement(t *testing.T) {
 	var fromContext string
 	kernel := &rest.Kernel{
-		Config: &rest.Config{RequestID: true},
 		Scope: func(*rest.Request) context.Context {
 			type scopeKey struct{}
 			return context.WithValue(context.Background(), scopeKey{}, true)
 		},
-		Handler: func(c *rest.Context) error {
+		Handler: rest.Handler(func(c *rest.Context) error {
 			fromContext = rest.RequestID(c.Req.Context())
 			return c.Text(c.Req.ID())
-		},
+		}).Through(middleware.RequestID()),
 	}
 
 	request := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -184,7 +208,7 @@ func TestRequestIDIsEmptyOutsideRequestContext(t *testing.T) {
 	}
 }
 
-func TestRequestIDDisabled(t *testing.T) {
+func TestRequestIDIsOptIn(t *testing.T) {
 	kernel := rest.New(rest.Options{Routes: func(r *rest.Router) {
 		r.Get("/", func(c *rest.Context) error {
 			if c.Req.ID() != "" || rest.RequestID(c.Req.Context()) != "" {
@@ -197,25 +221,30 @@ func TestRequestIDDisabled(t *testing.T) {
 	req.Header.Set(rest.RequestIDHeader, "external")
 	w := httptest.NewRecorder()
 	kernel.ServeHTTP(w, req)
-	if w.Code != 204 || w.Header().Get(rest.RequestIDHeader) != "" {
+	if w.Code != http.StatusNoContent || w.Header().Get(rest.RequestIDHeader) != "" {
 		t.Fatal(w)
 	}
 }
 
 func TestRequestIDSurvivesSetContextReplacement(t *testing.T) {
-	mux := newMux(rest.Options{Config: func(c *rest.Config) { c.RequestID = true }})
-	mux.Get("/", func(c *rest.Context) error {
-		c.Req.SetContext(context.Background())
+	kernel := rest.New(rest.Options{
+		Middleware: func(chain *rest.Chain) { chain.Append(middleware.RequestID()) },
+		Routes: func(r *rest.Router) {
+			r.Get("/", func(c *rest.Context) error {
+				c.Req.SetContext(context.Background())
 
-		return c.JSON(map[string]string{
-			"id":      c.Req.ID(),
-			"context": rest.RequestID(c.Req.Context()),
-		})
+				return c.JSON(map[string]string{
+					"id":      c.Req.ID(),
+					"context": rest.RequestID(c.Req.Context()),
+				})
+			})
+		},
 	})
 
 	request := httptest.NewRequest(http.MethodGet, "/", nil)
 	request.Header.Set(rest.RequestIDHeader, "set-context-1")
-	response := pass(t, mux, request)
+	response := httptest.NewRecorder()
+	kernel.ServeHTTP(response, request)
 
 	var body map[string]string
 	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
@@ -227,53 +256,25 @@ func TestRequestIDSurvivesSetContextReplacement(t *testing.T) {
 	}
 }
 
-func TestRequestIDSurvivesScopePanic(t *testing.T) {
-	quietLogs(t)
-
-	handlerRan := false
-	kernel := &rest.Kernel{
-		Config: &rest.Config{RequestID: true},
-		Scope: func(*rest.Request) context.Context {
-			panic("scope boom")
-		},
-		Handler: func(*rest.Context) error {
-			handlerRan = true
-			return nil
-		},
-	}
-
-	request := httptest.NewRequest(http.MethodGet, "/", nil)
-	request.Header.Set(rest.RequestIDHeader, "scope-panic-1")
-	response := httptest.NewRecorder()
-	kernel.ServeHTTP(response, request)
-
-	if response.Code != http.StatusInternalServerError {
-		t.Fatalf("status = %d, body = %q", response.Code, response.Body.String())
-	}
-	if got := response.Header().Get(rest.RequestIDHeader); got != "scope-panic-1" {
-		t.Fatalf("request ID = %q, want scope-panic-1", got)
-	}
-	if handlerRan {
-		t.Fatal("handler ran after a scope panic")
-	}
-}
-
 func TestRequestIDConcurrentRequestsDoNotShareIDs(t *testing.T) {
-	router := newMux(rest.Options{Config: func(c *rest.Config) { c.RequestID = true }})
-	router.Get("/id/{n}", func(c *rest.Context) error {
-		runtime.Gosched()
+	kernel := rest.New(rest.Options{
+		Middleware: func(chain *rest.Chain) { chain.Append(middleware.RequestID()) },
+		Routes: func(r *rest.Router) {
+			r.Get("/id/{n}", func(c *rest.Context) error {
+				runtime.Gosched()
 
-		want := "req-" + c.Req.Param("n")
-		if id := c.Req.ID(); id != want {
-			return fmt.Errorf("request ID = %q, want %q", id, want)
-		}
-		if id := rest.RequestID(c.Req.Context()); id != want {
-			return fmt.Errorf("context request ID = %q, want %q", id, want)
-		}
+				want := "req-" + c.Req.Param("n")
+				if id := c.Req.ID(); id != want {
+					return fmt.Errorf("request ID = %q, want %q", id, want)
+				}
+				if id := rest.RequestID(c.Req.Context()); id != want {
+					return fmt.Errorf("context request ID = %q, want %q", id, want)
+				}
 
-		return c.Text(want)
+				return c.Text(want)
+			})
+		},
 	})
-	handler := serveStandard(t, router)
 
 	const requests = 64
 	var wg sync.WaitGroup
@@ -287,7 +288,7 @@ func TestRequestIDConcurrentRequestsDoNotShareIDs(t *testing.T) {
 			request := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/id/%d", i), nil)
 			request.Header.Set(rest.RequestIDHeader, id)
 			response := httptest.NewRecorder()
-			handler.ServeHTTP(response, request)
+			kernel.ServeHTTP(response, request)
 
 			if response.Code != http.StatusOK || response.Body.String() != id ||
 				response.Header().Get(rest.RequestIDHeader) != id {

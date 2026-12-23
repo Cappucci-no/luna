@@ -35,9 +35,6 @@ func TestDefaultConfigPinsRequestPolicy(t *testing.T) {
 	if !config.DisallowUnknownJSONFields {
 		t.Fatal("unknown JSON fields must be rejected by default")
 	}
-	if config.RequestID || config.AccessLog {
-		t.Fatal("request ID and access log must be opt-in")
-	}
 }
 
 func TestOptionsConfigAppliesBodyLimit(t *testing.T) {
@@ -46,7 +43,7 @@ func TestOptionsConfigAppliesBodyLimit(t *testing.T) {
 	})
 	mux.Post("/", jsonName)
 
-	response := serve(serveStandard(t, mux), "POST", "/", "application/json", `{"name":"luna"}`)
+	response := serve(mux, "POST", "/", "application/json", `{"name":"luna"}`)
 	if response.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("status = %d, want %d: %s", response.Code, http.StatusRequestEntityTooLarge, response.Body.String())
 	}
@@ -70,7 +67,7 @@ func TestRouteLimitsOverrideConfig(t *testing.T) {
 	mux.Post("/tight", jsonName).Limits(rest.Limits{Body: 4})
 	mux.Post("/wide", jsonName)
 
-	handler := serveStandard(t, mux)
+	handler := mux
 	if response := serve(handler, "POST", "/tight", "application/json", `{"name":"luna"}`); response.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("tight route = %d, want %d", response.Code, http.StatusRequestEntityTooLarge)
 	}
@@ -112,7 +109,7 @@ func TestRouteLimitsCapFormShape(t *testing.T) {
 			mux := newMux()
 			mux.Post("/", read).Limits(test.limits)
 
-			response := serve(serveStandard(t, mux), "POST", "/", test.contentType, test.body)
+			response := serve(mux, "POST", "/", test.contentType, test.body)
 			if response.Code != http.StatusRequestEntityTooLarge {
 				t.Fatalf("status = %d, want %d: %s", response.Code, http.StatusRequestEntityTooLarge, response.Body.String())
 			}
@@ -128,7 +125,7 @@ func TestRouteTimeoutBoundsHandler(t *testing.T) {
 		return c.Req.Context().Err()
 	}).Timeout(10 * time.Millisecond)
 
-	response := serve(serveStandard(t, mux), "GET", "/slow", "", "")
+	response := serve(mux, "GET", "/slow", "", "")
 	if response.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want %d: %s", response.Code, http.StatusServiceUnavailable, response.Body.String())
 	}
@@ -147,7 +144,7 @@ func TestRouteTimeoutZeroDisablesDeadline(t *testing.T) {
 		return c.Text("done")
 	}).Timeout(0)
 
-	response := serve(serveStandard(t, mux), "GET", "/stream", "", "")
+	response := serve(mux, "GET", "/stream", "", "")
 	if response.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d: %s", response.Code, http.StatusOK, response.Body.String())
 	}
@@ -168,14 +165,14 @@ func TestRouteTimeoutContextLivesThroughDeferredResponse(t *testing.T) {
 	}})
 	mux.Get("/", func(c *rest.Context) error {
 		requestContext = c.Req.Context()
-		return c.StreamFunc(func(r *rest.Response) error {
+		return c.StreamFunc(func(r *rest.Context) error {
 			responseWriteErr = requestContext.Err()
 			_, err := r.WriteString("ok")
 			return err
 		})
 	}).Timeout(time.Second)
 
-	response := serve(serveStandard(t, mux), "GET", "/", "", "")
+	response := serve(mux, "GET", "/", "", "")
 	if response.Code != http.StatusOK || response.Body.String() != "ok" {
 		t.Fatalf("response: %d %q", response.Code, response.Body.String())
 	}

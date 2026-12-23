@@ -21,9 +21,6 @@ func configure(c *luna.Config) {
 	r := &c.REST
 	r.Timeout = env.Duration("REST_TIMEOUT", r.Timeout)
 	r.BodyTimeout = env.Duration("SERVER_BODY_TIMEOUT", r.BodyTimeout)
-	r.RequestID = env.Bool("REST_REQUEST_ID", true)
-	r.AccessLog = env.Bool("REST_ACCESS_LOG", true)
-	r.AccessLogLevel = logLevel("REST_ACCESS_LOG_LEVEL", r.AccessLogLevel)
 	r.DisallowUnknownJSONFields = env.Bool("REST_DISALLOW_UNKNOWN_JSON_FIELDS", r.DisallowUnknownJSONFields)
 	r.MultipartMemory = env.Int64("REST_MULTIPART_MEMORY", r.MultipartMemory)
 	r.Limits.Body = env.Int64("REST_MAX_BODY_BYTES", r.Limits.Body)
