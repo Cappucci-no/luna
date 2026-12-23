@@ -1,6 +1,7 @@
 package luna
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"log/slog"
@@ -86,21 +87,32 @@ func DefaultConfig() Config {
 }
 
 func buildLogger(config Config, supplied *slog.Logger) (*slog.Logger, error) {
-	var (
-		logger *slog.Logger
-		err    error
-	)
+	logger := supplied
+	var err error
 
-	if supplied != nil {
-		logger = slog.New(log.Handler(supplied.Handler()))
-	} else {
+	if logger == nil {
 		logger, err = config.Log.logger(os.Stderr)
 		if err != nil {
 			logger = slog.Default()
 		}
 	}
 
-	return logger.With("app", config.App.Name, "env", config.App.Env), err
+	logger = slog.New(log.Handler(logger.Handler(), requestAttrs))
+
+	return logger.With(
+		"app", config.App.Name,
+		"env", config.App.Env,
+	), err
+}
+
+func requestAttrs(ctx context.Context) []slog.Attr {
+	if id := rest.RequestID(ctx); id != "" {
+		return []slog.Attr{
+			slog.String("request_id", id),
+		}
+	}
+
+	return nil
 }
 
 func (c LogConfig) logger(out io.Writer) (*slog.Logger, error) {
@@ -118,5 +130,5 @@ func (c LogConfig) logger(out io.Writer) (*slog.Logger, error) {
 		return nil, fmt.Errorf("luna: unsupported log format %q", c.Format)
 	}
 
-	return slog.New(log.Handler(handler)), nil
+	return slog.New(handler), nil
 }

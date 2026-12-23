@@ -5,18 +5,24 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"net/http"
-
-	"github.com/Cappucci-no/luna/internal/requestid"
 )
 
 // RequestIDHeader is the HTTP header used to read an incoming request ID and
 // return the active request ID on responses.
 const RequestIDHeader = "X-Request-Id"
 
+type requestIDKey struct{}
+
 // RequestID returns the request ID carried by ctx, or "" when ctx is not
 // associated with an HTTP request.
 func RequestID(ctx context.Context) string {
-	return requestid.From(ctx)
+	id, _ := ctx.Value(requestIDKey{}).(string)
+
+	return id
+}
+
+func withRequestID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, requestIDKey{}, id)
 }
 
 func requestID(header http.Header) string {

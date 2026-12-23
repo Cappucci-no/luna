@@ -20,17 +20,12 @@ type Runtime interface {
 // ServicesBuilder builds the services shared by all requests.
 type ServicesBuilder func(Runtime) (any, error)
 
-// BuildServices adapts a typed constructor for Options.Services.
+// Services adapts a typed constructor for Options.Services.
 //
-//	builder := luna.BuildServices(services.New)
-func BuildServices[T any](build func(Runtime) (T, error)) ServicesBuilder {
+//	builder := luna.Services(services.New)
+func Services[T any](build func(Runtime) (T, error)) ServicesBuilder {
 	return func(runtime Runtime) (any, error) {
-		services, err := build(runtime)
-		if err != nil {
-			return nil, err
-		}
-
-		return services, nil
+		return build(runtime)
 	}
 }
 
@@ -39,13 +34,11 @@ type servicesKey struct{}
 // buildServices runs after route compilation and before the first request.
 // A builder that wires dependencies directly leaves the request scope empty.
 func (app *App) buildServices() error {
-	build := app.builder
-	app.builder = nil
-	if build == nil {
+	if app.builder == nil {
 		return nil
 	}
 
-	services, err := build(app)
+	services, err := app.builder(app)
 	if err != nil {
 		return fmt.Errorf("luna: build services: %w", err)
 	}

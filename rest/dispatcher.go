@@ -153,15 +153,13 @@ func (d *dispatcher) dispatch(c *Context) error {
 	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther,
 		http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
 		if location := p.header.Get("Location"); location != "" {
-			c.Header("Location", location)
-			c.Status(status)
-			return nil
+			return c.Redirect(location).Status(status)
 		}
 	case http.StatusNotFound:
 		return errNotFound
 	case http.StatusMethodNotAllowed:
 		if allow := p.header.Get("Allow"); allow != "" {
-			c.Response.writer.Header().Set("Allow", allow)
+			c.Resp.writer.Header().Set("Allow", allow)
 		}
 
 		return errMethodNotAllowed

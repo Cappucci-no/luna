@@ -37,7 +37,7 @@ func Register(r *rest.Router, users *user.Store) {
 			return err
 		}
 
-		return c.Status(http.StatusCreated).Header("X-Created", "true").JSON(created)
+		return c.JSON(created).Status(http.StatusCreated).Header("X-Created", "true")
 	})
 
 	r.Get("/search", func(c *rest.Context) error {

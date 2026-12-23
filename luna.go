@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"slices"
 	"sync"
 
 	"github.com/Cappucci-no/luna/rest"
@@ -34,32 +35,27 @@ type App struct {
 	hooks        []func(context.Context) error
 }
 
-// Options configures a Luna application. Configure is the common entry point
-// for module-oriented applications; the remaining fields mirror the package's
-// component composition.
+// Options assembles the application. Configure receives fresh default settings.
 type Options struct {
-	Config     *Config
-	Configure  func(*Config)
-	Routes     func(*rest.Router)
-	Middleware func(*Middleware)
-	Errors     func(*rest.Errors)
-	Services   ServicesBuilder
-	Logger     *slog.Logger
-	Views      rest.Views
-	Files      fs.FS
-}
+	Configure func(*Config)
 
-// Middleware configures application-level HTTP middleware and the trusted
-// reverse proxies used to determine client IP addresses.
-type Middleware struct {
-	Global  rest.Chain
-	Proxies []string
+	Routes     func(*rest.Router)
+	Middleware func(*rest.Chain)
+	Errors     func(*rest.Errors)
+	Proxies    []string
+
+	Services ServicesBuilder
+	Logger   *slog.Logger
+	Views    rest.Views
+	Files    fs.FS
 }
 
 // New assembles configuration, router declarations, middleware configuration,
 // and error mappings. It does not listen, connect to services, or compile the
-// route table; those startup steps happen once in Run, Serve, or the first
-// direct ServeHTTP call.
+// route table. Startup runs once in Run, Serve, or the first ServeHTTP call.
+// New leaves environment and file loading to the application.
+//
+//	app := luna.New()
 func New(options ...Options) *App {
 	if len(options) > 1 {
 		panic("luna: New accepts at most one Options")
@@ -70,12 +66,9 @@ func New(options ...Options) *App {
 		opts = options[0]
 	}
 
-	config := DefaultConfig()
-	if opts.Config != nil {
-		config = *opts.Config
-	}
+	cfg := DefaultConfig()
 	if opts.Configure != nil {
-		opts.Configure(&config)
+		opts.Configure(&cfg)
 	}
 
 	router := rest.NewRouter()
@@ -83,33 +76,32 @@ func New(options ...Options) *App {
 		opts.Routes(router)
 	}
 
-	var configured Middleware
+	var global rest.Chain
 	if opts.Middleware != nil {
-		opts.Middleware(&configured)
+		opts.Middleware(&global)
 	}
-	global := append(rest.Chain(nil), configured.Global...)
 
 	var errorConfig rest.Errors
 	if opts.Errors != nil {
 		opts.Errors(&errorConfig)
 	}
 
-	logger, logErr := buildLogger(config, opts.Logger)
-	trusted, proxyErr := rest.ParseProxies(configured.Proxies...)
+	logger, logErr := buildLogger(cfg, opts.Logger)
+	trusted, proxyErr := rest.ParseProxies(opts.Proxies...)
 
 	startupErr := errors.Join(
+		cfg.Server.validate(),
+		cfg.REST.Validate(),
 		logErr,
-		config.Server.validate(),
-		config.REST.Validate(),
 		proxyErr,
 		validateGlobal(global),
 	)
 
 	app := &App{
 		Router:  router,
-		config:  config,
+		config:  cfg,
 		builder: opts.Services,
-		global:  global,
+		global:  slices.Clone(global),
 		kernel: rest.Kernel{
 			Logger:  logger,
 			Errors:  errorConfig,
@@ -181,6 +173,8 @@ func (app *App) OnShutdown(hook func(context.Context) error) {
 
 func (app *App) prepare() error {
 	app.buildOnce.Do(func() {
+		defer func() { app.builder = nil }()
+
 		if app.startupErr != nil {
 			app.startupErr = fmt.Errorf("luna: application startup: %w", app.startupErr)
 			return

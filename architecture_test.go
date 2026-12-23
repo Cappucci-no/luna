@@ -21,7 +21,7 @@ import (
 
 func TestNewDefersRouteCompilationAndServiceBuilds(t *testing.T) {
 	var builds atomic.Int32
-	app := New(Options{Services: BuildServices(func(Runtime) (*appServices, error) {
+	app := New(Options{Services: Services(func(Runtime) (*appServices, error) {
 		builds.Add(1)
 		return &appServices{Name: "ready"}, nil
 	})})
@@ -67,7 +67,7 @@ func TestNewDefersRouteCompilationAndServiceBuilds(t *testing.T) {
 
 func TestRouteCompilationFailureIsReturnedAndSkipsServiceBuild(t *testing.T) {
 	var builds atomic.Int32
-	app := New(Options{Services: BuildServices(func(Runtime) (*appServices, error) {
+	app := New(Options{Services: Services(func(Runtime) (*appServices, error) {
 		builds.Add(1)
 		return &appServices{Name: "unused"}, nil
 	})})
@@ -92,9 +92,7 @@ func TestRouteCompilationFailureIsReturnedAndSkipsServiceBuild(t *testing.T) {
 }
 
 func TestInvalidProxyConfigurationIsAStartupError(t *testing.T) {
-	app := New(Options{Middleware: func(m *Middleware) {
-		m.Proxies = []string{"not-a-cidr-or-ip"}
-	}})
+	app := New(Options{Proxies: []string{"not-a-cidr-or-ip"}})
 	app.Get("/", func(c *rest.Context) error { return c.NoContent() })
 
 	if err := app.Run("127.0.0.1:0"); err == nil || !strings.Contains(err.Error(), "proxy") {
@@ -106,7 +104,7 @@ func TestFailedStartupReleasesHooksRegisteredByPartialServiceBuild(t *testing.T)
 	sentinel := errors.New("database unavailable")
 	hookErr := errors.New("connection close failed")
 	var hooks atomic.Int32
-	app := New(Options{Services: BuildServices(func(runtime Runtime) (*appServices, error) {
+	app := New(Options{Services: Services(func(runtime Runtime) (*appServices, error) {
 		runtime.OnShutdown(func(context.Context) error {
 			hooks.Add(1)
 			return hookErr
@@ -133,7 +131,7 @@ func TestListenFailureReleasesServicesBuiltDuringStartup(t *testing.T) {
 	var hooks atomic.Int32
 	app := New(Options{
 		Logger: slog.New(slog.NewJSONHandler(nopWriter{}, nil)),
-		Services: BuildServices(func(runtime Runtime) (*appServices, error) {
+		Services: Services(func(runtime Runtime) (*appServices, error) {
 			runtime.OnShutdown(func(context.Context) error {
 				hooks.Add(1)
 				return nil
@@ -152,10 +150,8 @@ func TestListenFailureReleasesServicesBuiltDuringStartup(t *testing.T) {
 	}
 }
 
-func TestMiddlewareProxiesReachKernelClientIP(t *testing.T) {
-	app := New(Options{Middleware: func(m *Middleware) {
-		m.Proxies = []string{"127.0.0.0/8"}
-	}})
+func TestProxiesReachKernelClientIP(t *testing.T) {
+	app := New(Options{Proxies: []string{"127.0.0.0/8"}})
 	app.Get("/ip", func(c *rest.Context) error { return c.Text(c.Req.ClientIP()) })
 
 	request := httptest.NewRequest(http.MethodGet, "/ip", nil)
@@ -203,7 +199,7 @@ func TestErrorsOptionReportHookReceivesBusinessError(t *testing.T) {
 
 func TestConcurrentFirstRequestsPrepareOnceAndShareServices(t *testing.T) {
 	var builds atomic.Int32
-	app := New(Options{Services: BuildServices(func(Runtime) (*appServices, error) {
+	app := New(Options{Services: Services(func(Runtime) (*appServices, error) {
 		builds.Add(1)
 		time.Sleep(5 * time.Millisecond)
 		return &appServices{Name: "shared"}, nil
@@ -329,11 +325,10 @@ func TestComponentBoundaries(t *testing.T) {
 		pkg     string
 		allowed string
 	}{
-		{".", "rest log validation internal/requestid"},
-		{"./rest", "validation internal/requestid"},
-		{"./config", ""},
-		{"./config/preset", "config"},
-		{"./log", "internal/requestid"},
+		{".", "rest log validation"},
+		{"./rest", "validation"},
+		{"./config/env", ""},
+		{"./log", ""},
 		{"./validation", ""},
 		{"./validation/rule", "validation"},
 	} {

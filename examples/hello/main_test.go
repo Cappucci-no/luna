@@ -11,7 +11,9 @@ import (
 )
 
 func TestUserErrorsUseApplicationMapping(t *testing.T) {
-	app := luna.New(options())
+	opts := options()
+	opts.Configure = nil
+	app := luna.New(opts)
 
 	serve := func(method, path, body string) (int, string) {
 		t.Helper()
@@ -45,7 +47,9 @@ func TestUserErrorsUseApplicationMapping(t *testing.T) {
 }
 
 func TestConcurrentUserCreation(t *testing.T) {
-	app := luna.New(options())
+	opts := options()
+	opts.Configure = nil
+	app := luna.New(opts)
 	const input = `{"name":"Ada","email":"ada@example.com","password":"Password1","birthday":"1990-01-01","terms":true}`
 	const n = 16
 	results := make(chan int, n)
@@ -68,7 +72,9 @@ func TestConcurrentUserCreation(t *testing.T) {
 }
 
 func TestUserBindingAndValidation(t *testing.T) {
-	app := luna.New(options())
+	opts := options()
+	opts.Configure = nil
+	app := luna.New(opts)
 	for _, tc := range []struct {
 		body   string
 		status int
@@ -95,6 +101,7 @@ func TestUserBindingAndValidation(t *testing.T) {
 
 func TestOptionsIsolateApplicationStores(t *testing.T) {
 	opts := options()
+	opts.Configure = nil
 	first, second := luna.New(opts), luna.New(opts)
 	input := `{"name":"Ada","email":"ada@example.com","password":"Password1","birthday":"1990-01-01","terms":true}`
 	req := httptest.NewRequest(http.MethodPost, "/users", strings.NewReader(input))

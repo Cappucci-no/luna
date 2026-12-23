@@ -14,10 +14,6 @@ import (
 	"github.com/Cappucci-no/luna/rest"
 )
 
-func applicationOptions() Options {
-	return Options{}
-}
-
 func serve(t *testing.T, app *App, request *http.Request) *httptest.ResponseRecorder {
 	t.Helper()
 
@@ -28,16 +24,16 @@ func serve(t *testing.T, app *App, request *http.Request) *httptest.ResponseReco
 }
 
 func TestAppRoutingAndMiddleware(t *testing.T) {
-	options := applicationOptions()
-	options.Middleware = func(m *Middleware) {
-		m.Global.Append(func(c *rest.Context, next rest.Handler) error {
-			c.Header("X-Global", "yes")
+	options := Options{}
+	options.Middleware = func(m *rest.Chain) {
+		m.Append(func(c *rest.Context, next rest.Handler) error {
+			c.Resp.Header().Set("X-Global", "yes")
 			return next(c)
 		})
 	}
 	app := New(options)
 	app.Prefix("/api").Middleware(func(c *rest.Context, next rest.Handler) error {
-		c.Header("X-Group", "yes")
+		c.Resp.Header().Set("X-Group", "yes")
 		return next(c)
 	}).Group(func(api *rest.Router) {
 		api.Get("/users/{id}", func(c *rest.Context) error { return c.Text(c.Req.Param("id")) })
@@ -62,7 +58,7 @@ func TestAppRoutingAndMiddleware(t *testing.T) {
 }
 
 func TestAppCopiesRequestPolicy(t *testing.T) {
-	options := applicationOptions()
+	options := Options{}
 
 	configured := &Config{}
 	options.Configure = func(c *Config) {
@@ -90,14 +86,14 @@ func TestAppCopiesRequestPolicy(t *testing.T) {
 
 func TestAppCustomErrorMapping(t *testing.T) {
 	missing := errors.New("business error")
-	options := applicationOptions()
+	options := Options{}
 	options.Errors = func(errors *rest.Errors) {
 		errors.RenderFor(missing, func(c *rest.Context, err error) error {
 			if err != missing {
 				t.Fatalf("business error changed: %v", err)
 			}
 
-			return c.Status(http.StatusNotFound).JSON(map[string]string{"message": "not found"})
+			return c.JSON(map[string]string{"message": "not found"}).Status(http.StatusNotFound)
 		})
 	}
 	app := New(options)
@@ -109,9 +105,9 @@ func TestAppCustomErrorMapping(t *testing.T) {
 }
 
 func TestAppMiddlewareCreatesRouteScope(t *testing.T) {
-	app := New(applicationOptions())
+	app := New()
 	app.Middleware(func(c *rest.Context, next rest.Handler) error {
-		c.Header("X-Auth", "yes")
+		c.Resp.Header().Set("X-Auth", "yes")
 		return next(c)
 	}).Get("/private", func(c *rest.Context) error { return c.NoContent() })
 	app.Get("/public", func(c *rest.Context) error { return c.NoContent() })
@@ -132,7 +128,7 @@ func TestRunInstallsProcessLogger(t *testing.T) {
 	held := listen(t)
 	port := held.Addr().(*net.TCPAddr).Port
 
-	options := applicationOptions()
+	options := Options{}
 	options.Configure = func(c *Config) {
 		c.Server.Host = "127.0.0.1"
 		c.Server.Port = port
@@ -179,7 +175,7 @@ func TestNewRejectsSecondOptions(t *testing.T) {
 }
 
 func TestRunContextStopsWhenCancelled(t *testing.T) {
-	options := applicationOptions()
+	options := Options{}
 	options.Configure = func(config *Config) {
 		config.Server.Host = "127.0.0.1"
 		config.Server.Port = 0
@@ -198,5 +194,29 @@ func TestRunContextStopsWhenCancelled(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("RunContext did not return after cancellation")
+	}
+}
+
+func TestGlobalChainOrder(t *testing.T) {
+	var order string
+	trace := func(name string) rest.Middleware {
+		return func(c *rest.Context, next rest.Handler) error {
+			order += name
+			return next(c)
+		}
+	}
+	opts := Options{}
+	opts.Middleware = func(chain *rest.Chain) {
+		chain.Append(trace("B"), trace("C"))
+		chain.Prepend(trace("A"))
+	}
+	app := New(opts)
+	app.Get("/", func(c *rest.Context) error {
+		return c.Text(order)
+	}).Middleware(trace("D"))
+
+	res := serve(t, app, httptest.NewRequest("GET", "/", nil))
+	if got := res.Body.String(); got != "ABCD" {
+		t.Fatalf("middleware order = %q", got)
 	}
 }

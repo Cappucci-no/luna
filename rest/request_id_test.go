@@ -3,10 +3,13 @@ package rest_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Cappucci-no/luna/rest"
@@ -97,10 +100,10 @@ func TestRequestIDReplacesUnreasonableIncomingHeader(t *testing.T) {
 func TestRequestIDResponseHeaderOverrideAndEmptyFallback(t *testing.T) {
 	mux := newMux(rest.Options{Config: func(c *rest.Config) { c.RequestID = true }})
 	mux.Get("/custom", func(c *rest.Context) error {
-		return c.Header(rest.RequestIDHeader, "gateway-assigned").Text(c.Req.ID())
+		return c.Text(c.Req.ID()).Header(rest.RequestIDHeader, "gateway-assigned")
 	})
 	mux.Get("/empty", func(c *rest.Context) error {
-		return c.Header(rest.RequestIDHeader, "").Text(c.Req.ID())
+		return c.Text(c.Req.ID()).Header(rest.RequestIDHeader, "")
 	})
 
 	response := serve(serveStandard(t, mux), http.MethodGet, "/custom", "", "")
@@ -196,5 +199,107 @@ func TestRequestIDDisabled(t *testing.T) {
 	kernel.ServeHTTP(w, req)
 	if w.Code != 204 || w.Header().Get(rest.RequestIDHeader) != "" {
 		t.Fatal(w)
+	}
+}
+
+func TestRequestIDSurvivesSetContextReplacement(t *testing.T) {
+	mux := newMux(rest.Options{Config: func(c *rest.Config) { c.RequestID = true }})
+	mux.Get("/", func(c *rest.Context) error {
+		c.Req.SetContext(context.Background())
+
+		return c.JSON(map[string]string{
+			"id":      c.Req.ID(),
+			"context": rest.RequestID(c.Req.Context()),
+		})
+	})
+
+	request := httptest.NewRequest(http.MethodGet, "/", nil)
+	request.Header.Set(rest.RequestIDHeader, "set-context-1")
+	response := pass(t, mux, request)
+
+	var body map[string]string
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["id"] != "set-context-1" || body["context"] != "set-context-1" ||
+		response.Header().Get(rest.RequestIDHeader) != "set-context-1" {
+		t.Fatalf("body = %v, header = %q", body, response.Header().Get(rest.RequestIDHeader))
+	}
+}
+
+func TestRequestIDSurvivesScopePanic(t *testing.T) {
+	quietLogs(t)
+
+	handlerRan := false
+	kernel := &rest.Kernel{
+		Config: &rest.Config{RequestID: true},
+		Scope: func(*rest.Request) context.Context {
+			panic("scope boom")
+		},
+		Handler: func(*rest.Context) error {
+			handlerRan = true
+			return nil
+		},
+	}
+
+	request := httptest.NewRequest(http.MethodGet, "/", nil)
+	request.Header.Set(rest.RequestIDHeader, "scope-panic-1")
+	response := httptest.NewRecorder()
+	kernel.ServeHTTP(response, request)
+
+	if response.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, body = %q", response.Code, response.Body.String())
+	}
+	if got := response.Header().Get(rest.RequestIDHeader); got != "scope-panic-1" {
+		t.Fatalf("request ID = %q, want scope-panic-1", got)
+	}
+	if handlerRan {
+		t.Fatal("handler ran after a scope panic")
+	}
+}
+
+func TestRequestIDConcurrentRequestsDoNotShareIDs(t *testing.T) {
+	router := newMux(rest.Options{Config: func(c *rest.Config) { c.RequestID = true }})
+	router.Get("/id/{n}", func(c *rest.Context) error {
+		runtime.Gosched()
+
+		want := "req-" + c.Req.Param("n")
+		if id := c.Req.ID(); id != want {
+			return fmt.Errorf("request ID = %q, want %q", id, want)
+		}
+		if id := rest.RequestID(c.Req.Context()); id != want {
+			return fmt.Errorf("context request ID = %q, want %q", id, want)
+		}
+
+		return c.Text(want)
+	})
+	handler := serveStandard(t, router)
+
+	const requests = 64
+	var wg sync.WaitGroup
+	failures := make(chan string, requests)
+	for i := range requests {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+
+			id := fmt.Sprintf("req-%d", i)
+			request := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/id/%d", i), nil)
+			request.Header.Set(rest.RequestIDHeader, id)
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+
+			if response.Code != http.StatusOK || response.Body.String() != id ||
+				response.Header().Get(rest.RequestIDHeader) != id {
+				failures <- fmt.Sprintf("want %s: status = %d, body = %q, header = %q",
+					id, response.Code, response.Body.String(), response.Header().Get(rest.RequestIDHeader))
+			}
+		}()
+	}
+	wg.Wait()
+	close(failures)
+
+	for failure := range failures {
+		t.Error(failure)
 	}
 }

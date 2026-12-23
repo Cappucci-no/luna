@@ -1,15 +1,22 @@
 package main
 
 import (
+	"errors"
+	"log"
 	"net/http"
+	"os"
 
 	"github.com/Cappucci-no/luna"
+	"github.com/Cappucci-no/luna/config/env"
 	"github.com/Cappucci-no/luna/examples/hello/routes"
 	"github.com/Cappucci-no/luna/examples/hello/user"
 	"github.com/Cappucci-no/luna/rest"
 )
 
 func main() {
+	if err := env.Load(".env"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Fatal(err)
+	}
 	luna.Main(options())
 }
 
@@ -24,12 +31,4 @@ func options() luna.Options {
 			routes.Register(r, new(user.Store))
 		},
 	}
-}
-
-func configure(c *luna.Config) {
-	c.Server.Port = 8888
-	c.Log.Format = "pretty"
-	c.App.Env = "local"
-	c.REST.RequestID = true
-	c.REST.AccessLog = true
 }

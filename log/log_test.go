@@ -3,17 +3,15 @@ package log_test
 import (
 	"bytes"
 	"context"
-	"io"
 	"log/slog"
 	"strings"
 	"testing"
 
-	"github.com/Cappucci-no/luna/internal/requestid"
 	"github.com/Cappucci-no/luna/log"
 )
 
-func textLogger(out *bytes.Buffer) *slog.Logger {
-	return slog.New(log.Handler(slog.NewTextHandler(out, &slog.HandlerOptions{
+func textHandler(out *bytes.Buffer) slog.Handler {
+	return log.Handler(slog.NewTextHandler(out, &slog.HandlerOptions{
 		ReplaceAttr: func(_ []string, attr slog.Attr) slog.Attr {
 			if attr.Key == slog.TimeKey {
 				return slog.Attr{}
@@ -21,7 +19,11 @@ func textLogger(out *bytes.Buffer) *slog.Logger {
 
 			return attr
 		},
-	})))
+	}))
+}
+
+func textLogger(out *bytes.Buffer) *slog.Logger {
+	return slog.New(textHandler(out))
 }
 
 func TestValuesReachEveryLineLoggedWithTheContext(t *testing.T) {
@@ -70,25 +72,6 @@ func TestValuesReadBack(t *testing.T) {
 	}
 }
 
-func TestHandlerWrapsOnce(t *testing.T) {
-	var out bytes.Buffer
-	logger := slog.New(log.Handler(log.Handler(slog.NewTextHandler(&out, &slog.HandlerOptions{
-		ReplaceAttr: func(_ []string, attr slog.Attr) slog.Attr {
-			if attr.Key == slog.TimeKey {
-				return slog.Attr{}
-			}
-
-			return attr
-		},
-	}))))
-
-	logger.InfoContext(log.With(context.Background(), "tenant", "acme"), "Order placed.")
-
-	if got := strings.Count(out.String(), "tenant=acme"); got != 1 {
-		t.Errorf("tenant appears %d times in %q, want 1", got, out.String())
-	}
-}
-
 func TestLoggerAttributesStayAboveGroups(t *testing.T) {
 	var out bytes.Buffer
 	logger := textLogger(&out).With("service", "billing").WithGroup("billing")
@@ -125,45 +108,5 @@ func TestWithReplacesInPlace(t *testing.T) {
 	}
 	if value, ok := log.Value(ctx, "a"); !ok || value.Int64() != 3 {
 		t.Errorf("Value returned %v, %t", value, ok)
-	}
-}
-
-func TestRequestIDReachesEveryLineLoggedWithTheContext(t *testing.T) {
-	var out bytes.Buffer
-	logger := textLogger(&out)
-	ctx := requestid.With(context.Background(), "req-123")
-	ctx = log.With(ctx, "tenant", "acme", "request_id", "forged")
-
-	logger.InfoContext(ctx, "Order placed.", "order", 42)
-	logger.With("service", "billing").WithGroup("billing").InfoContext(ctx, "Charged.", "cents", 500)
-
-	want := `level=INFO msg="Order placed." order=42 request_id=req-123 tenant=acme
-level=INFO msg=Charged. service=billing request_id=req-123 tenant=acme billing.cents=500
-`
-	if out.String() != want {
-		t.Errorf("logged\n%s\nwant\n%s", out.String(), want)
-	}
-}
-
-func TestRequestIDRemainsTopLevelWhenRecordCarriesOne(t *testing.T) {
-	var out bytes.Buffer
-	logger := textLogger(&out).WithGroup("billing")
-	ctx := requestid.With(context.Background(), "req-123")
-
-	logger.InfoContext(ctx, "Charged.", "request_id", "upstream-id", "cents", 500)
-
-	want := "level=INFO msg=Charged. request_id=req-123 billing.request_id=upstream-id billing.cents=500\n"
-	if out.String() != want {
-		t.Errorf("logged %q, want %q", out.String(), want)
-	}
-}
-
-func BenchmarkRequestLog(b *testing.B) {
-	logger := slog.New(log.Handler(slog.NewTextHandler(io.Discard, nil)))
-	ctx := log.With(requestid.With(b.Context(), "req-123"), "tenant", "acme")
-
-	b.ReportAllocs()
-	for b.Loop() {
-		logger.InfoContext(ctx, "completed")
 	}
 }

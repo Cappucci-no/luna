@@ -7,8 +7,6 @@ import (
 	"net/http"
 	"net/url"
 	"time"
-
-	"github.com/Cappucci-no/luna/internal/requestid"
 )
 
 // ErrBodyNotReady is returned when middleware tries to consume a request body
@@ -46,8 +44,8 @@ func (r *Request) Context() context.Context {
 }
 
 func (r *Request) SetContext(ctx context.Context) {
-	if r.id != "" && requestid.From(ctx) != r.id {
-		ctx = requestid.With(ctx, r.id)
+	if r.id != "" && RequestID(ctx) != r.id {
+		ctx = withRequestID(ctx, r.id)
 	}
 	r.raw = r.raw.WithContext(ctx)
 }
@@ -162,7 +160,7 @@ func (c *Context) applyPolicy(limits Limits, timeout time.Duration) {
 	if !c.Req.bodyArmed {
 		c.Req.bodyArmed = true
 		if limit := limits.Body; limit > 0 && c.Req.raw.Body != nil && c.Req.raw.Body != http.NoBody {
-			c.Req.raw.Body = http.MaxBytesReader(c.Response.writer, c.Req.raw.Body, limit)
+			c.Req.raw.Body = http.MaxBytesReader(c.Resp.writer, c.Req.raw.Body, limit)
 		}
 	}
 

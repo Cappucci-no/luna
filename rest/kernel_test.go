@@ -145,7 +145,7 @@ func TestDispatchMatchesServeMux(t *testing.T) {
 	kernel := rest.New(rest.Options{
 		Routes: func(r *rest.Router) {
 			r.Get("/users/{id}", func(c *rest.Context) error {
-				c.Header("X-User", c.Req.Param("id"))
+				c.Resp.Header().Set("X-User", c.Req.Param("id"))
 				return c.NoContent()
 			})
 		},
@@ -183,12 +183,12 @@ func TestReplies(t *testing.T) {
 		body    string
 	}{
 		{"JSON", func(c *rest.Context) error { return c.JSON(map[string]int{"id": 1}) }, 200, `{"id":1}`},
-		{"JSON created", func(c *rest.Context) error { return c.Status(201).JSON("created") }, 201, `"created"`},
+		{"JSON created", func(c *rest.Context) error { return c.JSON("created").Status(201) }, 201, `"created"`},
 		{"Text", func(c *rest.Context) error { return c.Text("hello") }, 200, "hello"},
 		{"HTML", func(c *rest.Context) error { return c.HTML("<b>hi</b>") }, 200, "<b>hi</b>"},
 		{"NoContent", func(c *rest.Context) error { return c.NoContent() }, 204, ""},
-		{"ResetContent", func(c *rest.Context) error { return c.Status(205).Text("omitted") }, 205, ""},
-		{"NotModified", func(c *rest.Context) error { return c.Status(304).Text("omitted") }, 304, ""},
+		{"ResetContent", func(c *rest.Context) error { return c.Text("omitted").Status(205) }, 205, ""},
+		{"NotModified", func(c *rest.Context) error { return c.Text("omitted").Status(304) }, 304, ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			mux := newMux()

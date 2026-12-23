@@ -44,6 +44,7 @@ func TestConfigLogBuildsLogger(t *testing.T) {
 				t.Fatal("configured level not applied")
 			}
 
+			logger = slog.New(log.Handler(logger.Handler()))
 			logger.DebugContext(log.With(context.Background(), "tenant", "acme"), "Order placed.", "order", 42)
 
 			if logged := out.String(); !strings.Contains(logged, test.want) {
@@ -56,7 +57,7 @@ func TestConfigLogBuildsLogger(t *testing.T) {
 func TestOptionsLoggerOverridesConfigLog(t *testing.T) {
 	var out bytes.Buffer
 
-	options := applicationOptions()
+	options := Options{}
 	options.Logger = slog.New(slog.NewTextHandler(&out, nil))
 
 	options.Configure = func(c *Config) { c.Log.Format = "xml" }
@@ -87,10 +88,10 @@ func TestRequestAttributesReachFrameworkLog(t *testing.T) {
 	slog.SetDefault(logger)
 	t.Cleanup(func() { slog.SetDefault(previous) })
 
-	options := applicationOptions()
+	options := Options{}
 	options.Logger = logger
-	options.Middleware = func(m *Middleware) {
-		m.Global.Append(func(c *rest.Context, next rest.Handler) error {
+	options.Middleware = func(m *rest.Chain) {
+		m.Append(func(c *rest.Context, next rest.Handler) error {
 			c.Req.SetContext(log.With(c.Req.Context(), "tenant", "acme"))
 
 			return next(c)
@@ -114,7 +115,7 @@ func TestRequestAttributesReachFrameworkLog(t *testing.T) {
 }
 
 func TestUnsupportedLogFormatBlocksServe(t *testing.T) {
-	options := applicationOptions()
+	options := Options{}
 	options.Configure = func(c *Config) { c.Log.Format = "xml" }
 	app := New(options)
 
@@ -196,13 +197,14 @@ func TestServerConfigValidate(t *testing.T) {
 }
 
 func TestAppUsesRESTSettings(t *testing.T) {
-	config := DefaultConfig()
-	config.REST.Limits.Fields = 7
-	config.REST.Limits.Files = 3
-	config.REST.BodyTimeout = 5 * time.Second
-	config.App.Env = "local"
+	options := Options{}
+	options.Configure = func(c *Config) {
+		c.REST.Limits.Fields = 7
+		c.REST.Limits.Files = 3
+		c.REST.BodyTimeout = 5 * time.Second
+	}
 
-	app := New(Options{Config: &config})
+	app := New(options)
 	request := app.kernel.Config
 	if request.Limits.Fields != 7 || request.Limits.Files != 3 {
 		t.Fatalf("limits = %+v", request.Limits)
@@ -220,7 +222,7 @@ func TestAppUsesRESTSettings(t *testing.T) {
 func TestAccessLogIncludesRequestContextAttributes(t *testing.T) {
 	var out bytes.Buffer
 
-	options := applicationOptions()
+	options := Options{}
 	options.Configure = func(c *Config) {
 		c.App.Name = "orders"
 		c.App.Env = "local"
@@ -228,8 +230,8 @@ func TestAccessLogIncludesRequestContextAttributes(t *testing.T) {
 		c.REST.AccessLog = true
 	}
 	options.Logger = slog.New(slog.NewJSONHandler(&out, nil))
-	options.Middleware = func(m *Middleware) {
-		m.Global.Append(func(c *rest.Context, next rest.Handler) error {
+	options.Middleware = func(m *rest.Chain) {
+		m.Append(func(c *rest.Context, next rest.Handler) error {
 			c.Req.SetContext(log.With(c.Req.Context(), "tenant", "acme"))
 			return next(c)
 		})
@@ -239,7 +241,7 @@ func TestAccessLogIncludesRequestContextAttributes(t *testing.T) {
 	logger := app.Logger()
 	app.Get("/orders/{id}", func(c *rest.Context) error {
 		logger.InfoContext(c.Req.Context(), "order loaded", "order", c.Req.Param("id"))
-		return c.Status(http.StatusCreated).JSON(map[string]string{"id": c.Req.Param("id")})
+		return c.JSON(map[string]string{"id": c.Req.Param("id")}).Status(http.StatusCreated)
 	})
 
 	request := httptest.NewRequest(http.MethodGet, "/orders/42", nil)
@@ -277,7 +279,7 @@ func TestAccessLogIncludesRequestContextAttributes(t *testing.T) {
 func TestAppLoggerCarriesIdentity(t *testing.T) {
 	var out bytes.Buffer
 
-	options := applicationOptions()
+	options := Options{}
 	options.Configure = func(c *Config) {
 		c.App.Name = "orders"
 		c.App.Env = "staging"
@@ -291,5 +293,115 @@ func TestAppLoggerCarriesIdentity(t *testing.T) {
 		if !strings.Contains(logged, want) {
 			t.Errorf("logged %q, want it to contain %q", logged, want)
 		}
+	}
+}
+
+func TestApplicationLoggerPreservesWrappedHandlerSources(t *testing.T) {
+	var out bytes.Buffer
+	supplied := slog.New(log.Handler(slog.NewJSONHandler(&out, nil), func(context.Context) []slog.Attr {
+		return []slog.Attr{slog.String("service", "billing")}
+	}))
+
+	options := Options{}
+	options.Configure = func(c *Config) {
+		c.App.Name = "orders"
+		c.REST.RequestID = true
+	}
+	options.Logger = supplied
+	app := New(options)
+	app.Get("/orders", func(c *rest.Context) error {
+		app.Logger().InfoContext(c.Req.Context(), "order loaded")
+		return c.NoContent()
+	})
+
+	request := httptest.NewRequest(http.MethodGet, "/orders", nil)
+	request.Header.Set(rest.RequestIDHeader, "wrapped-1")
+	response := serve(t, app, request)
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("status = %d", response.Code)
+	}
+
+	logged := out.String()
+	if got := strings.Count(logged, `"request_id":"wrapped-1"`); got != 1 {
+		t.Errorf("request_id appears %d times in %q, want 1", got, logged)
+	}
+	for _, want := range []string{`"service":"billing"`, `"app":"orders"`, `"msg":"order loaded"`} {
+		if !strings.Contains(logged, want) {
+			t.Errorf("logged %q, want it to contain %q", logged, want)
+		}
+	}
+}
+
+func TestStandaloneKernelAccessLogIncludesRequestID(t *testing.T) {
+	serveKernel := func(t *testing.T, kernel *rest.Kernel) {
+		t.Helper()
+
+		request := httptest.NewRequest(http.MethodGet, "/orders", nil)
+		request.Header.Set(rest.RequestIDHeader, "standalone-1")
+		response := httptest.NewRecorder()
+		kernel.ServeHTTP(response, request)
+
+		if response.Code != http.StatusOK || response.Body.String() != "standalone-1" {
+			t.Fatalf("response: %d %q", response.Code, response.Body.String())
+		}
+		if got := response.Header().Get(rest.RequestIDHeader); got != "standalone-1" {
+			t.Fatalf("request ID = %q", got)
+		}
+	}
+
+	t.Run("plain logger", func(t *testing.T) {
+		var out bytes.Buffer
+		kernel := &rest.Kernel{
+			Config:  &rest.Config{RequestID: true, AccessLog: true, AccessLogLevel: slog.LevelInfo},
+			Logger:  slog.New(slog.NewJSONHandler(&out, nil)),
+			Handler: func(c *rest.Context) error { return c.Text(c.Req.ID()) },
+		}
+
+		serveKernel(t, kernel)
+
+		logged := out.String()
+		if got := strings.Count(logged, `"request_id":"standalone-1"`); got != 1 {
+			t.Errorf("request_id appears %d times in %q, want 1", got, logged)
+		}
+	})
+
+	t.Run("context-aware handler", func(t *testing.T) {
+		var out bytes.Buffer
+		kernel := &rest.Kernel{
+			Config: &rest.Config{RequestID: true, AccessLog: true, AccessLogLevel: slog.LevelInfo},
+			Logger: slog.New(log.Handler(slog.NewJSONHandler(&out, nil), requestAttrs)),
+			Handler: func(c *rest.Context) error {
+				c.Logger().InfoContext(c.Req.Context(), "order loaded")
+				return c.Text(c.Req.ID())
+			},
+		}
+
+		serveKernel(t, kernel)
+
+		logged := out.String()
+		for _, want := range []string{`"msg":"request completed"`, `"msg":"order loaded"`} {
+			if !strings.Contains(logged, want) {
+				t.Errorf("logged %q, want it to contain %q", logged, want)
+			}
+		}
+		if got := strings.Count(logged, `"request_id":"standalone-1"`); got != 2 {
+			t.Errorf("request_id appears %d times in %q, want 2", got, logged)
+		}
+	})
+}
+
+func TestConfigIsApplicationLocal(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.WriteFile(".env", []byte("SERVER_PORT=1234"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("APP_DEBUG", "invalid")
+	first := New(Options{Configure: func(c *Config) { c.Server.Port = 9000 }})
+	second := New()
+	if first.Config().Server.Port != 9000 || second.Config() != DefaultConfig() {
+		t.Fatal("application settings leaked")
+	}
+	if err := second.prepare(); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -1,30 +1,50 @@
-package config
+package env
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"strings"
 )
 
-// readDotenv reads and parses one dotenv file without any third-party parser.
-func readDotenv(path string) (map[string]string, error) {
+// Load adds variables from path without replacing existing process values.
+// Load files before starting goroutines that consume their settings.
+//
+//	err := env.Load(".env")
+func Load(path string) error {
+	vars, err := ReadFile(path)
+	if err != nil {
+		return err
+	}
+	for key, value := range vars {
+		if _, ok := os.LookupEnv(key); ok {
+			continue
+		}
+		if err := os.Setenv(key, value); err != nil {
+			return fmt.Errorf("env: set %s: %w", key, err)
+		}
+	}
+	return nil
+}
+
+// ReadFile parses a dotenv file without changing the process environment.
+//
+//	vars, err := env.ReadFile(".env")
+func ReadFile(path string) (map[string]string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
 
-	return parseDotenv(string(data))
-}
-
-func parseDotenv(data string) (map[string]string, error) {
-	data = strings.TrimPrefix(strings.ReplaceAll(data, "\r\n", "\n"), "\uFEFF")
-	vars := map[string]string{}
-	p := &dotenvParser{source: data, vars: vars}
-	if err := p.parse(); err != nil {
-		return nil, err
+	if bytes.IndexByte(data, 0) >= 0 {
+		return nil, fmt.Errorf("%s: unexpected NUL byte", path)
 	}
-
-	return vars, nil
+	source := strings.TrimPrefix(strings.ReplaceAll(string(data), "\r\n", "\n"), "\uFEFF")
+	p := dotenvParser{source: source, vars: make(map[string]string), line: 1}
+	if err := p.parse(); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return p.vars, nil
 }
 
 type dotenvParser struct {
@@ -35,7 +55,6 @@ type dotenvParser struct {
 }
 
 func (p *dotenvParser) parse() error {
-	p.line = 1
 	for {
 		p.skipHorizontal()
 		if p.pos >= len(p.source) {
@@ -109,12 +128,12 @@ func (p *dotenvParser) key() (string, error) {
 	if key == "" {
 		return "", fmt.Errorf("expected a variable name")
 	}
-	for i, c := range key {
-		valid := c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
-		if i > 0 {
-			valid = valid || c == '.' || c == '-' || c >= '0' && c <= '9'
-		}
-		if !valid {
+	if !isNameStart(key[0]) {
+		return "", fmt.Errorf("invalid variable name %q", key)
+	}
+	for i := 1; i < len(key); i++ {
+		c := key[i]
+		if !isNamePart(c) && c != '.' && c != '-' {
 			return "", fmt.Errorf("invalid variable name %q", key)
 		}
 	}
@@ -205,6 +224,9 @@ func inlineComment(value string) int {
 }
 
 func (p *dotenvParser) expand(value string) string {
+	if !strings.Contains(value, "$") {
+		return value
+	}
 	var out strings.Builder
 	for i := 0; i < len(value); {
 		if value[i] != '$' {
@@ -234,7 +256,8 @@ func (p *dotenvParser) expand(value string) string {
 			for end < len(value) && isNamePart(value[end]) {
 				end++
 			}
-			out.WriteString(p.lookup(value[i+1 : end]))
+			replacement, _ := p.lookup(value[i+1 : end])
+			out.WriteString(replacement)
 			i = end
 			continue
 		}
@@ -246,33 +269,25 @@ func (p *dotenvParser) expand(value string) string {
 }
 
 func (p *dotenvParser) expandBrace(body string) string {
-	name, fallback := body, ""
-	hasFallback := false
-	if i := strings.Index(body, ":-"); i >= 0 {
-		name, fallback, hasFallback = body[:i], body[i+2:], true
-	} else if i := strings.IndexByte(body, '-'); i >= 0 {
-		name, fallback, hasFallback = body[:i], body[i+1:], true
+	name, fallback, nonempty := strings.Cut(body, ":-")
+	hasFallback := nonempty
+	if !nonempty {
+		name, fallback, hasFallback = strings.Cut(body, "-")
 	}
-	value, set := p.lookupFound(name)
-	if !set && hasFallback || value == "" && strings.Contains(body, ":-") {
+	value, set := p.lookup(name)
+	if hasFallback && (!set || nonempty && value == "") {
 		return p.expand(fallback)
 	}
-
 	return value
 }
 
-func (p *dotenvParser) lookup(name string) string {
-	value, _ := p.lookupFound(name)
-
-	return value
-}
-
-func (p *dotenvParser) lookupFound(name string) (string, bool) {
-	if value, ok := p.vars[name]; ok {
+func (p *dotenvParser) lookup(name string) (string, bool) {
+	if value, ok := os.LookupEnv(name); ok {
 		return value, true
 	}
 
-	return os.LookupEnv(name)
+	value, ok := p.vars[name]
+	return value, ok
 }
 
 func isNameStart(c byte) bool {

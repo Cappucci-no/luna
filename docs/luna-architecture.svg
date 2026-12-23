@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="1200" viewBox="0 0 1280 1200" role="img" aria-labelledby="title desc">
+<title id="title">Luna 架构图</title><desc id="desc">启动时编译路由并装配服务。Kernel 执行中间件与业务处理，管理响应提交和错误恢复。底部为模块内包依赖。</desc>
+<defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#637691"/></marker></defs>
+<rect width="1280" height="1200" fill="#f4f7fb"/>
+<g font-family="Inter, PingFang SC, Microsoft YaHei, sans-serif">
+<rect width="1280" height="108" fill="#112947"/>
+<text x="52" y="65" text-anchor="start" font-size="34" font-weight="700" fill="white">Luna   /   HTTP 架构</text>
+<text x="1228" y="62" text-anchor="end" font-size="18" font-weight="500" fill="#c1d9fb">应用装配   ·   请求执行   ·   包依赖</text>
+<text x="52" y="155" text-anchor="start" font-size="19" font-weight="700" fill="#2461ad">01</text>
+<text x="99" y="155" text-anchor="start" font-size="22" font-weight="650" fill="#162f50">应用启动   ·   App.prepare 只执行一次</text>
+<rect x="52" y="177" width="270" height="84" rx="13" fill="#e8f1ff" stroke="#adc7ec" stroke-width="1.5"/>
+<text x="187.0" y="211" text-anchor="middle" font-size="20" font-weight="650" fill="#194b91">luna.New()</text>
+<text x="187.0" y="238" text-anchor="middle" font-size="16" font-weight="400" fill="#435872">创建 App，注册路由</text>
+<path d="M322 219h30" stroke="#637691" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+<rect x="354" y="177" width="270" height="84" rx="13" fill="#e8f1ff" stroke="#adc7ec" stroke-width="1.5"/>
+<text x="489.0" y="211" text-anchor="middle" font-size="20" font-weight="650" fill="#194b91">Router.Handler()</text>
+<text x="489.0" y="238" text-anchor="middle" font-size="16" font-weight="400" fill="#435872">编译 ServeMux 与路由链</text>
+<path d="M624 219h30" stroke="#637691" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+<rect x="656" y="177" width="270" height="84" rx="13" fill="#e8f1ff" stroke="#adc7ec" stroke-width="1.5"/>
+<text x="791.0" y="211" text-anchor="middle" font-size="20" font-weight="650" fill="#194b91">buildServices()</text>
+<text x="791.0" y="238" text-anchor="middle" font-size="16" font-weight="400" fill="#435872">按需创建服务与请求作用域</text>
+<path d="M926 219h30" stroke="#637691" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+<rect x="958" y="177" width="270" height="84" rx="13" fill="#e8f1ff" stroke="#adc7ec" stroke-width="1.5"/>
+<text x="1093.0" y="211" text-anchor="middle" font-size="20" font-weight="650" fill="#194b91">Kernel.Handler</text>
+<text x="1093.0" y="238" text-anchor="middle" font-size="16" font-weight="400" fill="#435872">用全局中间件包裹分发器</text>
+<text x="52" y="314" text-anchor="start" font-size="19" font-weight="700" fill="#2461ad">02</text>
+<text x="99" y="314" text-anchor="start" font-size="22" font-weight="650" fill="#162f50">单次请求   ·   标准路由路径</text>
+<rect x="52" y="338" width="333" height="84" rx="13" fill="#e8f1ff" stroke="#adc7ec" stroke-width="1.5"/>
+<text x="218.5" y="372" text-anchor="middle" font-size="20" font-weight="650" fill="#194b91">net/http → rest.Kernel</text>
+<text x="218.5" y="399" text-anchor="middle" font-size="16" font-weight="400" fill="#435872">获取 Context，设置请求作用域</text>
+<rect x="435" y="338" width="333" height="84" rx="13" fill="#ffffff" stroke="#cdd9e7" stroke-width="1.5"/>
+<text x="601.5" y="372" text-anchor="middle" font-size="20" font-weight="650" fill="#172e4d">全局中间件</text>
+<text x="601.5" y="399" text-anchor="middle" font-size="16" font-weight="400" fill="#435872">可提前返回，也可调用 next(c)</text>
+<rect x="818" y="338" width="410" height="84" rx="13" fill="#e8f1ff" stroke="#adc7ec" stroke-width="1.5"/>
+<text x="1023.0" y="372" text-anchor="middle" font-size="20" font-weight="650" fill="#194b91">dispatcher → http.ServeMux</text>
+<text x="1023.0" y="399" text-anchor="middle" font-size="16" font-weight="400" fill="#435872">匹配路径，应用超时和请求限制</text>
+<path d="M385 380H433" stroke="#637691" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+<path d="M768 380H816" stroke="#637691" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+<rect x="818" y="469" width="410" height="84" rx="13" fill="#ffffff" stroke="#cdd9e7" stroke-width="1.5"/>
+<text x="1023.0" y="503" text-anchor="middle" font-size="20" font-weight="650" fill="#172e4d">路由中间件 → Handler</text>
+<text x="1023.0" y="530" text-anchor="middle" font-size="16" font-weight="400" fill="#435872">业务处理并返回 error 或链式响应</text>
+<path d="M1023 422V467" stroke="#637691" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+<rect x="52" y="469" width="716" height="84" rx="13" fill="#e2f6f1" stroke="#97d5c8" stroke-width="1.5"/>
+<text x="410.0" y="503" text-anchor="middle" font-size="20" font-weight="650" fill="#096558">Context   /   业务入口</text>
+<text x="410.0" y="530" text-anchor="middle" font-size="16" font-weight="400" fill="#435872">c.Req 读取请求     ·     c.Resp 控制写入     ·     c.JSON 等方法声明响应</text>
+<text x="410" y="582" text-anchor="middle" font-size="16" font-weight="500" fill="#096558">Context 贯穿整个请求，完成后归还对象池</text>
+<rect x="818" y="602" width="410" height="84" rx="13" fill="#ffffff" stroke="#cdd9e7" stroke-width="1.5"/>
+<text x="1023.0" y="636" text-anchor="middle" font-size="20" font-weight="650" fill="#172e4d">执行链返回</text>
+<text x="1023.0" y="663" text-anchor="middle" font-size="16" font-weight="400" fill="#435872">unwrapReply 提取错误，中间件逐层返回</text>
+<path d="M1023 553V600" stroke="#637691" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+<rect x="52" y="602" width="716" height="84" rx="13" fill="#ffffff" stroke="#cdd9e7" stroke-width="1.5"/>
+<text x="410.0" y="636" text-anchor="middle" font-size="20" font-weight="650" fill="#172e4d">直接输出   /   c.Resp.Write、Flush 或标准库 Handler</text>
+<text x="410.0" y="663" text-anchor="middle" font-size="16" font-weight="400" fill="#435872">可以提前提交。提交后发生错误只能记录或中止传输。</text>
+<path d="M102 553V600" stroke="#637691" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+<rect x="52" y="752" width="350" height="84" rx="13" fill="#e2f6f1" stroke="#97d5c8" stroke-width="1.5"/>
+<text x="227.0" y="786" text-anchor="middle" font-size="20" font-weight="650" fill="#096558">待提交响应</text>
+<text x="227.0" y="813" text-anchor="middle" font-size="16" font-weight="400" fill="#435872">状态、响应头、内容或延迟生产函数</text>
+<rect x="462" y="752" width="353" height="84" rx="13" fill="#e8f1ff" stroke="#adc7ec" stroke-width="1.5"/>
+<text x="638.5" y="786" text-anchor="middle" font-size="20" font-weight="650" fill="#194b91">Kernel → Response</text>
+<text x="638.5" y="813" text-anchor="middle" font-size="16" font-weight="400" fill="#435872">执行回调、校验并提交响应</text>
+<rect x="875" y="752" width="353" height="84" rx="13" fill="#fff1e7" stroke="#f0c4a5" stroke-width="1.5"/>
+<text x="1051.5" y="786" text-anchor="middle" font-size="20" font-weight="650" fill="#a04419">Errors.Handle</text>
+<text x="1051.5" y="813" text-anchor="middle" font-size="16" font-weight="400" fill="#435872">丢弃原声明，映射并渲染错误</text>
+<path d="M904 686V717H227V750" stroke="#637691" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+<path d="M1052 686V750" stroke="#637691" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+<text x="524" y="710" text-anchor="start" font-size="16" font-weight="600" fill="#096558">成功且尚未提交</text>
+<text x="1064" y="724" text-anchor="start" font-size="16" font-weight="600" fill="#a04419">未提交的错误</text>
+<path d="M402 794H460" stroke="#637691" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+<path d="M875 794H817" stroke="#637691" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+<rect x="462" y="876" width="353" height="84" rx="13" fill="#ffffff" stroke="#cdd9e7" stroke-width="1.5"/>
+<text x="638.5" y="910" text-anchor="middle" font-size="20" font-weight="650" fill="#172e4d">http.ResponseWriter</text>
+<text x="638.5" y="937" text-anchor="middle" font-size="16" font-weight="400" fill="#435872">向客户端写入状态、响应头和内容</text>
+<path d="M638 836V874" stroke="#637691" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+<path d="M52 644H24V918H460" stroke="#637691" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+<text x="875" y="893" text-anchor="start" font-size="16" font-weight="400" fill="#53647c">路由未命中或方法不符时，</text>
+<text x="875" y="920" text-anchor="start" font-size="16" font-weight="400" fill="#53647c">404 / 405 也会进入错误处理。</text>
+<text x="52" y="1014" text-anchor="start" font-size="19" font-weight="700" fill="#2461ad">03</text>
+<text x="99" y="1014" text-anchor="start" font-size="22" font-weight="650" fill="#162f50">模块内包依赖   ·   箭头表示直接导入</text>
+<rect x="52" y="1036" width="332" height="84" rx="13" fill="#e8f1ff" stroke="#adc7ec" stroke-width="1.5"/>
+<text x="218.0" y="1070" text-anchor="middle" font-size="20" font-weight="650" fill="#194b91">luna → rest → validation</text>
+<text x="218.0" y="1097" text-anchor="middle" font-size="16" font-weight="400" fill="#435872">HTTP 核心可独立使用</text>
+<rect x="410" y="1036" width="240" height="84" rx="13" fill="#ffffff" stroke="#cdd9e7" stroke-width="1.5"/>
+<text x="530.0" y="1070" text-anchor="middle" font-size="20" font-weight="650" fill="#172e4d">luna → log</text>
+<text x="530.0" y="1097" text-anchor="middle" font-size="16" font-weight="400" fill="#435872">应用日志装配</text>
+<rect x="676" y="1036" width="552" height="84" rx="13" fill="#ffffff" stroke="#cdd9e7" stroke-width="1.5"/>
+<text x="952.0" y="1070" text-anchor="middle" font-size="20" font-weight="650" fill="#172e4d">config/env → Go 标准库     ·     validation/rule → validation</text>
+<text x="952.0" y="1097" text-anchor="middle" font-size="16" font-weight="400" fill="#435872">由应用按需引入预设配置和校验规则</text>
+<text x="52" y="1166" text-anchor="start" font-size="17" font-weight="400" fill="#53647c">独立入口   rest.New() 可直接作为 http.Handler 使用，跳过 luna.App 的服务装配与服务器生命周期管理。</text>
+</g></svg>

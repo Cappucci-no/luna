@@ -517,9 +517,23 @@ lowercase hexadecimal ID.
 The ID is available as `c.Req.ID()` and `rest.RequestID(ctx)`, and is written to
 the response's `X-Request-Id` header unless the handler has already set a
 non-empty value. Changing the request context with `c.Req.SetContext` or
-`Kernel.Scope` preserves the ID. Access records include the ID when present, and a logger
-assembled through `luna.New` (or wrapped with `log.Handler`) adds `request_id`
-once to every other record logged with the request's context.
+`Kernel.Scope` preserves the ID. Access records include the ID when present.
+A logger assembled through `luna.New` wraps the final `slog.Handler` with a
+request-ID source, so every record logged with the request's context through
+the application logger carries `request_id`; a handler that already had
+`log.Handler` sources keeps them and the sources are merged. A standalone
+`rest.Kernel` adds `request_id` to its own access records directly; wrap its
+logger with a source to give other records the same field:
+
+```go
+logger := slog.New(log.Handler(inner, func(ctx context.Context) []slog.Attr {
+	if id := rest.RequestID(ctx); id != "" {
+		return []slog.Attr{slog.String("request_id", id)}
+	}
+
+	return nil
+}))
+```
 
 ### Request context
 
@@ -539,13 +553,14 @@ func Tenant(c *rest.Context, next rest.Handler) error {
 ```go
 ctx := log.With(ctx, "tenant", "acme", slog.Int("plan", 2)) // replaces the same keys in place
 slog.InfoContext(ctx, "Order placed.", "order", 42)         // tenant=acme plan=2 order=42
-log.Handler(inner)                                          // wraps once; an already wrapped handler is returned as is
+log.Handler(inner, source)                                  // source: func(context.Context) []slog.Attr
+log.Handler(log.Handler(inner, first), second)              // merges sources, keeping the existing handler
 log.Without(ctx, "plan")                                    // drops one key
 log.Value(ctx, "tenant")                                    // slog.Value, ok
 log.Attrs(ctx)                                              // copy, in first-added order
 ```
 
-Context attributes always land at the top level of the record, so `slog.WithGroup("billing")` nests only the attributes of that call. Values that must travel with the context but never reach log output use `log.WithHidden(ctx, "impersonator", id)` and read back with `log.Hidden[int64](ctx, "impersonator")`; a value of another type converts through JSON, so an `int` stored by one layer reads as the `int64` another layer asks for.
+Context attributes always land at the top level of the record, so `slog.WithGroup("billing")` nests only the attributes of that call. Sources are evaluated in registration order, followed by values added with `log.With`; when two sources return the same key, the earlier value stays. At the top level of a record, a call-site attribute with the same key wins over both. Inside a group, source and context attributes remain at the top level and may share keys with grouped record attributes. Deduplication only inspects named top-level attributes of the record: attributes pre-bound with `Logger.With` and keys inside anonymous groups stay as they are. Values that must travel with the context but never reach log output use `log.WithHidden(ctx, "impersonator", id)` and read back with `log.Hidden[int64](ctx, "impersonator")`; a value of another type converts through JSON, so an `int` stored by one layer reads as the `int64` another layer asks for.
 
 `luna.Options.Logger` overrides `Config.Log` outright when supplied; the two never both apply, and its handler is wrapped the same way so context attributes work either way.
 

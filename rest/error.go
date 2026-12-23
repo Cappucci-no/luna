@@ -56,12 +56,12 @@ type (
 )
 
 // Error return the HTTP status text.
-func (e Error) Error() string   { 
+func (e Error) Error() string {
 	return http.StatusText(e.Status)
 }
 
 // Unwrap returns the underlying error.
-func (e Error) Unwrap() error   {
+func (e Error) Unwrap() error {
 	return e.Err
 }
 
@@ -124,7 +124,7 @@ func (e *Errors) Handle(c *Context, err error) error {
 		}
 	}
 
-	if err := c.Response.prepareError(err, code); err != nil {
+	if err := c.Resp.prepareError(err, code); err != nil {
 		return err
 	}
 
@@ -135,22 +135,21 @@ func (e *Errors) Handle(c *Context, err error) error {
 		render = DefaultErrorHandler
 	}
 
-	return render(c, err)
+	return unwrapReply(render(c, err))
 }
 
 // DefaultErrorHandler renders a safe JSON response, preserving a resolved mapping.
 //
 //	return rest.DefaultErrorHandler(c, err)
 func DefaultErrorHandler(c *Context, err error) error {
-	if c.Response.phase != phaseError {
-		if err := c.Response.prepareError(err, 0); err != nil {
+	if c.Resp.phase != phaseError {
+		if err := c.Resp.prepareError(err, 0); err != nil {
 			return err
 		}
 	}
 
-	body := errorBody{Message: http.StatusText(c.Response.status)}
-
-	code := c.StatusCode()
+	code := c.Resp.StatusCode()
+	body := errorBody{Message: http.StatusText(code)}
 	if code == http.StatusUnprocessableEntity {
 		if invalid, ok := errors.AsType[validation.Errors](err); ok {
 			body.Message = "The given data was invalid."
@@ -158,7 +157,7 @@ func DefaultErrorHandler(c *Context, err error) error {
 		}
 	}
 
-	return c.JSON(body)
+	return c.JSON(body).err
 }
 
 // prepareError applies the mapping or resolves the status from the error chain.
@@ -175,7 +174,7 @@ func (r *Response) prepareError(err error, code int) error {
 	}
 	r.reset()
 	r.phase = phaseError
-	r.status = code
+	r.pending.status = code
 	return nil
 }
 

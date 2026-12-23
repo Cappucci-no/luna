@@ -6,8 +6,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/Cappucci-no/luna/config/env"
 	"github.com/Cappucci-no/luna/rest"
 )
 
@@ -15,8 +17,8 @@ type appServices struct{ Name string }
 
 func TestServicesBuildOnceAndReachHandler(t *testing.T) {
 	builds := 0
-	options := applicationOptions()
-	options.Services = BuildServices(func(runtime Runtime) (*appServices, error) {
+	options := Options{}
+	options.Services = Services(func(runtime Runtime) (*appServices, error) {
 		builds++
 		if runtime.Logger() == nil {
 			t.Error("runtime logger is nil")
@@ -57,8 +59,8 @@ func TestServicesOfRejectsOtherType(t *testing.T) {
 		rejected bool
 		observed appServices
 	)
-	options := applicationOptions()
-	options.Services = BuildServices(func(Runtime) (*appServices, error) {
+	options := Options{}
+	options.Services = Services(func(Runtime) (*appServices, error) {
 		return &appServices{Name: "luna"}, nil
 	})
 	app := New(options)
@@ -82,8 +84,8 @@ func TestServicesOfRejectsOtherType(t *testing.T) {
 
 func TestServicesBuildFailureBlocksServe(t *testing.T) {
 	sentinel := errors.New("database unavailable")
-	options := applicationOptions()
-	options.Services = BuildServices(func(Runtime) (*appServices, error) { return nil, sentinel })
+	options := Options{}
+	options.Services = Services(func(Runtime) (*appServices, error) { return nil, sentinel })
 	app := New(options)
 	app.Get("/", func(c *rest.Context) error { return c.NoContent() })
 
@@ -105,8 +107,8 @@ func TestServicesBuildFailureBlocksServe(t *testing.T) {
 func TestServicesHooksRunInReverseOnce(t *testing.T) {
 	hookErr := errors.New("flush failed")
 	var order []string
-	options := applicationOptions()
-	options.Services = BuildServices(func(runtime Runtime) (*appServices, error) {
+	options := Options{}
+	options.Services = Services(func(runtime Runtime) (*appServices, error) {
 		runtime.OnShutdown(func(context.Context) error {
 			order = append(order, "first")
 
@@ -139,8 +141,8 @@ func TestServicesHooksRunInReverseOnce(t *testing.T) {
 
 func TestDirectServeBuildsServices(t *testing.T) {
 	builds := 0
-	options := applicationOptions()
-	options.Services = BuildServices(func(Runtime) (*appServices, error) {
+	options := Options{}
+	options.Services = Services(func(Runtime) (*appServices, error) {
 		builds++
 
 		return &appServices{Name: "direct"}, nil
@@ -168,8 +170,8 @@ func TestDirectServeBuildsServices(t *testing.T) {
 }
 
 func TestDirectServeReportsBuildFailure(t *testing.T) {
-	options := applicationOptions()
-	options.Services = BuildServices(func(Runtime) (*appServices, error) {
+	options := Options{}
+	options.Services = Services(func(Runtime) (*appServices, error) {
 		return nil, errors.New("database unavailable")
 	})
 	app := New(options)
@@ -188,5 +190,39 @@ func TestDirectServeReportsBuildFailure(t *testing.T) {
 
 	if err := app.Serve(context.Background(), listener); err == nil {
 		t.Fatal("Serve served a half built application")
+	}
+}
+
+func TestServicesReceiveResolvedConfig(t *testing.T) {
+	app := New(Options{
+		Configure: func(c *Config) { c.App.Name = "shop" },
+		Services: Services(func(rt Runtime) (*appServices, error) {
+			if rt.Config().App.Name != "shop" {
+				t.Fatal("missing configured name")
+			}
+			return &appServices{Name: rt.Config().App.Name}, nil
+		}),
+	})
+	if err := app.prepare(); err != nil {
+		t.Fatal(err)
+	}
+	if app.builder != nil {
+		t.Fatal("startup builder retained")
+	}
+}
+
+func TestServiceEnvFailureCleansUp(t *testing.T) {
+	t.Setenv("SHOP_NAME", "")
+	closed := 0
+	app := New(Options{Services: Services(func(rt Runtime) (*appServices, error) {
+		rt.OnShutdown(func(context.Context) error { closed++; return nil })
+		name, err := env.Require("SHOP_NAME")
+		return &appServices{Name: name}, err
+	})})
+	if err := app.prepare(); err == nil || !strings.Contains(err.Error(), "SHOP_NAME") {
+		t.Fatalf("startup error = %v", err)
+	}
+	if closed != 1 || app.kernel.Scope != nil {
+		t.Fatalf("cleanup calls = %d", closed)
 	}
 }
