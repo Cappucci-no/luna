@@ -22,7 +22,7 @@ func TestContextRouteReportsPattern(t *testing.T) {
 }
 
 func TestContextFileServesConfiguredFS(t *testing.T) {
-	mux := newMux(rest.Options{
+	mux := newMux(testOptions{
 		Files: fstest.MapFS{
 			"greeting.txt": &fstest.MapFile{Data: []byte("hello from fs")},
 		},
@@ -67,7 +67,7 @@ func TestContextImplementsResponseWriterAndSeparatesRequestHeaders(t *testing.T)
 
 func TestContextValues(t *testing.T) {
 	const userKey = "auth.user"
-	mux := newMux(rest.Options{Middleware: func(chain *rest.Chain) {
+	mux := newMux(testOptions{Middleware: func(chain *rest.Chain) {
 		chain.Append(func(c *rest.Context, next rest.Handler) error {
 			if c.Get(userKey) != nil || c.Get("name") != nil {
 				t.Fatal("values carried over from another request")
@@ -115,7 +115,7 @@ func BenchmarkContextValues(b *testing.B) {
 		}},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			mux := rest.New(rest.Options{Routes: func(r *rest.Router) {
+			mux := newMux(testOptions{Routes: func(r *rest.Router) {
 				r.Get("/", tc.handle)
 			}})
 			req := benchmarkRequest(http.MethodGet, "/")

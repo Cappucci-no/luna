@@ -10,8 +10,8 @@ import (
 	"github.com/Cappucci-no/luna/config/env"
 	"github.com/Cappucci-no/luna/examples/hello/routes"
 	"github.com/Cappucci-no/luna/examples/hello/user"
-	"github.com/Cappucci-no/luna/middleware"
 	"github.com/Cappucci-no/luna/rest"
+	"github.com/Cappucci-no/luna/rest/middleware"
 )
 
 func main() {

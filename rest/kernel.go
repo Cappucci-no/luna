@@ -30,60 +30,24 @@ type Kernel struct {
 
 var defaultKernelConfig = DefaultConfig()
 
-// New builds a standalone Kernel from functional options. It is a convenience
-// over NewRouter, Router.Handler, and a Kernel literal for small services.
-func New(options ...Options) *Kernel {
-	if len(options) > 1 {
-		panic("rest: New accepts at most one Options")
-	}
-
-	var opts Options
-	if len(options) == 1 {
-		opts = options[0]
+// New builds a standalone Kernel from an optional configuration callback. The
+// callback receives the default configuration before validation. Omitted
+// fields keep their defaults, and values the callback sets explicitly, including
+// zero values, are preserved.
+func New(configure ...func(*Config)) *Kernel {
+	if len(configure) > 1 {
+		panic("rest: New accepts at most one config callback")
 	}
 
 	config := DefaultConfig()
-	if opts.Config != nil {
-		opts.Config(&config)
+	if len(configure) == 1 && configure[0] != nil {
+		configure[0](&config)
 	}
 	if err := config.Validate(); err != nil {
 		panic(err)
 	}
-	proxies, err := ParseProxies(opts.Proxies...)
-	if err != nil {
-		panic(err)
-	}
 
-	router := NewRouter()
-	if opts.Routes != nil {
-		opts.Routes(router)
-	}
-	handler, err := router.Handler()
-	if err != nil {
-		panic(err)
-	}
-
-	var middleware Chain
-	if opts.Middleware != nil {
-		opts.Middleware(&middleware)
-	}
-	if err := validateChain(middleware); err != nil {
-		panic(err)
-	}
-
-	var policy Errors
-	if opts.Errors != nil {
-		opts.Errors(&policy)
-	}
-
-	return &Kernel{
-		Config:  &config,
-		Handler: handler.Through(middleware...),
-		Errors:  policy,
-		Proxies: proxies,
-		Views:   opts.Views,
-		Files:   opts.Files,
-	}
+	return &Kernel{Config: &config}
 }
 
 func (k *Kernel) config() *Config {
@@ -135,7 +99,7 @@ func (k *Kernel) serve(c *Context, handler Handler) {
 		return handler.handle(c)
 	})
 	if err != nil {
-		if c.response.result.err != nil {
+		if c.Resp.result.err != nil {
 			k.abort(c)
 			return
 		}
@@ -146,7 +110,7 @@ func (k *Kernel) serve(c *Context, handler Handler) {
 		}
 	}
 
-	if c.response.Committed() {
+	if c.Resp.Committed() {
 		return
 	}
 
@@ -155,7 +119,7 @@ func (k *Kernel) serve(c *Context, handler Handler) {
 		return
 	}
 
-	if c.response.Committed() {
+	if c.Resp.Committed() {
 		k.report(c, err)
 		panic(http.ErrAbortHandler)
 	}
@@ -169,12 +133,12 @@ func (k *Kernel) serve(c *Context, handler Handler) {
 
 func (k *Kernel) writeResponse(c *Context, stage string) error {
 	return k.run(c, stage, func() error {
-		return c.response.write()
+		return c.Resp.write()
 	})
 }
 
 func (k *Kernel) abort(c *Context) {
-	if c.response.Committed() {
+	if c.Resp.Committed() {
 		return
 	}
 
@@ -182,7 +146,7 @@ func (k *Kernel) abort(c *Context) {
 }
 
 func (k *Kernel) fallback(c *Context) {
-	c.response.setFallback()
+	c.Resp.setFallback()
 
 	if err := k.writeResponse(c, "fallback response panic"); err != nil {
 		k.logger().ErrorContext(c.Req.Context(), "fallback response write failed",
@@ -215,7 +179,7 @@ func (k *Kernel) run(c *Context, stage string, fn func() error) (err error) {
 			}
 
 			failure := &panicFailure{stage: stage, cause: cause, stack: debug.Stack()}
-			if c.response.Committed() {
+			if c.Resp.Committed() {
 				k.report(c, failure)
 				panic(http.ErrAbortHandler)
 			}

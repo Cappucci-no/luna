@@ -59,7 +59,6 @@ returns an `io.Reader`; when `Config.Limits.Body` is positive the request sits b
 c.Header() http.Header
 c.Status(code) *rest.Context
 c.Cookie(cookie) *rest.Context
-c.OnResponse(func(*rest.Context))
 c.WriteHeader(code)
 c.Write(p []byte) (int, error)
 c.WriteString(s string) (int, error)
@@ -99,7 +98,7 @@ Content methods declare a complete reply (default status, media metadata, body o
 - If a user explicitly sets a value equal to a generated default, use `reply.Header(key, value)` (or `WithoutHeader` followed by a set) to mark it as user-owned. The raw `c.Header()` map cannot distinguish an identical direct assignment from an untouched default, so a replacement can retract that default.
 - When an error is normalized, its mapped or resolved status becomes the default status of the new error reply, and untouched defaults from the previous reply are retracted while user-owned headers, including a custom `Content-Type`, survive. A custom error renderer that declares its reply without `c.Status` therefore keeps the resolved error status; setting `c.Status` on that reply overrides it.
 
-Declared output is written after the handler and error handling complete; each matched request goes through the handler, error handling, `OnResponse` finalizers, and the final write. `JSON` and `XML` encode at declaration time, so an encoding failure becomes a clean error reply. `Render` and `StreamFunc` run when the reply is written, except for `HEAD` and statuses that forbid a body. `204`, `205`, and `304` suppress the body and skip JSON/XML encoding. Register `c.OnResponse(func(*rest.Context))` to observe the final status or add a header before commit; callbacks run once, before the stable map is copied to the transport, so changes after commit never reach the wire.
+Declared output is written after the handler and error handling complete. `JSON` and `XML` encode at declaration time, so an encoding failure becomes a clean error reply. `Render` and `StreamFunc` run when the reply is written, except for `HEAD` and statuses that forbid a body. `204`, `205`, and `304` suppress the body and skip JSON/XML encoding. Changes after commit never reach the wire.
 
 Standard-library handlers adapt through `rest.WrapHandler(http.Handler)`; `Router.Handle` and `Router.HandleFunc` register them directly and wrap them automatically. They receive the same `*rest.Context` as their `http.ResponseWriter`, so a wrapped handler and the framework share one header map, status, and phase. `StreamFunc` also receives `*rest.Context` and writes through it. `Flush` implements `http.Flusher` and writes any pending reply before flushing; `FlushError` returns write or flush failures.
 
@@ -131,8 +130,9 @@ app := luna.New(luna.Options{
 The message comes from `http.StatusText`, never from `err.Error()`, so persistence
 details and other internal causes stay out of the client reply. `Map` accepts
 standard 4xx and 5xx statuses; a nil target or any other status panics while the
-application is built. `rest.Options.Errors` is the same hook when using the REST core
-directly.
+application is built. `luna.Options.Errors` is the hook on the full application; a standalone
+`rest.Kernel` exposes its resolved `Errors` policy as a field that hosts can
+configure before serving.
 
 `RenderFor` selects a custom renderer for matching errors, including wrapped ones:
 
@@ -204,7 +204,7 @@ An `ErrorHandler` contract is strict:
   again.
 - While the reply is uncommitted, an error-handler failure makes the kernel write a
   fixed `500` with `{"message":"Internal Server Error"}` through the framework path,
-  bypassing custom renderers and `OnResponse` callbacks.
+  bypassing custom renderers.
 - If the reply was already committed, no second status or body is written. A write
   failure after commitment aborts the connection through `http.ErrAbortHandler`.
 
@@ -427,7 +427,7 @@ Fields left at zero keep the configured limit; use `rest.NoLimit` to disable one
 
 The body read timeout starts on the first body read.
 
-Runtime dependencies are declared where the application is assembled. `luna.Options` accepts `Views` for `Render`, `Files` for the filesystem used by `File`/`Download` (otherwise the OS path is used), `Logger` for application logging, `Middleware` for the global middleware chain, `Errors` for the error policy, and `Proxies` for trusted proxies. Trusted proxies accept IP addresses, CIDR prefixes, and `"*"`; an untrusted `X-Forwarded-For` is ignored, while a trusted peer chain is walked from right to left. A malformed proxy entry is a startup error. The standalone `rest.Kernel` exposes the resolved components as fields (`Config`, `Handler`, `Errors`, `Logger`, `Proxies`, `Views`, `Files`, `Scope`), while `rest.New` accepts the corresponding options and derives a kernel for small services.
+Runtime dependencies are declared where the application is assembled. `luna.Options` accepts `Views` for `Render`, `Files` for the filesystem used by `File`/`Download` (otherwise the OS path is used), `Logger` for application logging, `Middleware` for the global middleware chain, `Errors` for the error policy, and `Proxies` for trusted proxies. Trusted proxies accept IP addresses, CIDR prefixes, and `"*"`; an untrusted `X-Forwarded-For` is ignored, while a trusted peer chain is walked from right to left. A malformed proxy entry is a startup error. The standalone `rest.Kernel` exposes the resolved components as fields (`Config`, `Handler`, `Errors`, `Logger`, `Proxies`, `Views`, `Files`, `Scope`). `rest.New` accepts an optional `func(*rest.Config)` callback and starts from `DefaultConfig()`; the remaining fields are assigned directly by the host.
 
 ### Environment
 
@@ -510,9 +510,9 @@ Logging belongs to the application, not to the HTTP layer. Luna writes through t
 ### Access log and request ID
 
 Request IDs and access logging are opt-in middleware from
-`github.com/Cappucci-no/luna/middleware`; the REST core does not generate IDs or
-timed records on its own. Register them on the global chain so they also observe
-404s, 405s, redirects, and recovered panics:
+`github.com/Cappucci-no/luna/middleware`; the REST core does not generate, store,
+or log IDs or timed records on its own. Register them on the global chain so they
+also observe 404s, 405s, redirects, and recovered panics:
 
 ```go
 import "github.com/Cappucci-no/luna/middleware"
@@ -526,15 +526,21 @@ app := luna.New(luna.Options{
 
 `middleware.RequestID()` preserves a valid incoming `X-Request-Id` (1–128
 characters from `A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `:`) and otherwise generates
-32 lowercase hexadecimal characters with `crypto/rand`. It stores the ID with
-`c.Req.SetID`, making it available as `c.Req.ID()` and `rest.RequestID(ctx)`, and
-sets the response header `X-Request-Id`. Replacing the request context with
-`c.Req.SetContext` or `Kernel.Scope` preserves the ID.
+32 lowercase hexadecimal characters with `crypto/rand`. It stores the ID in the
+request context with `c.Req.SetContext`, where `middleware.RequestIDFrom` reads
+it, and sets the response header `X-Request-Id`. The header name is exported as
+`middleware.RequestIDHeader`.
 
 Because the header is set through `c.Header()` before the handler runs, a handler
 or later middleware can override it with `c.Header` or `reply.Header`, or remove
 it with `WithoutHeader`/`Del`; an explicit choice survives normal reply
 replacement. `RequestID` must run before handler code that reads the ID.
+
+The ID is a context value owned by middleware, not a field on `rest.Request`.
+Contexts derived from `c.Req.Context()` retain it, including
+`c.Req.SetContext(log.With(c.Req.Context(), ...))`. Replacing the context with an
+unrelated parent such as `context.Background()` discards it. `Kernel.Scope` runs
+before middleware installs the ID, so scope replacement does not remove it.
 
 `middleware.AccessLog(logger)` runs after `next` returns and logs
 `"request completed"` at INFO with `method`, `path`, `status`, and
@@ -558,7 +564,7 @@ its logger with a source to give other records the same field:
 
 ```go
 logger := slog.New(log.Handler(inner, func(ctx context.Context) []slog.Attr {
-	if id := rest.RequestID(ctx); id != "" {
+	if id := middleware.RequestIDFrom(ctx); id != "" {
 		return []slog.Attr{slog.String("request_id", id)}
 	}
 
@@ -730,19 +736,23 @@ if err != nil {
 	return err
 }
 
-kernel := &rest.Kernel{Handler: handler}
+kernel := rest.New(func(c *rest.Config) {
+	c.Timeout = 5 * time.Second
+})
+kernel.Handler = handler
 
 return http.ListenAndServe(":8080", kernel)
 ```
 
 `Router.Handler` validates declarations, duplicate names, handlers, and middleware,
 then compiles and freezes the table; registering or recompiling after that is a
-programming error. For small services, `rest.New(options...)` accepts zero or one
-`Options` and builds this same router-plus-kernel pipeline with sensible defaults.
-A second `Options` argument or invalid configuration panics at construction.
-`rest.Options.Routes` registers module routes while the kernel is built, and
-`rest.Kernel` exposes `Config`, `Errors`, `Logger`, `Proxies`, `Views`, `Files`, and
-`Scope` as fields for hosts that assemble the components themselves.
+programming error. For small services, `rest.New(configure ...func(*rest.Config))`
+derives a kernel whose `Config` starts from `DefaultConfig()` and passes the optional
+callback that value before validation. Omitted fields keep their defaults, while
+values set explicitly by the callback, including zero values, are preserved. More
+than one callback or an invalid configuration panics at construction. The kernel's
+remaining fields (`Handler`, `Errors`, `Logger`, `Proxies`, `Views`, `Files`, and
+`Scope`) are assigned directly by hosts that assemble the components themselves.
 
 ## Transport capabilities
 

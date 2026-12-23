@@ -159,7 +159,7 @@ func (d *dispatcher) dispatch(c *Context) error {
 		return errNotFound
 	case http.StatusMethodNotAllowed:
 		if allow := p.header.Get("Allow"); allow != "" {
-			c.response.stageAllow(allow)
+			c.Resp.stageAllow(allow)
 		}
 
 		return errMethodNotAllowed

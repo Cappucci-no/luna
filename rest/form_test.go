@@ -150,7 +150,7 @@ func TestUploadReadErrorFallsBackToFilename(t *testing.T) {
 	directory := t.TempDir()
 	t.Setenv("TMPDIR", directory)
 
-	mux := newMux(rest.Options{Config: func(c *rest.Config) {
+	mux := newMux(testOptions{Config: func(c *rest.Config) {
 		c.Limits.Body = 1 << 20
 		c.MultipartMemory = 1
 	}})
@@ -208,7 +208,7 @@ func TestMultipartTempFilesRemovedAfterRequest(t *testing.T) {
 	directory := t.TempDir()
 	t.Setenv("TMPDIR", directory)
 
-	mux := newMux(rest.Options{Config: func(c *rest.Config) {
+	mux := newMux(testOptions{Config: func(c *rest.Config) {
 		c.Limits.Body = 1 << 20
 		c.MultipartMemory = 1
 	}})

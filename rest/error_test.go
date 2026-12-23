@@ -18,7 +18,7 @@ var (
 func TestOuterMiddlewareSeesNormalizedError(t *testing.T) {
 	var status int
 	var seen error
-	mux := newMux(rest.Options{Errors: func(e *rest.Errors) {
+	mux := newMux(testOptions{Errors: func(e *rest.Errors) {
 		e.Map(errTestMissing, http.StatusNotFound)
 	}})
 	mux.Get("/", func(*rest.Context) error { return errTestMissing }).Middleware(
@@ -59,7 +59,7 @@ func TestCustomErrorRendererKeepsMappedStatus(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mux := newMux(rest.Options{Errors: func(e *rest.Errors) {
+			mux := newMux(testOptions{Errors: func(e *rest.Errors) {
 				e.Map(errTestMissing, http.StatusNotFound)
 				e.RenderFor(errTestMissing, tc.render)
 			}})
@@ -73,8 +73,39 @@ func TestCustomErrorRendererKeepsMappedStatus(t *testing.T) {
 	}
 }
 
+func TestDefaultErrorHandlerResolution(t *testing.T) {
+	t.Run("preserves resolved mapping", func(t *testing.T) {
+		mux := newMux(testOptions{Errors: func(e *rest.Errors) {
+			e.Map(errTestMissing, http.StatusConflict)
+			e.Render = func(c *rest.Context, err error) error {
+				return rest.DefaultErrorHandler(c, err)
+			}
+		}})
+		mux.Get("/", func(*rest.Context) error { return errTestMissing })
+
+		response := serve(mux, http.MethodGet, "/", "", "")
+		if response.Code != http.StatusConflict || response.Body.String() != `{"message":"Conflict"}` {
+			t.Fatalf("response: %d %q", response.Code, response.Body.String())
+		}
+	})
+
+	t.Run("resolves status for direct handler call", func(t *testing.T) {
+		quietLogs(t)
+		k := &rest.Kernel{Handler: func(c *rest.Context) error {
+			c.Status(http.StatusTeapot)
+
+			return rest.DefaultErrorHandler(c, errors.New("boom"))
+		}}
+
+		response := serve(k, http.MethodGet, "/", "", "")
+		if response.Code != http.StatusInternalServerError || response.Body.String() != `{"message":"Internal Server Error"}` {
+			t.Fatalf("response: %d %q", response.Code, response.Body.String())
+		}
+	})
+}
+
 func TestLaterSuccessReplacesNormalizedError(t *testing.T) {
-	mux := newMux(rest.Options{Errors: func(e *rest.Errors) {
+	mux := newMux(testOptions{Errors: func(e *rest.Errors) {
 		e.Map(errTestMissing, http.StatusConflict)
 	}})
 	mux.Get("/", func(*rest.Context) error { return errTestMissing }).Middleware(
@@ -100,7 +131,7 @@ func TestLaterSuccessReplacesNormalizedError(t *testing.T) {
 func TestLaterErrorReplacesNormalizedError(t *testing.T) {
 	var replacedStatus int
 	var finalErr error
-	mux := newMux(rest.Options{Errors: func(e *rest.Errors) {
+	mux := newMux(testOptions{Errors: func(e *rest.Errors) {
 		e.Map(errTestMissing, http.StatusNotFound)
 		e.Map(errTestUpstream, http.StatusServiceUnavailable)
 	}})
@@ -133,7 +164,7 @@ func TestLaterErrorReplacesNormalizedError(t *testing.T) {
 func TestWrappedHandledErrorIsNotRenderedAgain(t *testing.T) {
 	var renders int
 	var finalErr error
-	mux := newMux(rest.Options{Errors: func(e *rest.Errors) {
+	mux := newMux(testOptions{Errors: func(e *rest.Errors) {
 		e.Map(errTestConflict, http.StatusConflict)
 		e.RenderFor(errTestConflict, func(c *rest.Context, _ error) error {
 			renders++
@@ -167,7 +198,7 @@ func TestWrappedHandledErrorIsNotRenderedAgain(t *testing.T) {
 func TestJoinedErrorsRenderOnlyUnhandledPart(t *testing.T) {
 	var rendered []error
 	var finalErr error
-	mux := newMux(rest.Options{Errors: func(e *rest.Errors) {
+	mux := newMux(testOptions{Errors: func(e *rest.Errors) {
 		e.Map(errTestMissing, http.StatusNotFound)
 		e.Map(errTestConflict, http.StatusConflict)
 		e.Render = func(c *rest.Context, err error) error {
@@ -222,7 +253,7 @@ func TestOuterResponseReplacesMethodNotAllowed(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var status int
-			mux := newMux(rest.Options{
+			mux := newMux(testOptions{
 				Errors: func(e *rest.Errors) {
 					e.Map(errTestConflict, http.StatusServiceUnavailable)
 				},
@@ -259,7 +290,7 @@ func TestOuterMiddlewareSeesRecoveredPanic(t *testing.T) {
 
 	var status int
 	var seen error
-	mux := newMux(rest.Options{Middleware: func(chain *rest.Chain) {
+	mux := newMux(testOptions{Middleware: func(chain *rest.Chain) {
 		chain.Append(func(c *rest.Context, next rest.Handler) error {
 			seen = next(c)
 			status = c.StatusCode()
@@ -307,7 +338,7 @@ func TestErrorRendererFailureIsTerminal(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var renders int
 			var statuses []int
-			mux := newMux(rest.Options{Errors: func(e *rest.Errors) {
+			mux := newMux(testOptions{Errors: func(e *rest.Errors) {
 				e.Map(errTestMissing, http.StatusNotFound)
 				e.Render = func(*rest.Context, error) error {
 					renders++

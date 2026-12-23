@@ -124,7 +124,7 @@ func (e *Errors) Handle(c *Context, err error) error {
 		}
 	}
 
-	if err := c.response.prepareError(err, code); err != nil {
+	if err := c.Resp.prepareError(err, code); err != nil {
 		return err
 	}
 
@@ -142,8 +142,8 @@ func (e *Errors) Handle(c *Context, err error) error {
 //
 //	return rest.DefaultErrorHandler(c, err)
 func DefaultErrorHandler(c *Context, err error) error {
-	if c.response.phase != phaseError {
-		if err := c.response.prepareError(err, 0); err != nil {
+	if c.Resp.phase != phasePending || c.Resp.result.response != &c.Resp {
+		if err := c.Resp.prepareError(err, 0); err != nil {
 			return err
 		}
 	}
@@ -152,7 +152,7 @@ func DefaultErrorHandler(c *Context, err error) error {
 }
 
 func renderDefaultError(c *Context, err error) error {
-	code := c.response.StatusCode()
+	code := c.Resp.StatusCode()
 	body := errorBody{Message: http.StatusText(code)}
 	if code == http.StatusUnprocessableEntity {
 		if invalid, ok := errors.AsType[validation.Errors](err); ok {
@@ -165,20 +165,17 @@ func renderDefaultError(c *Context, err error) error {
 }
 
 // prepareError applies the mapping or resolves the status from the error chain.
-func (r *response) prepareError(err error, code int) error {
-	switch r.phase {
-	case phaseCommitted:
+func (r *Response) prepareError(err error, code int) error {
+	if r.Committed() {
 		return ErrResponseCommitted
-	case phaseFinalizing:
-		return ErrResponseFinalizing
 	}
 
 	if code == 0 {
 		code = statusOf(err)
 	}
 	r.reset(true)
-	r.phase = phaseError
 	r.pending.status = code
+	r.result.response = r
 	return nil
 }
 
@@ -243,7 +240,7 @@ func (e *handledError) Unwrap() error {
 // layer before control returns to an outer middleware.
 func (k *Kernel) boundary(c *Context, stage string, fn func() error) error {
 	err := k.run(c, stage, fn)
-	if err := c.response.result.err; err != nil {
+	if err := c.Resp.result.err; err != nil {
 		return err
 	}
 	if err == nil {
@@ -257,15 +254,15 @@ func (k *Kernel) boundary(c *Context, stage string, fn func() error) error {
 }
 
 func (k *Kernel) recoverFailure(c *Context, failure *panicFailure) error {
-	if err := c.response.prepareError(failure, http.StatusInternalServerError); err != nil {
+	if err := c.Resp.prepareError(failure, http.StatusInternalServerError); err != nil {
 		return k.errorHandlerFailed(c, failure, err)
 	}
 	if err := renderDefaultError(c, failure); err != nil {
 		return k.errorHandlerFailed(c, failure, err)
 	}
 	k.report(c, failure)
-	if c.response.Committed() {
-		return c.response.terminate(failure)
+	if c.Resp.Committed() {
+		return c.Resp.terminate(failure)
 	}
 
 	return &handledError{err: failure}
@@ -277,26 +274,26 @@ func (k *Kernel) normalize(c *Context, err error) error {
 		return err
 	}
 
-	if c.response.Committed() {
+	if c.Resp.Committed() {
 		k.report(c, unhandled)
-		return c.response.terminate(err)
+		return c.Resp.terminate(err)
 	}
 
 	handlerErr := k.run(c, "error handler panic", func() error {
 		return k.Errors.Handle(c, unhandled)
 	})
-	if handlerErr == nil && c.response.phase == phaseError {
+	if handlerErr == nil && c.Resp.phase == phasePending {
 		handlerErr = errNoErrorReply
 	}
 	if handlerErr != nil {
 		return k.errorHandlerFailed(c, unhandled, handlerErr)
 	}
 
-	if c.response.StatusCode() >= http.StatusInternalServerError {
+	if c.Resp.StatusCode() >= http.StatusInternalServerError {
 		k.report(c, unhandled)
 	}
-	if c.response.Committed() {
-		return c.response.terminate(err)
+	if c.Resp.Committed() {
+		return c.Resp.terminate(err)
 	}
 
 	return &handledError{err: err}
@@ -307,10 +304,10 @@ func (k *Kernel) errorHandlerFailed(c *Context, original, handlerErr error) erro
 	k.reportToHook(c, original)
 	k.reportToHook(c, handlerErr)
 
-	return c.response.terminate(errors.Join(original, handlerErr))
+	return c.Resp.terminate(errors.Join(original, handlerErr))
 }
 
-func (r *response) terminate(err error) error {
+func (r *Response) terminate(err error) error {
 	r.result.err = err
 	return err
 }

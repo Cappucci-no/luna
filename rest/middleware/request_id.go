@@ -1,24 +1,44 @@
 package middleware
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 
 	"github.com/Cappucci-no/luna/rest"
 )
 
+// RequestIDHeader is the HTTP header that carries the request ID.
+const RequestIDHeader = "X-Request-Id"
+
+type requestIDKey struct{}
+
+// RequestIDFrom returns the request ID stored by RequestID, or "" when absent.
+//
+//	id := middleware.RequestIDFrom(c.Req.Context())
+func RequestIDFrom(ctx context.Context) string {
+	id, _ := ctx.Value(requestIDKey{}).(string)
+
+	return id
+}
+
+// withRequestID attaches id to ctx for RequestIDFrom.
+func withRequestID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, requestIDKey{}, id)
+}
+
 // RequestID preserves a reasonable incoming request ID or generates a new one.
-// It exposes the ID through the request and echoes it in the response header.
+// It stores the ID in the request context and echoes it in the response header.
 //
 //	chain.Append(middleware.RequestID())
 func RequestID() rest.Middleware {
 	return func(c *rest.Context, next rest.Handler) error {
-		id := c.Req.Header(rest.RequestIDHeader)
+		id := c.Req.Header(RequestIDHeader)
 		if !isReasonableID(id) {
 			id = generateRequestID()
 		}
-		c.Req.SetID(id)
-		c.Header().Set(rest.RequestIDHeader, id)
+		c.Req.SetContext(withRequestID(c.Req.Context(), id))
+		c.Header().Set(RequestIDHeader, id)
 
 		return next(c)
 	}

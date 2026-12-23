@@ -12,6 +12,7 @@ import (
 
 	"github.com/Cappucci-no/luna/log"
 	"github.com/Cappucci-no/luna/rest"
+	"github.com/Cappucci-no/luna/rest/middleware"
 )
 
 type Config struct {
@@ -106,7 +107,7 @@ func buildLogger(config Config, supplied *slog.Logger) (*slog.Logger, error) {
 }
 
 func requestAttrs(ctx context.Context) []slog.Attr {
-	if id := rest.RequestID(ctx); id != "" {
+	if id := middleware.RequestIDFrom(ctx); id != "" {
 		return []slog.Attr{
 			slog.String("request_id", id),
 		}

@@ -23,9 +23,9 @@
 
 ## 依赖约定
 
-- 根包装配 rest 和 log。应用按需导入 config/env。业务组件不通过导入根包获取应用实例。
-- rest 保留基础 validation 依赖，提供 Req.Validate 和默认 422 响应。具体规则由应用导入 validation/rule。
-- config/env 只依赖标准库。validation 可独立使用。log 通过 slog 组合，和 rest 共享内部请求 ID 约定。
+- 根包装配 rest、log，并读取官方 middleware 提供的请求 ID。应用按需导入 config/env。业务组件不通过导入根包获取应用实例。
+- rest 保留基础 validation 依赖，提供 Req.Validate 和默认 422 响应。具体规则由应用导入 validation/rule。middleware 依赖 rest，提供可选的 RequestID 与 AccessLog，不反向进入 rest 核心。
+- config/env 只依赖标准库。validation 可独立使用。log 仅通过 slog 组合，不依赖其他 Luna 包。
 - 新组件优先使用标准库接口。引入需要独立版本管理的第三方驱动时，单独评估模块边界。
 - 在根目录运行 go test . -run TestComponentBoundaries 检查生产依赖。修改允许列表时需要说明新增依赖的使用场景。
 

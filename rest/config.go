@@ -2,7 +2,6 @@ package rest
 
 import (
 	"fmt"
-	"io/fs"
 	"time"
 )
 
@@ -62,20 +61,6 @@ func (c Config) Validate() error {
 	}
 
 	return nil
-}
-
-type Options struct {
-	Config     func(*Config)
-	Routes     func(*Router)
-	Middleware func(*Chain)
-
-	Errors func(*Errors)
-
-	Proxies []string
-
-	Files fs.FS
-
-	Views Views
 }
 
 func DefaultConfig() Config {

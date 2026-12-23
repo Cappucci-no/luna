@@ -38,7 +38,7 @@ func TestDefaultConfigPinsRequestPolicy(t *testing.T) {
 }
 
 func TestOptionsConfigAppliesBodyLimit(t *testing.T) {
-	mux := newMux(rest.Options{
+	mux := newMux(testOptions{
 		Config: func(config *rest.Config) { config.Limits.Body = 4 },
 	})
 	mux.Post("/", jsonName)
@@ -61,7 +61,7 @@ func jsonName(c *rest.Context) error {
 }
 
 func TestRouteLimitsOverrideConfig(t *testing.T) {
-	mux := newMux(rest.Options{
+	mux := newMux(testOptions{
 		Config: func(config *rest.Config) { config.Limits.Body = 1 << 20 },
 	})
 	mux.Post("/tight", jsonName).Limits(rest.Limits{Body: 4})
@@ -132,7 +132,7 @@ func TestRouteTimeoutBoundsHandler(t *testing.T) {
 }
 
 func TestRouteTimeoutZeroDisablesDeadline(t *testing.T) {
-	mux := newMux(rest.Options{
+	mux := newMux(testOptions{
 		Config: func(config *rest.Config) { config.Timeout = time.Millisecond },
 	})
 	mux.Get("/stream", func(c *rest.Context) error {
@@ -156,7 +156,7 @@ func TestRouteTimeoutContextLivesThroughDeferredResponse(t *testing.T) {
 		afterNextErr     error
 		responseWriteErr error
 	)
-	mux := newMux(rest.Options{Middleware: func(chain *rest.Chain) {
+	mux := newMux(testOptions{Middleware: func(chain *rest.Chain) {
 		chain.Append(func(c *rest.Context, next rest.Handler) error {
 			err := next(c)
 			afterNextErr = c.Req.Context().Err()

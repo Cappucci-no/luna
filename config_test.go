@@ -14,8 +14,8 @@ import (
 	"time"
 
 	"github.com/Cappucci-no/luna/log"
-	"github.com/Cappucci-no/luna/middleware"
 	"github.com/Cappucci-no/luna/rest"
+	"github.com/Cappucci-no/luna/rest/middleware"
 )
 
 func TestMain(m *testing.M) {
@@ -248,12 +248,12 @@ func TestAccessLogIncludesRequestContextAttributes(t *testing.T) {
 	})
 
 	request := httptest.NewRequest(http.MethodGet, "/orders/42", nil)
-	request.Header.Set(rest.RequestIDHeader, "req-7")
+	request.Header.Set(middleware.RequestIDHeader, "req-7")
 	response := serve(t, app, request)
 	if response.Code != http.StatusCreated || response.Body.String() != `{"id":"42"}` {
 		t.Fatalf("response: %d %q", response.Code, response.Body.String())
 	}
-	if got := response.Header().Get(rest.RequestIDHeader); got != "req-7" {
+	if got := response.Header().Get(middleware.RequestIDHeader); got != "req-7" {
 		t.Fatalf("response request ID = %q", got)
 	}
 
@@ -320,7 +320,7 @@ func TestApplicationLoggerPreservesWrappedHandlerSources(t *testing.T) {
 	})
 
 	request := httptest.NewRequest(http.MethodGet, "/orders", nil)
-	request.Header.Set(rest.RequestIDHeader, "wrapped-1")
+	request.Header.Set(middleware.RequestIDHeader, "wrapped-1")
 	response := serve(t, app, request)
 	if response.Code != http.StatusNoContent {
 		t.Fatalf("status = %d", response.Code)
@@ -342,14 +342,14 @@ func TestStandaloneKernelAccessLogIncludesRequestID(t *testing.T) {
 		t.Helper()
 
 		request := httptest.NewRequest(http.MethodGet, "/orders", nil)
-		request.Header.Set(rest.RequestIDHeader, "standalone-1")
+		request.Header.Set(middleware.RequestIDHeader, "standalone-1")
 		response := httptest.NewRecorder()
 		kernel.ServeHTTP(response, request)
 
 		if response.Code != http.StatusOK || response.Body.String() != "standalone-1" {
 			t.Fatalf("response: %d %q", response.Code, response.Body.String())
 		}
-		if got := response.Header().Get(rest.RequestIDHeader); got != "standalone-1" {
+		if got := response.Header().Get(middleware.RequestIDHeader); got != "standalone-1" {
 			t.Fatalf("request ID = %q", got)
 		}
 	}
@@ -358,7 +358,9 @@ func TestStandaloneKernelAccessLogIncludesRequestID(t *testing.T) {
 		var out bytes.Buffer
 		kernel := &rest.Kernel{
 			Logger: slog.New(slog.NewJSONHandler(&out, nil)),
-			Handler: rest.Handler(func(c *rest.Context) error { return c.Text(c.Req.ID()) }).
+			Handler: rest.Handler(func(c *rest.Context) error {
+				return c.Text(middleware.RequestIDFrom(c.Req.Context()))
+			}).
 				Through(middleware.RequestID(), middleware.AccessLog(nil)),
 		}
 
@@ -376,7 +378,7 @@ func TestStandaloneKernelAccessLogIncludesRequestID(t *testing.T) {
 			Logger: slog.New(log.Handler(slog.NewJSONHandler(&out, nil), requestAttrs)),
 			Handler: rest.Handler(func(c *rest.Context) error {
 				c.Logger().InfoContext(c.Req.Context(), "order loaded")
-				return c.Text(c.Req.ID())
+				return c.Text(middleware.RequestIDFrom(c.Req.Context()))
 			}).Through(middleware.RequestID(), middleware.AccessLog(nil)),
 		}
 

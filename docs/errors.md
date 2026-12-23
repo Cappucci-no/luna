@@ -1,6 +1,6 @@
 # Luna 错误处理
 
-Handler 和中间件返回原始 error。应用在 luna.Options.Errors 或 rest.Options.Errors 中配置规则。以下函数可传给两个入口。
+Handler 和中间件返回原始 error。应用在 luna.Options.Errors 中配置规则；直接使用 rest.Kernel 时，对 kernel.Errors 字段应用同一个配置函数。以下函数可传给两个入口。
 
 ```go
 func register(e *rest.Errors) {
@@ -19,7 +19,7 @@ func register(e *rest.Errors) {
         return c.JSON(map[string]any{
             "code": c.StatusCode(),
             "message": http.StatusText(c.StatusCode()),
-            "request_id": c.Req.ID(),
+            "request_id": middleware.RequestIDFrom(c.Req.Context()),
         })
     }
 }

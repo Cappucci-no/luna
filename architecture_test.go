@@ -325,7 +325,7 @@ func TestComponentBoundaries(t *testing.T) {
 		pkg     string
 		allowed string
 	}{
-		{".", "rest log validation"},
+		{".", "rest rest/middleware log validation"},
 		{"./rest", "validation"},
 		{"./config/env", ""},
 		{"./log", ""},

@@ -16,6 +16,7 @@ func Register(r *rest.Router, users *user.Store) {
 	r.Get("/health", func(c *rest.Context) error {
 		return c.Text("ok")
 	})
+	
 
 	r.Get("/users/{id}", func(c *rest.Context) error {
 		found, err := users.Find(c.Req.Param("id"))

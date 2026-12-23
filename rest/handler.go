@@ -71,14 +71,14 @@ func unwrapReply(err error) error {
 //	handler := rest.WrapHandler(http.FileServer(files))
 func WrapHandler(handler http.Handler) Handler {
 	return func(c *Context) error {
-		if c.response.Committed() {
+		if c.Resp.Committed() {
 			return ErrResponseCommitted
 		}
 
 		handler.ServeHTTP(c, c.Req.raw)
 
-		if !c.response.Committed() {
-			c.response.WriteHeader(http.StatusOK)
+		if !c.Resp.Committed() {
+			c.Resp.WriteHeader(http.StatusOK)
 		}
 
 		return nil

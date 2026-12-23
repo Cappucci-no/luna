@@ -30,7 +30,7 @@ func AccessLog(logger *slog.Logger) rest.Middleware {
 			slog.Int("status", status),
 			slog.Float64("duration_ms", float64(time.Since(start).Microseconds())/1000),
 		)
-		if id := c.Req.ID(); id != "" {
+		if id := RequestIDFrom(c.Req.Context()); id != "" {
 			attrs = append(attrs, slog.String("request_id", id))
 		}
 		if route := c.Route(); route != "" && route != path {

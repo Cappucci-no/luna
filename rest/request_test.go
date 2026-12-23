@@ -65,7 +65,7 @@ func TestClientIPUsesTrustedProxies(t *testing.T) {
 		{"trusted chain", []string{"198.51.100.8/32", "203.0.113.0/24"}, "198.51.100.8:4321", "192.0.2.7, 203.0.113.9", "192.0.2.7"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			mux := newMux(rest.Options{Proxies: test.proxies})
+			mux := newMux(testOptions{Proxies: test.proxies})
 			mux.Get("/", func(c *rest.Context) error { return c.Text(c.Req.ClientIP()) })
 
 			request := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -97,7 +97,7 @@ func (r *deadlineRecorder) SetReadDeadline(deadline time.Time) error {
 func TestBodyTimeoutArmsOnFirstBodyRead(t *testing.T) {
 	quietLogs(t)
 
-	mux := newMux(rest.Options{
+	mux := newMux(testOptions{
 		Config: func(c *rest.Config) { c.BodyTimeout = time.Minute },
 		Routes: func(r *rest.Router) {
 			r.Get("/idle", func(c *rest.Context) error { return c.Text("ok") })
@@ -154,7 +154,7 @@ func TestBodyTimeoutArmsOnFirstBodyRead(t *testing.T) {
 func TestDisabledBodyTimeoutArmsNothing(t *testing.T) {
 	quietLogs(t)
 
-	mux := newMux(rest.Options{
+	mux := newMux(testOptions{
 		Config: func(c *rest.Config) { c.BodyTimeout = 0 },
 		Routes: func(r *rest.Router) {
 			r.Post("/read", func(c *rest.Context) error {

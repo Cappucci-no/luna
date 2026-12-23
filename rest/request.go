@@ -15,7 +15,6 @@ var ErrBodyNotReady = errors.New("rest: request body is not available before rou
 
 type Request struct {
 	raw *http.Request
-	id  string
 
 	limits                    Limits
 	multipartMemory           int64
@@ -46,30 +45,12 @@ func (r *Request) Context() context.Context {
 	return r.raw.Context()
 }
 
-// SetContext replaces the request context while keeping the active request ID.
+// SetContext replaces the request context.
 // It panics if ctx is nil, matching http.Request.WithContext.
 //
 //	c.Req.SetContext(ctx)
 func (r *Request) SetContext(ctx context.Context) {
-	if r.id != "" && RequestID(ctx) != r.id {
-		ctx = withRequestID(ctx, r.id)
-	}
 	r.raw = r.raw.WithContext(ctx)
-}
-
-// ID returns the active request ID or an empty string when disabled.
-//
-//	id := c.Req.ID()
-func (r *Request) ID() string {
-	return r.id
-}
-
-// SetID sets the active request ID and carries it on the request context.
-//
-//	c.Req.SetID(id)
-func (r *Request) SetID(id string) {
-	r.id = id
-	r.raw = r.raw.WithContext(withRequestID(r.Context(), id))
 }
 
 func (r *Request) Method() string {

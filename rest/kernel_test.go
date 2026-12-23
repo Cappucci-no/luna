@@ -40,8 +40,18 @@ type testHarness struct {
 	compileErr error
 }
 
-func newMux(options ...rest.Options) *testHarness {
-	opts := rest.Options{}
+type testOptions struct {
+	Config     func(*rest.Config)
+	Routes     func(*rest.Router)
+	Middleware func(*rest.Chain)
+	Errors     func(*rest.Errors)
+	Proxies    []string
+	Files      fs.FS
+	Views      rest.Views
+}
+
+func newMux(options ...testOptions) *testHarness {
+	opts := testOptions{}
 	if len(options) != 0 {
 		opts = options[0]
 	}
@@ -127,7 +137,7 @@ func TestDispatchMatchesServeMux(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 
-	kernel := rest.New(rest.Options{
+	kernel := newMux(testOptions{
 		Routes: func(r *rest.Router) {
 			r.Get("/users/{id}", func(c *rest.Context) error {
 				c.Header().Set("X-User", c.Req.Param("id"))
@@ -299,7 +309,7 @@ func benchmarkRequest(method, target string) *http.Request {
 }
 
 func BenchmarkStaticText(b *testing.B) {
-	mux := rest.New(rest.Options{Routes: func(r *rest.Router) {
+	mux := newMux(testOptions{Routes: func(r *rest.Router) {
 		r.Get("/static", func(c *rest.Context) error { return c.Text("Hello, World!") })
 	}})
 	request := benchmarkRequest(http.MethodGet, "/static")
@@ -331,7 +341,7 @@ func BenchmarkServeMuxStatic(b *testing.B) {
 }
 
 func BenchmarkParamText(b *testing.B) {
-	mux := rest.New(rest.Options{Routes: func(r *rest.Router) {
+	mux := newMux(testOptions{Routes: func(r *rest.Router) {
 		r.Get("/users/{id}", func(c *rest.Context) error { return c.Text("user " + c.Req.Param("id")) })
 	}})
 	request := benchmarkRequest(http.MethodGet, "/users/42")
@@ -363,7 +373,7 @@ func BenchmarkServeMuxParamText(b *testing.B) {
 }
 
 func BenchmarkParamJSON(b *testing.B) {
-	mux := rest.New(rest.Options{Routes: func(r *rest.Router) {
+	mux := newMux(testOptions{Routes: func(r *rest.Router) {
 		r.Get("/json/{id}", func(c *rest.Context) error {
 			return c.JSON(map[string]string{"id": c.Req.Param("id"), "name": "luna"})
 		})

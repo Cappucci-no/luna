@@ -13,39 +13,39 @@ var (
 	_ http.Flusher        = (*Context)(nil)
 	_ io.StringWriter     = (*Context)(nil)
 
-	_ http.ResponseWriter = (*response)(nil)
-	_ http.Flusher        = (*response)(nil)
-	_ io.StringWriter     = (*response)(nil)
+	_ http.ResponseWriter = (*Response)(nil)
+	_ http.Flusher        = (*Response)(nil)
+	_ io.StringWriter     = (*Response)(nil)
 )
 
-var (
-	ErrResponseCommitted  = errors.New("rest: response already committed")
-	ErrResponseFinalizing = errors.New("rest: response is finalizing")
-)
+var ErrResponseCommitted = errors.New("rest: response already committed")
 
 type (
-	// response manages the single stable header map and response lifecycle
-	// for one request. Context is the public request/response API.
-	response struct {
-		ctx    *Context
-		writer http.ResponseWriter
-		header http.Header
-
-		pending    responseData
-		defaults   []headerDefault
-		result     reply
-		finalizers []func(*Context)
-
-		size  int64
-		head  bool
-		phase responsePhase
+	headerDefault struct {
+		key   string
+		value string
 	}
 
 	// A reply is returned directly by a handler. Successful replies reuse
 	// response.result, whose err holds a terminal response failure.
 	reply struct {
-		response *response
+		response *Response
 		err      error
+	}
+
+	// A Response manges the HTTP response for a single request.
+	Response struct {
+		ctx    *Context
+		writer http.ResponseWriter
+		header http.Header
+
+		pending  responseData
+		defaults []headerDefault
+		result   reply
+
+		size  int64
+		head  bool
+		phase responsePhase
 	}
 
 	responseData struct {
@@ -62,22 +62,12 @@ type (
 		isFile bool // An empty path still goes through net/http.
 	}
 
-	// headerDefault records a header derived from the current reply declaration.
-	// It is retracted only while the map still holds the exact generated value.
-	headerDefault struct {
-		key   string
-		value string
-	}
-
 	responsePhase uint8
 )
 
 const (
 	phasePending responsePhase = iota
 	phaseReply
-	phaseError // The resolved status alone does not constitute a reply.
-	phaseFinalizing
-	phaseFinalized
 	phaseCommitted
 )
 
@@ -88,7 +78,7 @@ const (
 //	c.Header().Set("Cache-Control", "no-store")
 //	c.Header().Del("X-Debug")
 func (c *Context) Header() http.Header {
-	return c.response.header
+	return c.Resp.header
 }
 
 // Status stages the final response status without committing. Before a reply
@@ -98,71 +88,57 @@ func (c *Context) Header() http.Header {
 //	c.Status(http.StatusCreated)
 //	return c.JSON(user)
 func (c *Context) Status(code int) *Context {
-	c.response.stageStatus(code)
+	c.Resp.stageStatus(code)
 	return c
 }
 
 // StatusCode returns the current response status. The default is 200.
 func (c *Context) StatusCode() int {
-	return c.response.StatusCode()
+	return c.Resp.StatusCode()
 }
 
 // Cookie appends a Set-Cookie header to the stable response header map.
 //
 //	c.Cookie(&http.Cookie{Name: "session", Value: id})
 func (c *Context) Cookie(cookie *http.Cookie) *Context {
-	http.SetCookie(&c.response, cookie)
+	http.SetCookie(&c.Resp, cookie)
 	return c
-}
-
-// Committed reports whether the response has been committed.
-func (c *Context) Committed() bool {
-	return c.response.Committed()
-}
-
-// Size returns the number of response body bytes written so far.
-func (c *Context) Size() int64 {
-	return c.response.Size()
-}
-
-// OnResponse registers a callback to run before the response is committed.
-// Nil callbacks and registrations after finalization begins are ignored.
-//
-//	c.OnResponse(func(c *Context) {
-//		c.Header().Set("X-Version", "1")
-//	})
-func (c *Context) OnResponse(fn func(*Context)) {
-	c.response.OnResponse(fn)
 }
 
 // WriteHeader commits the response immediately using the standard
 // http.ResponseWriter semantics. The first call wins.
 func (c *Context) WriteHeader(status int) {
-	c.response.WriteHeader(status)
+	c.Resp.WriteHeader(status)
 }
 
 // Write writes response body bytes through the framework's commit path.
 func (c *Context) Write(p []byte) (int, error) {
-	return c.response.Write(p)
+	return c.Resp.Write(p)
 }
 
 // WriteString writes a response body string through the framework's commit path.
 func (c *Context) WriteString(s string) (int, error) {
-	return c.response.WriteString(s)
+	return c.Resp.WriteString(s)
 }
 
 // Flush implements http.Flusher. Use FlushError to check for write failures.
 func (c *Context) Flush() {
-	c.response.Flush()
+	c.Resp.Flush()
 }
 
 // FlushError writes any pending response and flushes the underlying writer.
 func (c *Context) FlushError() error {
-	return c.response.FlushError()
+	return c.Resp.FlushError()
+}
+
+// Header returns the active header map. It is the same map for the lifetime
+// of the request, before and after a reply is declared and after commit.
+func (r *Response) Header() http.Header {
+	return r.header
 }
 
 // StatusCode returns the current response status.
-func (r *response) StatusCode() int {
+func (r *Response) StatusCode() int {
 	if r.result.err != nil && !r.Committed() {
 		return http.StatusInternalServerError
 	}
@@ -173,29 +149,18 @@ func (r *response) StatusCode() int {
 	return http.StatusOK
 }
 
-// Header returns the active header map. It is the same map for the lifetime
-// of the request, before and after a reply is declared and after commit.
-func (r *response) Header() http.Header {
-	return r.header
-}
-
 // Committed reports whether the response has been committed.
-func (r *response) Committed() bool {
+func (r *Response) Committed() bool {
 	return r.phase == phaseCommitted
 }
 
 // Size returns the number of bytes written to the response body.
-func (r *response) Size() int64 {
+func (r *Response) Size() int64 {
 	return r.size
 }
 
-func (r *response) OnResponse(fn func(*Context)) {
-	if fn != nil && r.phase < phaseFinalizing {
-		r.finalizers = append(r.finalizers, fn)
-	}
-}
-
-func (r *response) WriteHeader(status int) {
+// WriteHeader commits the response with the given status.
+func (r *Response) WriteHeader(status int) {
 	if r.Committed() || r.result.err != nil {
 		return
 	}
@@ -208,19 +173,23 @@ func (r *response) WriteHeader(status int) {
 	r.commit(status)
 }
 
-func (r *response) Write(p []byte) (int, error) {
+// Write writes bytes the response body.
+func (r *Response) Write(p []byte) (int, error) {
 	return r.writeData(p, "")
 }
 
-func (r *response) WriteString(s string) (int, error) {
+// WriteString writes a string to the response body.
+func (r *Response) WriteString(s string) (int, error) {
 	return r.writeData(nil, s)
 }
 
-func (r *response) Flush() {
+// Flush flushes the response, discarding any error.
+func (r *Response) Flush() {
 	_ = r.FlushError()
 }
 
-func (r *response) FlushError() error {
+// Flush writes any pending response and flushes the underlying writer.
+func (r *Response) FlushError() error {
 	if r.result.err != nil && !r.Committed() {
 		return r.result.err
 	}
@@ -231,14 +200,6 @@ func (r *response) FlushError() error {
 	}
 
 	return http.NewResponseController(r.writer).Flush()
-}
-
-func (r *response) stageStatus(code int) {
-	checkStatus(code)
-	if r.result.err != nil || r.phase >= phaseFinalizing {
-		return
-	}
-	r.pending.status = code
 }
 
 // Status sets the pending response status.
@@ -288,6 +249,7 @@ func (r *reply) Cookie(cookie *http.Cookie) *reply {
 	return r
 }
 
+// Error returns the response error message.
 func (r *reply) Error() string {
 	if r.err != nil {
 		return r.err.Error()
@@ -295,23 +257,29 @@ func (r *reply) Error() string {
 	return ""
 }
 
+// Unwrap returns the underlying response error.
 func (r *reply) Unwrap() error {
 	return r.err
 }
 
-func (r *response) set(next responseData) *reply {
+func (r *Response) stageStatus(code int) {
+	checkStatus(code)
+	if r.result.err != nil || r.Committed() {
+		return
+	}
+	r.pending.status = code
+}
+
+func (r *Response) set(next responseData) *reply {
 	if r.result.err != nil {
 		return &r.result
 	}
-	switch r.phase {
-	case phaseCommitted:
+	if r.Committed() {
 		return &reply{err: ErrResponseCommitted}
-	case phaseFinalizing, phaseFinalized:
-		return &reply{err: ErrResponseFinalizing}
 	}
 
 	previousStatus := r.pending.status
-	if r.phase != phaseError {
+	if r.phase != phasePending {
 		r.retractDefaults()
 	}
 	if previousStatus != 0 && r.phase != phaseReply {
@@ -327,7 +295,7 @@ func (r *response) set(next responseData) *reply {
 
 // reset discards reply metadata before error rendering or fallback. It keeps
 // defaults staged before the first reply only when keepStaged is true.
-func (r *response) reset(keepStaged bool) {
+func (r *Response) reset(keepStaged bool) {
 	if !keepStaged || r.phase != phasePending {
 		r.retractDefaults()
 	}
@@ -338,13 +306,12 @@ func (r *response) reset(keepStaged bool) {
 	delete(r.header, "Trailer")
 }
 
-func (r *response) resetFallback() {
+func (r *Response) resetFallback() {
 	r.reset(false)
 	r.result = reply{response: r}
-	r.finalizers = nil
 }
 
-func (r *response) setFallback() {
+func (r *Response) setFallback() {
 	r.resetFallback()
 	r.pending = responseData{
 		status:      http.StatusInternalServerError,
@@ -356,7 +323,7 @@ func (r *response) setFallback() {
 }
 
 // write sends the current reply, including a deferred producer at most once.
-func (r *response) write() error {
+func (r *Response) write() error {
 	p := &r.pending
 	if bodyAllowed(r.StatusCode()) {
 		switch {
@@ -384,7 +351,7 @@ func (r *response) write() error {
 	return nil
 }
 
-func (r *response) writeData(p []byte, s string) (int, error) {
+func (r *Response) writeData(p []byte, s string) (int, error) {
 	if r.result.err != nil {
 		return 0, r.result.err
 	}
@@ -410,19 +377,14 @@ func (r *response) writeData(p []byte, s string) (int, error) {
 }
 
 // commitPending uses the validated status of the current reply.
-func (r *response) commitPending(status int) {
+func (r *Response) commitPending(status int) {
 	if !r.Committed() {
 		r.commit(status)
 	}
 }
 
-func (r *response) commit(status int) {
-	if r.phase == phaseFinalizing || r.phase == phaseFinalized {
-		panic("rest: recursive response commitment")
-	}
-
+func (r *Response) commit(status int) {
 	r.pending.status = status
-	r.finalize()
 	validateHeaders(r.header, status)
 
 	h := r.writer.Header()
@@ -436,47 +398,10 @@ func (r *response) commit(status int) {
 	r.writer.WriteHeader(status)
 }
 
-func (r *response) finalize() {
-	r.phase = phaseFinalizing
-	callbacks := r.finalizers
-	r.finalizers = nil
-
-	defer func() { r.phase = phaseFinalized }()
-
-	for _, fn := range callbacks {
-		fn(r.ctx)
-	}
-}
-
-func validateHeaders(h http.Header, status int) {
-	if _, ok := h["Transfer-Encoding"]; ok {
-		panic("rest: Transfer-Encoding is managed by net/http")
-	}
-	if _, ok := h["Trailer"]; ok {
-		panic("rest: response trailers are not supported")
-	}
-
-	if !bodyAllowed(status) {
-		delete(h, "Content-Length")
-		return
-	}
-
-	values, ok := h["Content-Length"]
-	if !ok {
-		return
-	}
-	if len(values) != 1 {
-		panic("rest: multiple Content-Length headers")
-	}
-	if _, err := strconv.ParseUint(values[0], 10, 63); err != nil {
-		panic("rest: invalid Content-Length")
-	}
-}
-
 // applyDefaults fills reply defaults into the stable map when the key is
 // absent, recording each generated value so a replacement can retract it.
 // Defaults staged before an error reply are preserved.
-func (r *response) applyDefaults() {
+func (r *Response) applyDefaults() {
 	for _, d := range [...]struct {
 		key   string
 		value string
@@ -502,7 +427,7 @@ func (r *response) applyDefaults() {
 
 // stageAllow records the automatic Allow header as a generated default before
 // a reply exists, so error rendering sees it and replacement can retract it.
-func (r *response) stageAllow(allow string) {
+func (r *Response) stageAllow(allow string) {
 	if _, exists := r.header["Allow"]; exists {
 		return
 	}
@@ -512,7 +437,7 @@ func (r *response) stageAllow(allow string) {
 
 // retractDefaults removes defaults generated by the previous reply that the
 // user has not changed or deleted. User-owned headers always survive.
-func (r *response) retractDefaults() {
+func (r *Response) retractDefaults() {
 	for _, d := range r.defaults {
 		if values, ok := r.header[d.key]; ok && len(values) == 1 && values[0] == d.value {
 			delete(r.header, d.key)
@@ -523,11 +448,36 @@ func (r *response) retractDefaults() {
 
 // takeOwnership stops a generated default from being retracted later, even
 // when the user sets the exact same value through a controlled API.
-func (r *response) takeOwnership(key string) {
+func (r *Response) takeOwnership(key string) {
 	key = http.CanonicalHeaderKey(key)
 	r.defaults = slices.DeleteFunc(r.defaults, func(d headerDefault) bool {
 		return d.key == key
 	})
+}
+
+func validateHeaders(h http.Header, status int) {
+	if _, ok := h["Transfer-Encoding"]; ok {
+		panic("rest: Transfer-Encoding is managed by net/http")
+	}
+	if _, ok := h["Trailer"]; ok {
+		panic("rest: response trailers are not supported")
+	}
+
+	if !bodyAllowed(status) {
+		delete(h, "Content-Length")
+		return
+	}
+
+	values, ok := h["Content-Length"]
+	if !ok {
+		return
+	}
+	if len(values) != 1 {
+		panic("rest: multiple Content-Length headers")
+	}
+	if _, err := strconv.ParseUint(values[0], 10, 63); err != nil {
+		panic("rest: invalid Content-Length")
+	}
 }
 
 func checkStatus(code int) {
