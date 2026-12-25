@@ -2,174 +2,403 @@ package rest_test
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/Cappucci-no/luna/rest"
 )
 
 func TestRequestSetContextReplacesContext(t *testing.T) {
-	quietLogs(t)
+	type contextKey struct{}
 
-	mux := newMux()
-
-	type key struct{}
-	values := make(map[string]string)
-
-	mux.Get("/attached", func(c *rest.Context) error {
-		c.Req.SetContext(context.WithValue(c.Req.Context(), key{}, "attached"))
-		values["handler"], _ = c.Req.Context().Value(key{}).(string)
-
-		return c.NoContent()
-	})
-
-	mux.Get("/wrapped", rest.WrapHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		values["wrapped"], _ = r.Context().Value(key{}).(string)
-		w.WriteHeader(http.StatusNoContent)
-	}))).Middleware(func(c *rest.Context, next rest.Handler) error {
-		c.Req.SetContext(context.WithValue(c.Req.Context(), key{}, "wrapped"))
-		return next(c)
-	})
-
-	handler := mux
-
-	if response := serve(handler, http.MethodGet, "/attached", "", ""); response.Code != http.StatusNoContent {
-		t.Fatalf("status: %d", response.Code)
+	tests := []struct {
+		name      string
+		path      string
+		want      string
+		wantPanic bool
+		setup     func(*rest.Engine, *string)
+	}{
+		{
+			name: "handler replaces context",
+			path: "/attached",
+			want: "attached",
+			setup: func(app *rest.Engine, got *string) {
+				app.Get("/attached", func(c *rest.Context) error {
+					c.Req.SetContext(context.WithValue(c.Req.Context(), contextKey{}, "attached"))
+					*got, _ = c.Req.Context().Value(contextKey{}).(string)
+					return c.NoContent()
+				})
+			},
+		},
+		{
+			name: "middleware replacement reaches wrapped handler",
+			path: "/wrapped",
+			want: "wrapped",
+			setup: func(app *rest.Engine, got *string) {
+				app.Get("/wrapped", rest.WrapHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					*got, _ = r.Context().Value(contextKey{}).(string)
+					w.WriteHeader(http.StatusNoContent)
+				}))).Middleware(func(c *rest.Context, next rest.Handler) error {
+					c.Req.SetContext(context.WithValue(c.Req.Context(), contextKey{}, "wrapped"))
+					return next(c)
+				})
+			},
+		},
+		{
+			name:      "nil context panics",
+			path:      "/nil",
+			wantPanic: true,
+			setup: func(app *rest.Engine, _ *string) {
+				app.Get("/nil", func(c *rest.Context) error {
+					c.Req.SetContext(nil)
+					return c.NoContent()
+				})
+			},
+		},
 	}
-	if response := serve(handler, http.MethodGet, "/wrapped", "", ""); response.Code != http.StatusNoContent {
-		t.Fatalf("status: %d", response.Code)
-	}
 
-	if values["handler"] != "attached" {
-		t.Errorf("handler value: %q", values["handler"])
-	}
-	if values["wrapped"] != "wrapped" {
-		t.Errorf("wrapped handler value: %q", values["wrapped"])
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var got string
+			app := newEngine()
+			test.setup(app, &got)
+
+			if test.wantPanic {
+				requirePanic(t, func() {
+					_ = serve(app, http.MethodGet, test.path, "", "")
+				})
+				return
+			}
+
+			resp := serve(app, http.MethodGet, test.path, "", "")
+			require.Equal(t, http.StatusNoContent, resp.Code)
+			assert.Equal(t, test.want, got)
+		})
 	}
 }
 
-func TestClientIPUsesTrustedProxies(t *testing.T) {
-	for _, test := range []struct {
+func TestRequestAccessors(t *testing.T) {
+	tests := []struct {
 		name    string
-		proxies []string
-		remote  string
-		forward string
+		pattern string
+		method  string
+		target  string
+		body    string
+		prepare func(*http.Request)
+		handle  rest.Handler
 		want    string
 	}{
-		{"untrusted peer", nil, "198.51.100.8:4321", "203.0.113.9", "198.51.100.8"},
-		{"trusted peer", []string{"198.51.100.8/32"}, "198.51.100.8:4321", "203.0.113.9", "203.0.113.9"},
-		{"trusted chain", []string{"198.51.100.8/32", "203.0.113.0/24"}, "198.51.100.8:4321", "192.0.2.7, 203.0.113.9", "192.0.2.7"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			mux := newMux(testOptions{Proxies: test.proxies})
-			mux.Get("/", func(c *rest.Context) error { return c.Text(c.Req.ClientIP()) })
-
-			request := httptest.NewRequest(http.MethodGet, "/", nil)
-			request.RemoteAddr = test.remote
-			if test.forward != "" {
-				request.Header.Set("X-Forwarded-For", test.forward)
-			}
-			response := httptest.NewRecorder()
-			mux.ServeHTTP(response, request)
-
-			if response.Code != http.StatusOK || response.Body.String() != test.want {
-				t.Fatalf("response: %d %q, want %q", response.Code, response.Body.String(), test.want)
-			}
-		})
-	}
-}
-
-type deadlineRecorder struct {
-	*httptest.ResponseRecorder
-	deadlines []time.Time
-}
-
-func (r *deadlineRecorder) SetReadDeadline(deadline time.Time) error {
-	r.deadlines = append(r.deadlines, deadline)
-
-	return nil
-}
-
-func TestBodyTimeoutArmsOnFirstBodyRead(t *testing.T) {
-	quietLogs(t)
-
-	mux := newMux(testOptions{
-		Config: func(c *rest.Config) { c.BodyTimeout = time.Minute },
-		Routes: func(r *rest.Router) {
-			r.Get("/idle", func(c *rest.Context) error { return c.Text("ok") })
-			r.Post("/read", func(c *rest.Context) error {
-				_, err := io.Copy(io.Discard, c.Req.Body())
-				return err
-			})
-			r.Post("/json", func(c *rest.Context) error {
-				var body struct {
-					Name string `json:"name"`
-				}
-				if err := c.Req.BindJSONInto(&body); err != nil {
+		{
+			name:    "method",
+			pattern: "/users/{id}",
+			method:  http.MethodPatch,
+			target:  "/users/7",
+			handle:  func(c *rest.Context) error { return c.Text(c.Req.Method()) },
+			want:    http.MethodPatch,
+		},
+		{
+			name:    "path",
+			pattern: "/users/{id}",
+			method:  http.MethodGet,
+			target:  "/users/7?verbose=1",
+			handle:  func(c *rest.Context) error { return c.Text(c.Req.Path()) },
+			want:    "/users/7",
+		},
+		{
+			name:    "host",
+			pattern: "/users/{id}",
+			method:  http.MethodGet,
+			target:  "/users/7",
+			prepare: func(req *http.Request) { req.Host = "api.example.com:8443" },
+			handle:  func(c *rest.Context) error { return c.Text(c.Req.Host()) },
+			want:    "api.example.com:8443",
+		},
+		{
+			name:    "http scheme",
+			pattern: "/users/{id}",
+			method:  http.MethodGet,
+			target:  "/users/7",
+			handle:  func(c *rest.Context) error { return c.Text(c.Req.Scheme()) },
+			want:    "http",
+		},
+		{
+			name:    "https scheme",
+			pattern: "/users/{id}",
+			method:  http.MethodGet,
+			target:  "/users/7",
+			prepare: func(req *http.Request) { req.TLS = &tls.ConnectionState{} },
+			handle:  func(c *rest.Context) error { return c.Text(c.Req.Scheme()) },
+			want:    "https",
+		},
+		{
+			name:    "path parameter",
+			pattern: "/users/{id}",
+			method:  http.MethodGet,
+			target:  "/users/42",
+			handle:  func(c *rest.Context) error { return c.Text(c.Req.Param("id")) },
+			want:    "42",
+		},
+		{
+			name:    "missing path parameter",
+			pattern: "/users/{id}",
+			method:  http.MethodGet,
+			target:  "/users/42",
+			handle:  func(c *rest.Context) error { return c.Text(c.Req.Param("missing")) },
+			want:    "",
+		},
+		{
+			name:    "first header value",
+			pattern: "/users/{id}",
+			method:  http.MethodGet,
+			target:  "/users/7",
+			prepare: func(req *http.Request) {
+				req.Header.Add("X-Tag", "first")
+				req.Header.Add("X-Tag", "second")
+			},
+			handle: func(c *rest.Context) error { return c.Text(c.Req.Header("X-Tag")) },
+			want:   "first",
+		},
+		{
+			name:    "all header values",
+			pattern: "/users/{id}",
+			method:  http.MethodGet,
+			target:  "/users/7",
+			prepare: func(req *http.Request) {
+				req.Header.Add("X-Tag", "first")
+				req.Header.Add("X-Tag", "second")
+			},
+			handle: func(c *rest.Context) error {
+				return c.Text(strings.Join(c.Req.HeaderValues("X-Tag"), ","))
+			},
+			want: "first,second",
+		},
+		{
+			name:    "missing header",
+			pattern: "/users/{id}",
+			method:  http.MethodGet,
+			target:  "/users/7",
+			handle:  func(c *rest.Context) error { return c.Text(c.Req.Header("X-Missing")) },
+			want:    "",
+		},
+		{
+			name:    "request body",
+			pattern: "/users/{id}",
+			method:  http.MethodPost,
+			target:  "/users/7",
+			body:    `{"name":"luna"}`,
+			handle: func(c *rest.Context) error {
+				body, err := io.ReadAll(c.Req.Body())
+				if err != nil {
 					return err
 				}
-				return c.JSON(body)
-			})
+				return c.Text(string(body))
+			},
+			want: `{"name":"luna"}`,
 		},
-	})
-
-	cases := []struct {
-		name  string
-		route string
-		body  string
-		want  int
-	}{
-		{"body untouched", "/idle", "", 0},
-		{"body read", "/read", "x", 2},
-		{"json bind", "/json", `{"name":"luna"}`, 2},
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			request := httptest.NewRequest(http.MethodPost, tc.route, strings.NewReader(tc.body))
-			request.Header.Set("Content-Type", "application/json")
-			recorder := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
-
-			mux.ServeHTTP(recorder, request)
-
-			if len(recorder.deadlines) != tc.want {
-				t.Fatalf("deadlines = %d, want %d", len(recorder.deadlines), tc.want)
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			engine := newEngine(testOptions{Routes: func(r *rest.Router) {
+				r.Any(test.pattern, test.handle)
+			}})
+			var body io.Reader
+			if test.body != "" {
+				body = strings.NewReader(test.body)
 			}
-			if tc.want > 0 {
-				if recorder.deadlines[0].IsZero() {
-					t.Fatal("the deadline must be set before the body is read")
-				}
-				if !recorder.deadlines[len(recorder.deadlines)-1].IsZero() {
-					t.Fatal("the deadline must be cleared after the request")
-				}
+			req := httptest.NewRequest(test.method, test.target, body)
+			if test.prepare != nil {
+				test.prepare(req)
 			}
+
+			resp := pass(t, engine, req)
+			require.Equal(t, http.StatusOK, resp.Code)
+			assert.Equal(t, test.want, resp.Body.String())
 		})
 	}
 }
 
-func TestDisabledBodyTimeoutArmsNothing(t *testing.T) {
-	quietLogs(t)
-
-	mux := newMux(testOptions{
-		Config: func(c *rest.Config) { c.BodyTimeout = 0 },
-		Routes: func(r *rest.Router) {
-			r.Post("/read", func(c *rest.Context) error {
-				_, err := io.Copy(io.Discard, c.Req.Body())
-				return err
-			})
+func TestRequestQuery(t *testing.T) {
+	tests := []struct {
+		name       string
+		target     string
+		handle     rest.Handler
+		wantStatus int
+		wantBody   string
+	}{
+		{
+			name:   "query values preserve repeated keys",
+			target: "/users?tag=go&tag=rest&page=2",
+			handle: func(c *rest.Context) error {
+				values, err := c.Req.QueryValues()
+				if err != nil {
+					return err
+				}
+				return c.JSON(struct {
+					Tags []string `json:"tags"`
+					Page string   `json:"page"`
+				}{
+					Tags: values["tag"],
+					Page: values.Get("page"),
+				})
+			},
+			wantStatus: http.StatusOK,
+			wantBody:   `{"tags":["go","rest"],"page":"2"}`,
 		},
-	})
+		{
+			name:       "query returns decoded first value",
+			target:     "/users?tag=hello+world&tag=second",
+			handle:     func(c *rest.Context) error { return c.Text(c.Req.Query("tag")) },
+			wantStatus: http.StatusOK,
+			wantBody:   "hello world",
+		},
+		{
+			name:       "query returns empty for missing key",
+			target:     "/users?tag=go",
+			handle:     func(c *rest.Context) error { return c.Text(c.Req.Query("missing")) },
+			wantStatus: http.StatusOK,
+			wantBody:   "",
+		},
+		{
+			name:   "query values reject malformed query",
+			target: "/users?tag=%zz",
+			handle: func(c *rest.Context) error {
+				_, err := c.Req.QueryValues()
+				return err
+			},
+			wantStatus: http.StatusBadRequest,
+			wantBody:   `{"message":"Bad Request"}`,
+		},
+		{
+			name:       "query returns empty for malformed query",
+			target:     "/users?tag=%zz",
+			handle:     func(c *rest.Context) error { return c.Text("[" + c.Req.Query("tag") + "]") },
+			wantStatus: http.StatusOK,
+			wantBody:   "[]",
+		},
+	}
 
-	request := httptest.NewRequest(http.MethodPost, "/read", strings.NewReader("x"))
-	recorder := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			engine := newEngine(testOptions{Routes: func(r *rest.Router) {
+				r.Get("/users", test.handle)
+			}})
 
-	mux.ServeHTTP(recorder, request)
+			resp := serve(engine, http.MethodGet, test.target, "", "")
+			require.Equal(t, test.wantStatus, resp.Code)
+			assert.Equal(t, test.wantBody, resp.Body.String())
+		})
+	}
+}
 
-	if len(recorder.deadlines) != 0 {
-		t.Fatalf("deadlines = %d, want none", len(recorder.deadlines))
+func TestRequestCookie(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+		want  string
+	}{
+		{name: "present cookie", value: "abc", want: "abc"},
+		{name: "missing cookie", value: "", want: "missing"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			engine := newEngine(testOptions{Routes: func(r *rest.Router) {
+				r.Get("/", func(c *rest.Context) error {
+					cookie, err := c.Req.Cookie("session")
+					if err != nil {
+						if errors.Is(err, http.ErrNoCookie) {
+							return c.Text("missing")
+						}
+						return err
+					}
+					return c.Text(cookie.Value)
+				})
+			}})
+
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			if test.value != "" {
+				req.AddCookie(&http.Cookie{Name: "session", Value: test.value})
+			}
+			resp := pass(t, engine, req)
+			require.Equal(t, http.StatusOK, resp.Code)
+			assert.Equal(t, test.want, resp.Body.String())
+		})
+	}
+}
+
+func TestRequestLimitBody(t *testing.T) {
+	tests := []struct {
+		name       string
+		method     string
+		body       string
+		limit      int64
+		wantStatus int
+		wantBody   string
+	}{
+		{
+			name:       "body below limit",
+			method:     http.MethodPost,
+			body:       "abc",
+			limit:      5,
+			wantStatus: http.StatusOK,
+			wantBody:   "ok",
+		},
+		{
+			name:       "body at limit",
+			method:     http.MethodPost,
+			body:       "abc",
+			limit:      3,
+			wantStatus: http.StatusOK,
+			wantBody:   "ok",
+		},
+		{
+			name:       "body over limit",
+			method:     http.MethodPost,
+			body:       "abcd",
+			limit:      3,
+			wantStatus: http.StatusRequestEntityTooLarge,
+		},
+		{
+			name:       "empty body",
+			method:     http.MethodGet,
+			limit:      0,
+			wantStatus: http.StatusOK,
+			wantBody:   "ok",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			engine := newEngine(testOptions{Routes: func(r *rest.Router) {
+				r.Any("/", func(c *rest.Context) error {
+					c.Req.LimitBody(test.limit)
+					_, err := io.ReadAll(c.Req.Body())
+					if err != nil {
+						return err
+					}
+					return c.Text("ok")
+				})
+			}})
+
+			var body io.Reader
+			if test.body != "" {
+				body = strings.NewReader(test.body)
+			}
+			req := httptest.NewRequest(test.method, "/", body)
+			resp := pass(t, engine, req)
+			require.Equal(t, test.wantStatus, resp.Code)
+			if test.wantBody != "" {
+				assert.Equal(t, test.wantBody, resp.Body.String())
+			}
+		})
 	}
 }

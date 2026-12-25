@@ -1,6 +1,7 @@
 package rest
 
 import (
+	"fmt"
 	"net/http"
 	"slices"
 )
@@ -20,53 +21,9 @@ type (
 	Chain []Middleware
 )
 
-// Append appends middleware to the end of the chain.
-func (c *Chain) Append(middleware ...Middleware) {
-	*c = append(*c, middleware...)
-}
-
-// Prepend prepends middleware to the beginning of the chain.
-func (c *Chain) Prepend(middleware ...Middleware) {
-	*c = slices.Concat(middleware, *c)
-}
-
-// Through returns a Handler wrapped with the given middleware.
-// Middleware executes in the order provided.
-//
-//	handler.Through(mw1, mw2)
-func (h Handler) Through(middleware ...Middleware) Handler {
-	h = h.handle
-	for i := len(middleware) - 1; i >= 0; i-- {
-		next, curr := h, middleware[i]
-		h = func(c *Context) error {
-			return c.kernel.boundary(c, "middleware panic", func() error {
-				return unwrapReply(curr(c, next))
-			})
-		}
-	}
-
-	return h
-}
-
-// handle resolves a terminal response and normalizes errors before control
-// returns to the caller.
-func (h Handler) handle(c *Context) error {
-	return c.kernel.boundary(c, "handler panic", func() error {
-		return unwrapReply(h(c))
-	})
-}
-
-// unwrapReply extracts the error from a directly returned reply.
-// Wrapped errors and other handler errors pass through unchanged.
-func unwrapReply(err error) error {
-	if r, ok := err.(*reply); ok {
-		return r.err
-	}
-	return err
-}
-
 // WrapHandler converts an http.Handler into a Handler.
-// It returns ErrResponseCommitted if the response is already committed.
+// It returns ErrResponseCommitted if the response is already committed and
+// writes 200 when the wrapped handler commits nothing.
 //
 //	handler := rest.WrapHandler(http.FileServer(files))
 func WrapHandler(handler http.Handler) Handler {
@@ -83,4 +40,69 @@ func WrapHandler(handler http.Handler) Handler {
 
 		return nil
 	}
+}
+
+// Append appends middleware to the end of the chain.
+//
+//	chain.Append(auth, tracing)
+func (c *Chain) Append(middleware ...Middleware) {
+	*c = append(*c, middleware...)
+}
+
+// Prepend prepends middleware to the beginning of the chain.
+//
+//	chain.Prepend(auth, tracing)
+func (c *Chain) Prepend(middleware ...Middleware) {
+	*c = slices.Concat(middleware, *c)
+}
+
+// Through returns a Handler wrapped with the given middleware.
+// Middleware executes in the order provided.
+//
+//	handler.Through(mw1, mw2)
+func (h Handler) Through(middleware ...Middleware) Handler {
+	return h.compose(middleware)
+}
+
+// compose wraps h with every middleware in execution order.
+func (h Handler) compose(middleware Chain) Handler {
+	h = h.handle
+	for i := len(middleware) - 1; i >= 0; i-- {
+		h = h.layer(middleware[i])
+	}
+
+	return h
+}
+
+// layer wraps next with middleware and unwraps its reply.
+func (h Handler) layer(middleware Middleware) Handler {
+	return func(c *Context) error {
+		return unwrapReply(middleware(c, h))
+	}
+}
+
+// validateChain reports the index of the first nil middleware.
+func validateChain(chain Chain) error {
+	for i, middleware := range chain {
+		if middleware == nil {
+			return fmt.Errorf("middleware %d is nil", i)
+		}
+	}
+
+	return nil
+}
+
+// handle unwraps the reply returned by h.
+func (h Handler) handle(c *Context) error {
+	return unwrapReply(h(c))
+}
+
+// unwrapReply extracts the error from a directly returned reply.
+// Wrapped errors and other handler errors pass through unchanged.
+func unwrapReply(err error) error {
+	if r, ok := err.(*reply); ok {
+		return r.err
+	}
+
+	return err
 }

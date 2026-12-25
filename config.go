@@ -11,57 +11,35 @@ import (
 	"time"
 
 	"github.com/Cappucci-no/luna/log"
-	"github.com/Cappucci-no/luna/rest"
 	"github.com/Cappucci-no/luna/rest/middleware"
 )
 
+// A Config holds the application, server, and log settings.
 type Config struct {
 	App    AppConfig
 	Server ServerConfig
-	REST   rest.Config
 	Log    LogConfig
 }
 
+// An AppConfig identifies the application and its runtime mode.
 type AppConfig struct {
-	Name string
-
-	Env string
-
+	Name  string
+	Env   string
 	Debug bool
-
-	URL string
+	URL   string
 }
 
+// A ServerConfig configures the HTTP listener, connection cap, and shutdown timeout.
 type ServerConfig struct {
-	Host string
-
-	Port int
-
+	Host            string
+	Port            int
 	ShutdownTimeout time.Duration
-
-	MaxConnections int
+	MaxConnections  int
 }
 
-func (c ServerConfig) addr() string {
-	return net.JoinHostPort(c.Host, strconv.Itoa(c.Port))
-}
-
-func (c ServerConfig) validate() error {
-	if c.Port < 0 || c.Port > 65535 {
-		return fmt.Errorf("luna: server port %d is out of range", c.Port)
-	}
-	if c.ShutdownTimeout < 0 {
-		return fmt.Errorf("luna: server shutdown timeout must not be negative")
-	}
-	if c.MaxConnections < 0 {
-		return fmt.Errorf("luna: server max connections must not be negative")
-	}
-	return nil
-}
-
+// A LogConfig controls the application logger's level and output format.
 type LogConfig struct {
-	Level slog.Level
-
+	Level  slog.Level
 	Format string
 }
 
@@ -79,7 +57,6 @@ func DefaultConfig() Config {
 			ShutdownTimeout: 10 * time.Second,
 			MaxConnections:  8192,
 		},
-		REST: rest.DefaultConfig(),
 		Log: LogConfig{
 			Level:  slog.LevelInfo,
 			Format: "text",
@@ -87,12 +64,47 @@ func DefaultConfig() Config {
 	}
 }
 
-func buildLogger(config Config, supplied *slog.Logger) (*slog.Logger, error) {
-	logger := supplied
+func (c ServerConfig) addr() string {
+	return net.JoinHostPort(c.Host, strconv.Itoa(c.Port))
+}
+
+func (c ServerConfig) validate() error {
+	if c.Port < 0 || c.Port > 65535 {
+		return fmt.Errorf("luna: server port %d is out of range", c.Port)
+	}
+	if c.ShutdownTimeout < 0 {
+		return fmt.Errorf("luna: server shutdown timeout must not be negative")
+	}
+	if c.MaxConnections < 0 {
+		return fmt.Errorf("luna: server max connections must not be negative")
+	}
+
+	return nil
+}
+
+func (c LogConfig) logger(out io.Writer) (*slog.Logger, error) {
+	opts := &slog.HandlerOptions{Level: c.Level}
+	var handler slog.Handler
+
+	switch c.Format {
+	case "", "text":
+		handler = slog.NewTextHandler(out, opts)
+	case "json":
+		handler = slog.NewJSONHandler(out, opts)
+	case "pretty":
+		handler = log.Pretty(out, opts)
+	default:
+		return nil, fmt.Errorf("luna: unsupported log format %q", c.Format)
+	}
+
+	return slog.New(handler), nil
+}
+
+func buildLogger(cfg Config, logger *slog.Logger) (*slog.Logger, error) {
 	var err error
 
 	if logger == nil {
-		logger, err = config.Log.logger(os.Stderr)
+		logger, err = cfg.Log.logger(os.Stderr)
 		if err != nil {
 			logger = slog.Default()
 		}
@@ -101,8 +113,8 @@ func buildLogger(config Config, supplied *slog.Logger) (*slog.Logger, error) {
 	logger = slog.New(log.Handler(logger.Handler(), requestAttrs))
 
 	return logger.With(
-		"app", config.App.Name,
-		"env", config.App.Env,
+		"app", cfg.App.Name,
+		"env", cfg.App.Env,
 	), err
 }
 
@@ -114,22 +126,4 @@ func requestAttrs(ctx context.Context) []slog.Attr {
 	}
 
 	return nil
-}
-
-func (c LogConfig) logger(out io.Writer) (*slog.Logger, error) {
-	options := &slog.HandlerOptions{Level: c.Level}
-	var handler slog.Handler
-
-	switch c.Format {
-	case "", "text":
-		handler = slog.NewTextHandler(out, options)
-	case "json":
-		handler = slog.NewJSONHandler(out, options)
-	case "pretty":
-		handler = log.Pretty(out, options)
-	default:
-		return nil, fmt.Errorf("luna: unsupported log format %q", c.Format)
-	}
-
-	return slog.New(handler), nil
 }

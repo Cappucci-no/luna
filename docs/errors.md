@@ -1,45 +1,52 @@
 # Luna 错误处理
 
-Handler 和中间件返回原始 error。应用在 luna.Options.Errors 中配置规则；直接使用 rest.Kernel 时，对 kernel.Errors 字段应用同一个配置函数。以下函数可传给两个入口。
+Handler 返回普通 error。错误策略是可选中间件，不绑定引擎入口，也不参与核心调度。`middleware.Errors` 在构造时收集策略并返回普通 `rest.Middleware`：
 
 ```go
-func register(e *rest.Errors) {
-    e.Map(user.ErrNotFound, http.StatusNotFound)
-    e.Map(user.ErrDuplicate, http.StatusConflict)
+app := rest.New(rest.Options{Middleware: []rest.Middleware{
+    middleware.Errors(func(e *rest.Errors) {
+        e.Map(user.ErrNotFound, http.StatusNotFound)
+        e.Map(user.ErrDuplicate, http.StatusConflict)
+        e.Handler(func(c *rest.Context, err error) error {
+            if errors.Is(err, user.ErrDuplicate) {
+                return c.Status(http.StatusConflict).JSON(map[string]string{
+                    "message": "邮箱已注册",
+                })
+            }
 
-    e.RenderFor(user.ErrDuplicate, func(c *rest.Context, err error) error {
-        return c.JSON(map[string]string{"message": "邮箱已注册"})
-    })
-
-    e.Render = func(c *rest.Context, err error) error {
-        if c.StatusCode() == http.StatusUnprocessableEntity {
             return rest.DefaultErrorHandler(c, err)
-        }
-
-        return c.JSON(map[string]any{
-            "code": c.StatusCode(),
-            "message": http.StatusText(c.StatusCode()),
-            "request_id": middleware.RequestIDFrom(c.Req.Context()),
         })
-    }
-}
+    }),
+}})
 ```
+
+`Map` 只声明错误到标准 4xx、5xx 状态的映射，`errors.Is` 匹配，注册顺序中第一个命中生效。`Handler` 为整个策略设置渲染器，接收错误链中的原始 error。渲染前策略已经设置好状态：`c.JSON(v)` 不写 `c.Status` 时保留该状态，显式状态可以覆盖。渲染器返回 nil 表示接受当前声明；没有声明响应时，提交已解析的状态和空正文。`Map` 的 nil 目标或非法状态、`Handler(nil)` 都在构造策略时 panic。
+
+未写自定义渲染器，或渲染器调用 `DefaultErrorHandler` 时，使用内置安全 JSON。`http.StatusText` 决定消息，不输出 `err.Error()`。状态解析顺序为：`validation.Errors` 422，`context.DeadlineExceeded` 503，错误链中首个 `StatusCode() int` 给出的合法状态，请求超限 413 或读取超时 408，其他错误 500。验证失败额外携带字段错误。
+
+渲染器返回 error 时，外层中间件可以继续观察或处理它；错误到达内核时使用固定 500 JSON。内核不恢复 panic。需要把 panic 转为响应时显式安装 `middleware.Recovery`，并放在 `middleware.Errors` 外层，覆盖业务 Handler 和自定义渲染器：
+
+```go
+app := rest.New(rest.Options{Middleware: []rest.Middleware{
+    middleware.RequestID(),
+    middleware.Logger(middleware.LoggerConfig{}),
+    middleware.Recovery(middleware.RecoveryConfig{}),
+    middleware.Errors(func(e *rest.Errors) {
+        e.Map(user.ErrNotFound, http.StatusNotFound)
+    }),
+}})
+```
+
+`Recovery` 在响应未提交时与业务错误策略分开处理 panic：记录 `request panic`、panic 值和堆栈，然后写入固定 500 JSON 并返回 nil。响应已经提交时重新抛出 `http.ErrAbortHandler` 中止连接；该值原样传递且不记录。未安装 Recovery 时，panic 交给宿主服务器；进程内直接调用会向上 panic。
+
+REST 核心不写日志，也不提供 `Errors.Report` 或 `Errors.Ignore` 钩子。要记录业务错误，在 `middleware.Errors` 内层安装自己的包装中间件，或在自定义渲染器中写日志。访问日志使用 `middleware.Logger`；它报告自己所在位置的最终逻辑状态，因此放在 Recovery 与 Errors 外层才能记录转换后的 500 或映射状态。响应写入失败时，未提交的响应回到固定安全响应；已经提交则通过 `http.ErrAbortHandler` 中止连接。
 
 ## 显式 HTTP 错误
 
-在 HTTP 边界可直接返回带状态的错误。业务层仍可返回普通 error，交给应用通过 Map 映射。
+在 HTTP 边界可直接返回带状态的错误。业务层仍可返回普通 error，交给策略映射。
 
 ```go
 return rest.Error{Status: http.StatusForbidden, Err: err}
 ```
 
-框架自身返回 rest.Error 值。用 errors.AsType[rest.Error](err) 提取它，或用 errors.Is 检查底层原因。自定义错误可实现 StatusCode() int。状态解析也识别第三方错误的这个方法，包括经过包装的上游错误。若上游状态不应直接传给客户端，请显式映射为应用错误。仅接受标准 4xx 和 5xx，非法状态回退到 500。
-
-## 规则与迁移
-
-- Map 与 RenderFor 分别按注册顺序取第一个 errors.Is 匹配项。上例重复邮箱返回 409 和自定义消息，用户不存在返回 404 和统一格式。
-- 以前 Map 命中后直接返回标准 JSON。现在它只选择状态，未匹配 RenderFor 时会进入全局 Render。Render 为 nil 时使用内置 JSON 响应。
-- 将旧的 `e.Default(fn)` 改为 `e.Render = fn`，将 `e.Render(target, fn)` 改为 `e.RenderFor(target, fn)`。
-- 渲染器获得原始错误和预设状态。需要覆盖时显式调用 c.Status。直接 Write 也使用预设状态。返回 nil 却未声明任何响应会触发安全的 500 兜底。
-- 未配置映射时，执行期限超时为 503，验证错误为 422，随后按错误链中首个 StatusCode() 分类，请求超限为 413，网络读超时为 408，其他错误为 500。默认 JSON 不公开内部错误详情。
-- Ignore 和 Report 控制错误报告。正常 4xx 不触发服务端错误报告。渲染或写入失败会单独报告，已提交的响应不会被重写。
+框架自身返回 `rest.Error` 值。用 `errors.AsType[rest.Error](err)` 提取，或用 `errors.Is` 检查底层原因。自定义错误可实现 `StatusCode() int`；状态解析也识别经过包装的上游错误。若上游状态不应直接传给客户端，显式映射为应用错误。非法状态回退到 500。

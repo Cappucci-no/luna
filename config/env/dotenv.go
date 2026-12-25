@@ -24,6 +24,7 @@ func Load(path string) error {
 			return fmt.Errorf("env: set %s: %w", key, err)
 		}
 	}
+
 	return nil
 }
 
@@ -44,6 +45,7 @@ func ReadFile(path string) (map[string]string, error) {
 	if err := p.parse(); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+
 	return p.vars, nil
 }
 
@@ -160,7 +162,7 @@ func (p *dotenvParser) value() (string, error) {
 
 	quote := p.source[p.pos]
 	p.pos++
-	var value strings.Builder
+	var out strings.Builder
 	for p.pos < len(p.source) {
 		c := p.source[p.pos]
 		p.pos++
@@ -172,10 +174,10 @@ func (p *dotenvParser) value() (string, error) {
 				return "", fmt.Errorf("unexpected character %q after quoted value", p.source[p.pos])
 			}
 			if quote == '"' {
-				return strings.ReplaceAll(p.expand(value.String()), "\x00", "$"), nil
+				return strings.ReplaceAll(p.expand(out.String()), "\x00", "$"), nil
 			}
 
-			return value.String(), nil
+			return out.String(), nil
 		}
 		if quote == '"' && c == '\\' {
 			if p.pos >= len(p.source) {
@@ -185,27 +187,27 @@ func (p *dotenvParser) value() (string, error) {
 			p.pos++
 			switch escaped {
 			case 'n':
-				value.WriteByte('\n')
+				out.WriteByte('\n')
 			case 'r':
-				value.WriteByte('\r')
+				out.WriteByte('\r')
 			case 't':
-				value.WriteByte('\t')
+				out.WriteByte('\t')
 			case '\\', '"', '\'':
-				value.WriteByte(escaped)
+				out.WriteByte(escaped)
 			case '$':
-				value.WriteByte(0)
+				out.WriteByte(0)
 			case '\n':
 				p.line++
 			default:
-				value.WriteByte('\\')
-				value.WriteByte(escaped)
+				out.WriteByte('\\')
+				out.WriteByte(escaped)
 			}
 			continue
 		}
 		if c == '\n' {
 			p.line++
 		}
-		value.WriteByte(c)
+		out.WriteByte(c)
 	}
 
 	return "", fmt.Errorf("unterminated quoted value")
@@ -278,6 +280,7 @@ func (p *dotenvParser) expandBrace(body string) string {
 	if hasFallback && (!set || nonempty && value == "") {
 		return p.expand(fallback)
 	}
+
 	return value
 }
 

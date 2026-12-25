@@ -4,27 +4,13 @@ import (
 	"bytes"
 	"context"
 	"log/slog"
-	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/Cappucci-no/luna/log"
 )
-
-func textHandler(out *bytes.Buffer) slog.Handler {
-	return log.Handler(slog.NewTextHandler(out, &slog.HandlerOptions{
-		ReplaceAttr: func(_ []string, attr slog.Attr) slog.Attr {
-			if attr.Key == slog.TimeKey {
-				return slog.Attr{}
-			}
-
-			return attr
-		},
-	}))
-}
-
-func textLogger(out *bytes.Buffer) *slog.Logger {
-	return slog.New(textHandler(out))
-}
 
 func TestValuesReachEveryLineLoggedWithTheContext(t *testing.T) {
 	var out bytes.Buffer
@@ -42,56 +28,137 @@ func TestValuesReachEveryLineLoggedWithTheContext(t *testing.T) {
 level=INFO msg=Charged. tenant=globex billing.cents=500
 level=INFO msg="No context."
 `
-	if out.String() != want {
-		t.Errorf("logged\n%s\nwant\n%s", out.String(), want)
+	assert.Equal(t, want, out.String())
+}
+
+func TestValue(t *testing.T) {
+	ctx := log.With(context.Background(), "tenant", "acme")
+	ctx = log.WithHidden(ctx, "attempt", 2)
+	tests := []struct {
+		name string
+		key  string
+		want slog.Value
+		ok   bool
+	}{
+		{
+			name: "returns logged attribute",
+			key:  "tenant",
+			want: slog.StringValue("acme"),
+			ok:   true,
+		},
+		{
+			name: "ignores hidden attribute",
+			key:  "attempt",
+			want: slog.Value{},
+			ok:   false,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, ok := log.Value(ctx, test.key)
+
+			assert.Equal(t, test.ok, ok)
+			assert.Equal(t, test.want, got)
+		})
 	}
 }
 
-func TestValuesReadBack(t *testing.T) {
-	ctx := log.With(context.Background(), "tenant", "acme")
+func TestHidden(t *testing.T) {
+	ctx := log.WithHidden(context.Background(), "attempt", 2)
+	removed := log.WithoutHidden(ctx, "attempt")
+	tests := []struct {
+		name   string
+		ctx    context.Context
+		lookup func(context.Context) (any, bool)
+		want   any
+		ok     bool
+	}{
+		{
+			name: "converts through JSON",
+			ctx:  ctx,
+			lookup: func(ctx context.Context) (any, bool) {
+				return log.Hidden[int64](ctx, "attempt")
+			},
+			want: int64(2),
+			ok:   true,
+		},
+		{
+			name: "rejects incompatible target type",
+			ctx:  ctx,
+			lookup: func(ctx context.Context) (any, bool) {
+				return log.Hidden[string](ctx, "attempt")
+			},
+			want: "",
+			ok:   false,
+		},
+		{
+			name: "missing after removal",
+			ctx:  removed,
+			lookup: func(ctx context.Context) (any, bool) {
+				return log.Hidden[int64](ctx, "attempt")
+			},
+			want: int64(0),
+			ok:   false,
+		},
+	}
 
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, ok := test.lookup(test.ctx)
+
+			assert.Equal(t, test.ok, ok)
+			assert.Equal(t, test.want, got)
+		})
+	}
+}
+
+func TestAttrs(t *testing.T) {
+	ctx := log.With(context.Background(), "tenant", "acme")
 	ctx = log.WithHidden(ctx, "attempt", 2)
 
-	if tenant, ok := log.Value(ctx, "tenant"); !ok || tenant.String() != "acme" {
-		t.Errorf("Value returned %v, %t", tenant, ok)
-	}
-	if _, ok := log.Value(ctx, "attempt"); ok {
-		t.Error("Value returned a hidden value")
-	}
-	if attempt, ok := log.Hidden[int64](ctx, "attempt"); !ok || attempt != 2 {
-		t.Errorf("Hidden returned %d, %t", attempt, ok)
-	}
-	if _, ok := log.Hidden[string](ctx, "attempt"); ok {
-		t.Error("Hidden returned a value of another type")
-	}
-	if _, ok := log.Hidden[int64](log.WithoutHidden(ctx, "attempt"), "attempt"); ok {
-		t.Error("WithoutHidden kept the value")
-	}
-	if attrs := log.Attrs(ctx); len(attrs) != 1 || !strings.HasPrefix(attrs[0].String(), "tenant=acme") {
-		t.Errorf("Attrs returned %v", attrs)
-	}
+	attrs := log.Attrs(ctx)
+	require.Len(t, attrs, 1)
+	assert.Equal(t, "tenant", attrs[0].Key)
+	assert.Equal(t, "acme", attrs[0].Value.String())
 }
 
-func TestLoggerAttributesStayAboveGroups(t *testing.T) {
-	var out bytes.Buffer
-	logger := textLogger(&out).With("service", "billing").WithGroup("billing")
-
-	logger.InfoContext(log.With(context.Background(), "tenant", "acme"), "Charged.", "cents", 500)
-
-	want := "level=INFO msg=Charged. service=billing tenant=acme billing.cents=500\n"
-	if out.String() != want {
-		t.Errorf("logged %q, want %q", out.String(), want)
+func TestLoggerGroups(t *testing.T) {
+	ctx := log.With(context.Background(), "tenant", "acme")
+	tests := []struct {
+		name    string
+		logger  func(*slog.Logger) *slog.Logger
+		message string
+		attrs   []any
+		want    string
+	}{
+		{
+			name: "logger attributes stay above groups",
+			logger: func(logger *slog.Logger) *slog.Logger {
+				return logger.With("service", "billing").WithGroup("billing")
+			},
+			message: "Charged.",
+			attrs:   []any{"cents", 500},
+			want:    "level=INFO msg=Charged. service=billing tenant=acme billing.cents=500\n",
+		},
+		{
+			name: "empty group is ignored",
+			logger: func(logger *slog.Logger) *slog.Logger {
+				return logger.WithGroup("")
+			},
+			message: "Order placed.",
+			want:    "level=INFO msg=\"Order placed.\" tenant=acme\n",
+		},
 	}
-}
 
-func TestWithGroupAndEmptyGroup(t *testing.T) {
-	var out bytes.Buffer
-	logger := textLogger(&out).WithGroup("")
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var out bytes.Buffer
+			logger := test.logger(textLogger(&out))
+			logger.InfoContext(ctx, test.message, test.attrs...)
 
-	logger.InfoContext(log.With(context.Background(), "tenant", "acme"), "Order placed.")
-
-	if want := "level=INFO msg=\"Order placed.\" tenant=acme\n"; out.String() != want {
-		t.Errorf("logged %q, want %q", out.String(), want)
+			assert.Equal(t, test.want, out.String())
+		})
 	}
 }
 
@@ -103,10 +170,24 @@ func TestWithReplacesInPlace(t *testing.T) {
 	for _, attr := range log.Attrs(ctx) {
 		keys = append(keys, attr.Key)
 	}
-	if got := strings.Join(keys, ","); got != "a,b" {
-		t.Errorf("keys are %s, want a,b", got)
-	}
-	if value, ok := log.Value(ctx, "a"); !ok || value.Int64() != 3 {
-		t.Errorf("Value returned %v, %t", value, ok)
-	}
+	assert.Equal(t, []string{"a", "b"}, keys)
+	value, ok := log.Value(ctx, "a")
+	require.True(t, ok)
+	assert.Equal(t, int64(3), value.Int64())
+}
+
+func textHandler(out *bytes.Buffer) slog.Handler {
+	return log.Handler(slog.NewTextHandler(out, &slog.HandlerOptions{
+		ReplaceAttr: func(_ []string, attr slog.Attr) slog.Attr {
+			if attr.Key == slog.TimeKey {
+				return slog.Attr{}
+			}
+
+			return attr
+		},
+	}))
+}
+
+func textLogger(out *bytes.Buffer) *slog.Logger {
+	return slog.New(textHandler(out))
 }

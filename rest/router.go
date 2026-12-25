@@ -5,7 +5,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"time"
 )
 
 type (
@@ -24,8 +23,6 @@ type (
 		namePrefix string
 		handler    Handler
 		chain      Chain
-		limits     Limits
-		timeout    *time.Duration
 		table      *table
 	}
 
@@ -40,8 +37,6 @@ type (
 		host       string
 		namePrefix string
 		chain      Chain
-		limits     Limits
-		timeout    *time.Duration
 	}
 )
 
@@ -91,26 +86,6 @@ func (r *Router) Name(name string) *Router {
 func (r *Router) Middleware(middleware ...Middleware) *Router {
 	rr := *r
 	rr.scope.chain = slices.Concat(r.scope.chain, middleware)
-
-	return &rr
-}
-
-// Timeout returns a Router with the given timeout.
-//
-//	r.Timeout(5 * time.Second).Get("/health", ...)
-func (r *Router) Timeout(timeout time.Duration) *Router {
-	rr := *r
-	rr.scope.timeout = &timeout
-
-	return &rr
-}
-
-// Limits returns a Router with the given limits.
-//
-//	r.Limits(rest.Limits{Body: 1 << 20}).Post("/upload", ...)
-func (r *Router) Limits(limits Limits) *Router {
-	rr := *r
-	rr.scope.limits = limits
 
 	return &rr
 }
@@ -215,8 +190,6 @@ func (r *Router) Method(method, path string, handler Handler) *Route {
 		namePrefix: r.scope.namePrefix,
 		handler:    handler,
 		chain:      slices.Clip(r.scope.chain),
-		limits:     r.scope.limits,
-		timeout:    r.scope.timeout,
 		table:      r.table,
 	}
 
@@ -281,28 +254,6 @@ func (r *Route) Name(name string) *Route {
 func (r *Route) Middleware(middleware ...Middleware) *Route {
 	r.mutate(func() {
 		r.chain.Append(middleware...)
-	})
-
-	return r
-}
-
-// Timeout sets the timeout of the Route.
-//
-//	r.Get("/users", ...).Timeout(5 * time.Second)
-func (r *Route) Timeout(timeout time.Duration) *Route {
-	r.mutate(func() {
-		r.timeout = &timeout
-	})
-
-	return r
-}
-
-// Limits sets the limits of the Route.
-//
-//	r.Post("/users", ...).Limits(rest.Limits{Body: 1 << 20})
-func (r *Route) Limits(limits Limits) *Route {
-	r.mutate(func() {
-		r.limits = limits
 	})
 
 	return r

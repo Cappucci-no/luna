@@ -9,8 +9,17 @@ import (
 // A Source provides log attributes from a context.
 type Source func(context.Context) []slog.Attr
 
-// Handler returns a handler that includes context attributes.
-// Additional sources are appended to an existing handler.
+type handler struct {
+	slog.Handler
+
+	ungrouped slog.Handler
+	grouped   []func(slog.Handler) slog.Handler
+	sources   []Source
+}
+
+// Handler returns a handler that adds attributes from the given sources.
+// Wrapping the returned handler appends sources; earlier sources take precedence
+// over later sources and context attributes.
 //
 //	logger := slog.New(log.Handler(inner))
 func Handler(inner slog.Handler, sources ...Source) slog.Handler {
@@ -26,32 +35,25 @@ func Handler(inner slog.Handler, sources ...Source) slog.Handler {
 	}
 }
 
-type handler struct {
-	slog.Handler
-
-	ungrouped slog.Handler
-	grouped   []func(slog.Handler) slog.Handler
-	sources   []Source
-}
-
-func (h handler) Handle(ctx context.Context, record slog.Record) error {
+// Handle logs r with the collected context attributes.
+func (h handler) Handle(ctx context.Context, r slog.Record) error {
 	attrs := h.collect(ctx)
 	if len(attrs) == 0 {
-		return h.Handler.Handle(ctx, record)
+		return h.Handler.Handle(ctx, r)
 	}
 
 	if len(h.grouped) == 0 {
 		attrs = slices.DeleteFunc(attrs, func(attr slog.Attr) bool {
-			return recordHasAttr(record, attr.Key)
+			return recordHasAttr(r, attr.Key)
 		})
 		if len(attrs) == 0 {
-			return h.Handler.Handle(ctx, record)
+			return h.Handler.Handle(ctx, r)
 		}
 
-		record = record.Clone()
-		record.AddAttrs(attrs...)
+		r = r.Clone()
+		r.AddAttrs(attrs...)
 
-		return h.Handler.Handle(ctx, record)
+		return h.Handler.Handle(ctx, r)
 	}
 
 	// WithAttrs owns its slice. Keep the context immutable across log calls.
@@ -60,9 +62,10 @@ func (h handler) Handle(ctx context.Context, record slog.Record) error {
 		inner = apply(inner)
 	}
 
-	return inner.Handle(ctx, record)
+	return inner.Handle(ctx, r)
 }
 
+// WithAttrs returns a handler with attrs bound to subsequent records.
 func (h handler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	if len(h.grouped) == 0 {
 		h.Handler = h.Handler.WithAttrs(attrs)
@@ -76,6 +79,7 @@ func (h handler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	})
 }
 
+// WithGroup returns a handler with name added to its group path.
 func (h handler) WithGroup(name string) slog.Handler {
 	if name == "" {
 		return h
@@ -84,6 +88,8 @@ func (h handler) WithGroup(name string) slog.Handler {
 	return h.with(func(inner slog.Handler) slog.Handler { return inner.WithGroup(name) })
 }
 
+// collect gathers source attributes followed by context attributes,
+// keeping the first value for each key.
 func (h handler) collect(ctx context.Context) []slog.Attr {
 	var attrs []slog.Attr
 
@@ -96,6 +102,7 @@ func (h handler) collect(ctx context.Context) []slog.Attr {
 	return appendUnique(attrs, stored(ctx).logged)
 }
 
+// with applies fn to the wrapped handler and appends it to the replay chain.
 func (h handler) with(apply func(slog.Handler) slog.Handler) handler {
 	h.Handler = apply(h.Handler)
 	h.grouped = append(slices.Clip(h.grouped), apply)
@@ -105,8 +112,8 @@ func (h handler) with(apply func(slog.Handler) slog.Handler) handler {
 
 func appendUnique(dst, src []slog.Attr) []slog.Attr {
 	for _, attr := range src {
-		if !slices.ContainsFunc(dst, func(a slog.Attr) bool {
-			return a.Key == attr.Key
+		if !slices.ContainsFunc(dst, func(existing slog.Attr) bool {
+			return existing.Key == attr.Key
 		}) {
 			dst = append(dst, attr)
 		}
@@ -115,9 +122,9 @@ func appendUnique(dst, src []slog.Attr) []slog.Attr {
 	return dst
 }
 
-func recordHasAttr(record slog.Record, key string) bool {
+func recordHasAttr(r slog.Record, key string) bool {
 	found := false
-	record.Attrs(func(attr slog.Attr) bool {
+	r.Attrs(func(attr slog.Attr) bool {
 		found = attr.Key == key
 		return !found
 	})

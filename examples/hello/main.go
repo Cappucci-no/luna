@@ -5,6 +5,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"time"
 
 	"github.com/Cappucci-no/luna"
 	"github.com/Cappucci-no/luna/config/env"
@@ -24,18 +25,25 @@ func main() {
 func options() luna.Options {
 	return luna.Options{
 		Configure: configure,
-		Errors: func(e *rest.Errors) {
-			e.Map(user.ErrNotFound, http.StatusNotFound)
-			e.Map(user.ErrDuplicate, http.StatusConflict)
-		},
-		Middleware: func(chain *rest.Chain) {
-			chain.Append(
-				middleware.RequestID(),
-				middleware.AccessLog(nil),
-			)
-		},
-		Routes: func(r *rest.Router) {
-			routes.Register(r, new(user.Store))
-		},
+		Rest:      restEngine(),
 	}
+}
+
+func restEngine() *rest.Engine {
+	engine := rest.New(rest.Options{
+		Middleware: []rest.Middleware{
+			middleware.RequestID(),
+			middleware.Logger(middleware.LoggerConfig{}),
+			middleware.Recovery(middleware.RecoveryConfig{}),
+			middleware.Errors(func(e *rest.Errors) {
+				e.Map(user.ErrNotFound, http.StatusNotFound)
+				e.Map(user.ErrDuplicate, http.StatusConflict)
+			}),
+			middleware.Timeout(env.Duration("REST_TIMEOUT", 5*time.Second)),
+			middleware.BodyLimit(env.Int64("REST_MAX_BODY_BYTES", 10<<20)),
+		},
+	})
+	routes.Register(engine.Router, new(user.Store))
+
+	return engine
 }

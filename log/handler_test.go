@@ -9,175 +9,11 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/Cappucci-no/luna/log"
 )
-
-func attrSource(key string, value any) log.Source {
-	return func(context.Context) []slog.Attr {
-		return []slog.Attr{slog.Any(key, value)}
-	}
-}
-
-func TestHandlerWithoutSourcesKeepsRecordUntouched(t *testing.T) {
-	var out bytes.Buffer
-	logger := slog.New(textHandler(&out))
-
-	logger.InfoContext(context.Background(), "Order placed.", "order", 42)
-
-	if want := "level=INFO msg=\"Order placed.\" order=42\n"; out.String() != want {
-		t.Errorf("logged %q, want %q", out.String(), want)
-	}
-}
-
-func TestHandlerAddsSourceAttributes(t *testing.T) {
-	var out bytes.Buffer
-	logger := slog.New(log.Handler(textHandler(&out), attrSource("request_id", "req-123")))
-
-	logger.InfoContext(context.Background(), "Order placed.", "order", 42)
-
-	if want := "level=INFO msg=\"Order placed.\" order=42 request_id=req-123\n"; out.String() != want {
-		t.Errorf("logged %q, want %q", out.String(), want)
-	}
-}
-
-func TestHandlerMergesSourcesInOrderAcrossWrapping(t *testing.T) {
-	var out bytes.Buffer
-	base := textHandler(&out)
-	logger := slog.New(log.Handler(log.Handler(base, attrSource("tenant", "first"), attrSource("plan", 1)),
-		attrSource("tenant", "second"), attrSource("role", "admin"), attrSource("plan", 2)))
-
-	logger.Info("Order placed.", "order", 42)
-
-	want := "level=INFO msg=\"Order placed.\" order=42 tenant=first plan=1 role=admin\n"
-	if out.String() != want {
-		t.Errorf("logged %q, want %q", out.String(), want)
-	}
-}
-
-func TestHandlerSourcePrecedenceOverLogWith(t *testing.T) {
-	var out bytes.Buffer
-	logger := slog.New(log.Handler(textHandler(&out),
-		attrSource("request_id", "req-123"), attrSource("tenant", "src")))
-	ctx := log.With(context.Background(), "tenant", "ctx", "request_id", "forged", "user", 42)
-
-	logger.InfoContext(ctx, "Order placed.")
-
-	want := "level=INFO msg=\"Order placed.\" request_id=req-123 tenant=src user=42\n"
-	if out.String() != want {
-		t.Errorf("logged %q, want %q", out.String(), want)
-	}
-}
-
-func TestHandlerRecordAttributesWinAtSameScope(t *testing.T) {
-	var out bytes.Buffer
-	logger := slog.New(log.Handler(textHandler(&out),
-		attrSource("request_id", "req-123"), attrSource("tenant", "src")))
-
-	logger.InfoContext(context.Background(), "Order placed.",
-		"request_id", "local", "tenant", "local", "extra", 1)
-
-	want := "level=INFO msg=\"Order placed.\" request_id=local tenant=local extra=1\n"
-	if out.String() != want {
-		t.Errorf("logged %q, want %q", out.String(), want)
-	}
-}
-
-func TestHandlerKeepsSourceAboveGroup(t *testing.T) {
-	var out bytes.Buffer
-	logger := slog.New(log.Handler(textHandler(&out),
-		attrSource("request_id", "req-123"), attrSource("tenant", "src"))).
-		With("service", "billing").WithGroup("billing")
-	ctx := log.With(context.Background(), "user", 42)
-
-	logger.InfoContext(ctx, "Charged.", "request_id", "upstream-id", "cents", 500)
-
-	want := "level=INFO msg=Charged. service=billing request_id=req-123 tenant=src user=42 billing.request_id=upstream-id billing.cents=500\n"
-	if out.String() != want {
-		t.Errorf("logged %q, want %q", out.String(), want)
-	}
-}
-
-func TestHandlerSourceDoesNotMutateContextOrSourceAttrs(t *testing.T) {
-	var out bytes.Buffer
-	sourceAttrs := []slog.Attr{slog.String("tenant", "acme")}
-	logger := slog.New(log.Handler(textHandler(&out), func(context.Context) []slog.Attr {
-		return sourceAttrs
-	}))
-	ctx := log.With(context.Background(), "tenant", "globex", "plan", 2)
-
-	logger.InfoContext(ctx, "one")
-	logger.InfoContext(ctx, "two")
-
-	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
-		if !strings.HasSuffix(line, "tenant=acme plan=2") {
-			t.Errorf("logged %q", line)
-		}
-	}
-	if len(sourceAttrs) != 1 || sourceAttrs[0].Value.String() != "acme" {
-		t.Errorf("source attributes mutated: %v", sourceAttrs)
-	}
-	attrs := log.Attrs(ctx)
-	if len(attrs) != 2 || attrs[0].Value.String() != "globex" || attrs[1].Value.Int64() != 2 {
-		t.Errorf("context attributes mutated: %v", attrs)
-	}
-}
-
-func TestHandlerDeduplicatesRepeatedSource(t *testing.T) {
-	var out bytes.Buffer
-	source := attrSource("tenant", "acme")
-
-	logger := slog.New(log.Handler(log.Handler(textHandler(&out), source), source))
-	logger.Info("Order placed.")
-
-	if got := strings.Count(out.String(), "tenant=acme"); got != 1 {
-		t.Errorf("tenant appears %d times in %q, want 1", got, out.String())
-	}
-}
-
-// Deduplication matches top-level record attributes by key. Attributes
-// pre-bound with Logger.With live in the wrapped handler and anonymous groups
-// hide their inner keys, so neither conflicts with a source attribute.
-func TestHandlerScopeContract(t *testing.T) {
-	t.Run("pre-bound logger attribute", func(t *testing.T) {
-		var out bytes.Buffer
-		logger := slog.New(log.Handler(textHandler(&out), attrSource("request_id", "from-source"))).
-			With("request_id", "prebound")
-
-		logger.Info("hello")
-
-		logged := out.String()
-		if got := strings.Count(logged, "request_id="); got != 2 ||
-			!strings.Contains(logged, "request_id=prebound") ||
-			!strings.Contains(logged, "request_id=from-source") {
-			t.Errorf("logged %q, want both the pre-bound and source attributes", logged)
-		}
-	})
-
-	t.Run("anonymous group", func(t *testing.T) {
-		var out bytes.Buffer
-		logger := slog.New(log.Handler(textHandler(&out), attrSource("request_id", "from-source")))
-
-		logger.Info("hello", slog.Group("", slog.String("request_id", "anonymous")))
-
-		logged := out.String()
-		if got := strings.Count(logged, "request_id="); got != 2 ||
-			!strings.Contains(logged, "request_id=anonymous") ||
-			!strings.Contains(logged, "request_id=from-source") {
-			t.Errorf("logged %q, want both the anonymous group and source attributes", logged)
-		}
-	})
-}
-
-func TestHandlerNilSourceIsIgnored(t *testing.T) {
-	var out bytes.Buffer
-	logger := slog.New(log.Handler(textHandler(&out), nil, attrSource("tenant", "acme")))
-
-	logger.Info("Order placed.")
-
-	if want := "level=INFO msg=\"Order placed.\" tenant=acme\n"; out.String() != want {
-		t.Errorf("logged %q, want %q", out.String(), want)
-	}
-}
 
 type key struct{}
 
@@ -198,6 +34,172 @@ func (b *lockedBuffer) String() string {
 	defer b.mu.Unlock()
 
 	return b.out.String()
+}
+
+func TestHandler(t *testing.T) {
+	tests := []struct {
+		name    string
+		handler func(slog.Handler) slog.Handler
+		log     func(*slog.Logger)
+		want    string
+	}{
+		{
+			name: "without sources keeps record untouched",
+			handler: func(inner slog.Handler) slog.Handler {
+				return log.Handler(inner)
+			},
+			log: func(logger *slog.Logger) {
+				logger.InfoContext(context.Background(), "Order placed.", "order", 42)
+			},
+			want: "level=INFO msg=\"Order placed.\" order=42\n",
+		},
+		{
+			name: "adds source attributes",
+			handler: func(inner slog.Handler) slog.Handler {
+				return log.Handler(inner, attrSource("request_id", "req-123"))
+			},
+			log: func(logger *slog.Logger) {
+				logger.InfoContext(context.Background(), "Order placed.", "order", 42)
+			},
+			want: "level=INFO msg=\"Order placed.\" order=42 request_id=req-123\n",
+		},
+		{
+			name: "merges sources in order across wrapping",
+			handler: func(inner slog.Handler) slog.Handler {
+				return log.Handler(
+					log.Handler(inner, attrSource("tenant", "first"), attrSource("plan", 1)),
+					attrSource("tenant", "second"), attrSource("role", "admin"), attrSource("plan", 2),
+				)
+			},
+			log: func(logger *slog.Logger) {
+				logger.Info("Order placed.", "order", 42)
+			},
+			want: "level=INFO msg=\"Order placed.\" order=42 tenant=first plan=1 role=admin\n",
+		},
+		{
+			name: "source precedence over log.With",
+			handler: func(inner slog.Handler) slog.Handler {
+				return log.Handler(inner, attrSource("request_id", "req-123"), attrSource("tenant", "src"))
+			},
+			log: func(logger *slog.Logger) {
+				ctx := log.With(context.Background(), "tenant", "ctx", "request_id", "forged", "user", 42)
+				logger.InfoContext(ctx, "Order placed.")
+			},
+			want: "level=INFO msg=\"Order placed.\" request_id=req-123 tenant=src user=42\n",
+		},
+		{
+			name: "record attributes win at same scope",
+			handler: func(inner slog.Handler) slog.Handler {
+				return log.Handler(inner, attrSource("request_id", "req-123"), attrSource("tenant", "src"))
+			},
+			log: func(logger *slog.Logger) {
+				logger.InfoContext(context.Background(), "Order placed.",
+					"request_id", "local", "tenant", "local", "extra", 1)
+			},
+			want: "level=INFO msg=\"Order placed.\" request_id=local tenant=local extra=1\n",
+		},
+		{
+			name: "keeps source above group",
+			handler: func(inner slog.Handler) slog.Handler {
+				return log.Handler(inner, attrSource("request_id", "req-123"), attrSource("tenant", "src"))
+			},
+			log: func(logger *slog.Logger) {
+				ctx := log.With(context.Background(), "user", 42)
+				logger.With("service", "billing").WithGroup("billing").
+					InfoContext(ctx, "Charged.", "request_id", "upstream-id", "cents", 500)
+			},
+			want: "level=INFO msg=Charged. service=billing request_id=req-123 tenant=src user=42 billing.request_id=upstream-id billing.cents=500\n",
+		},
+		{
+			name: "deduplicates repeated source",
+			handler: func(inner slog.Handler) slog.Handler {
+				source := attrSource("tenant", "acme")
+				return log.Handler(log.Handler(inner, source), source)
+			},
+			log: func(logger *slog.Logger) {
+				logger.Info("Order placed.")
+			},
+			want: "level=INFO msg=\"Order placed.\" tenant=acme\n",
+		},
+		{
+			name: "ignores nil source",
+			handler: func(inner slog.Handler) slog.Handler {
+				return log.Handler(inner, nil, attrSource("tenant", "acme"))
+			},
+			log: func(logger *slog.Logger) {
+				logger.Info("Order placed.")
+			},
+			want: "level=INFO msg=\"Order placed.\" tenant=acme\n",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var out bytes.Buffer
+			logger := slog.New(test.handler(textHandler(&out)))
+			test.log(logger)
+
+			assert.Equal(t, test.want, out.String())
+		})
+	}
+}
+
+func TestHandlerDoesNotMutateContextOrSourceAttrs(t *testing.T) {
+	var out bytes.Buffer
+	sourceAttrs := []slog.Attr{slog.String("tenant", "acme")}
+	logger := slog.New(log.Handler(textHandler(&out), func(context.Context) []slog.Attr {
+		return sourceAttrs
+	}))
+	ctx := log.With(context.Background(), "tenant", "globex", "plan", 2)
+
+	logger.InfoContext(ctx, "one")
+	logger.InfoContext(ctx, "two")
+
+	assert.Equal(t, "level=INFO msg=one tenant=acme plan=2\nlevel=INFO msg=two tenant=acme plan=2\n", out.String())
+	require.Len(t, sourceAttrs, 1)
+	assert.Equal(t, "acme", sourceAttrs[0].Value.String())
+	attrs := log.Attrs(ctx)
+	require.Len(t, attrs, 2)
+	assert.Equal(t, "globex", attrs[0].Value.String())
+	assert.Equal(t, int64(2), attrs[1].Value.Int64())
+}
+
+// Deduplication matches top-level record attributes by key. Pre-bound and
+// anonymous-group attributes remain in separate scopes.
+func TestHandlerScopeContract(t *testing.T) {
+	tests := []struct {
+		name string
+		log  func(*slog.Logger)
+		want string
+	}{
+		{
+			name: "pre-bound logger attribute",
+			log: func(logger *slog.Logger) {
+				logger.With("request_id", "prebound").Info("hello")
+			},
+			want: "prebound",
+		},
+		{
+			name: "anonymous group",
+			log: func(logger *slog.Logger) {
+				logger.Info("hello", slog.Group("", slog.String("request_id", "anonymous")))
+			},
+			want: "anonymous",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var out bytes.Buffer
+			logger := slog.New(log.Handler(textHandler(&out), attrSource("request_id", "from-source")))
+			test.log(logger)
+
+			logged := out.String()
+			assert.Equal(t, 2, strings.Count(logged, "request_id="))
+			assert.Contains(t, logged, "request_id="+test.want)
+			assert.Contains(t, logged, "request_id=from-source")
+		})
+	}
 }
 
 func TestHandlerConcurrentLogging(t *testing.T) {
@@ -224,9 +226,7 @@ func TestHandlerConcurrentLogging(t *testing.T) {
 	wg.Wait()
 
 	got := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(got) != workers*lines {
-		t.Fatalf("got %d lines, want %d", len(got), workers*lines)
-	}
+	require.Len(t, got, workers*lines)
 	for _, line := range got {
 		var worker, requestID string
 		for _, field := range strings.Fields(line) {
@@ -241,9 +241,8 @@ func TestHandlerConcurrentLogging(t *testing.T) {
 				requestID = value
 			}
 		}
-		if worker == "" || worker != requestID {
-			t.Errorf("line %q mixes worker %q with request %q", line, worker, requestID)
-		}
+		assert.NotEmpty(t, worker, "line %q", line)
+		assert.Equal(t, worker, requestID, "line %q", line)
 	}
 }
 
@@ -287,5 +286,11 @@ func BenchmarkHandlerWithGroup(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		logger.InfoContext(ctx, "completed", "cents", 500)
+	}
+}
+
+func attrSource(k string, value any) log.Source {
+	return func(context.Context) []slog.Attr {
+		return []slog.Attr{slog.Any(k, value)}
 	}
 }

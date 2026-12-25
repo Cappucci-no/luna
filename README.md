@@ -1,6 +1,6 @@
 # Luna
 
-A small Go web toolkit built on `net/http`: composable routing, request binding, and a deliberately asymmetric request/response API. Its core is split into a router that compiles declarations, a kernel that owns the HTTP lifecycle, and a `Context`/`Handler` API for application code.
+A small Go web toolkit built on `net/http`: composable routing, request binding, and a deliberately asymmetric request/response API. Its core is split into a router that compiles declarations, an `Engine` that owns the HTTP lifecycle, and a `Context`/`Handler` API for application code.
 
 Requires Go 1.27 or newer. The HTTP layer uses the standard library.
 
@@ -43,15 +43,18 @@ c.Req.SetContext(ctx) // replaces the request's context; nil panics, as in net/h
 c.Req.FormValue("name")
 c.Req.FormFile("upload")
 c.Req.Bind[CreateUser]()
-c.Req.Validate[CreateUser]()
+c.Req.Bind[CreateUser](rest.DecodeOptions{DisallowUnknownJSONFields: true}) // JSON：拒绝未知字段
+c.Req.FormValue("name", rest.FormOptions{MaxFields: 10, MaxFiles: 2})
 ```
 
 `Request` is a view over the `*http.Request`: it exposes the values a handler needs
 (`Method`, `Path`, `Param`, `Host`, `Scheme`, `ClientIP`, `Query`, `Header`, `Cookie`,
 `Body`, `Context`) and keeps the raw request for standard-library interoperability.
 `Param` reads `PathValue`, so captured values keep `http.ServeMux` semantics. `Body()`
-returns an `io.Reader`; when `Config.Limits.Body` is positive the request sits behind
-`http.MaxBytesReader`, reads past the limit fail, and binding maps that failure to 413.
+returns an `io.Reader`. `limit := int64(10 << 20); c.Req.LimitBody(limit)` wraps it in
+`http.MaxBytesReader`; reads past the limit fail, and binding maps that failure to 413.
+Pass `middleware.BodyLimit(limit)` to `rest.New` through
+`rest.Options.Middleware`.
 
 `Context` is the response's only public entry point and implements `http.ResponseWriter`. `c.Header()` returns the request's single stable `http.Header` map; `c.Status`, `c.Cookie`, and the standard writer methods act on the response phase. Content methods return a reply value that implements `error`, so handlers can still write `return c.JSON(v)` and the reply also supports chainable modifiers:
 
@@ -70,13 +73,25 @@ c.XML(v)
 c.Text(s)
 c.HTML(s)
 c.Blob(data, contentType)
-c.Render(name, data)
 c.NoContent()
 c.Redirect(location)
 c.Stream(reader, contentType)
 c.StreamFunc(func(*rest.Context) error)
-c.File(name)
-c.Download(name, filename)
+c.File(files, name)
+c.Download(files, name, filename)
+```
+
+`File` and `Download` serve from the `fs.FS` passed by the caller. A file collection
+is an application asset, not a property of `rest.Options`; `os.DirFS`, `embed.FS`,
+or a test filesystem can be captured directly by the handler. The standard
+library's `http.ServeFileFS` owns ranges, conditional requests, and `HEAD`.
+
+```go
+assets := os.DirFS("public")
+
+app.Get("/files/{name}", func(c *rest.Context) error {
+	return c.File(assets, c.Req.Param("name"))
+})
 ```
 
 Reply modifiers set explicit fields on the same stable map and return the reply for chaining:
@@ -98,7 +113,7 @@ Content methods declare a complete reply (default status, media metadata, body o
 - If a user explicitly sets a value equal to a generated default, use `reply.Header(key, value)` (or `WithoutHeader` followed by a set) to mark it as user-owned. The raw `c.Header()` map cannot distinguish an identical direct assignment from an untouched default, so a replacement can retract that default.
 - When an error is normalized, its mapped or resolved status becomes the default status of the new error reply, and untouched defaults from the previous reply are retracted while user-owned headers, including a custom `Content-Type`, survive. A custom error renderer that declares its reply without `c.Status` therefore keeps the resolved error status; setting `c.Status` on that reply overrides it.
 
-Declared output is written after the handler and error handling complete. `JSON` and `XML` encode at declaration time, so an encoding failure becomes a clean error reply. `Render` and `StreamFunc` run when the reply is written, except for `HEAD` and statuses that forbid a body. `204`, `205`, and `304` suppress the body and skip JSON/XML encoding. Changes after commit never reach the wire.
+Declared output is written after the handler and error handling complete. `JSON` and `XML` encode at declaration time, so an encoding failure becomes a clean error reply. `StreamFunc` runs when the reply is written, except for `HEAD` and statuses that forbid a body. `204`, `205`, and `304` suppress the body and skip JSON/XML encoding. Changes after commit never reach the wire.
 
 Standard-library handlers adapt through `rest.WrapHandler(http.Handler)`; `Router.Handle` and `Router.HandleFunc` register them directly and wrap them automatically. They receive the same `*rest.Context` as their `http.ResponseWriter`, so a wrapped handler and the framework share one header map, status, and phase. `StreamFunc` also receives `*rest.Context` and writes through it. `Flush` implements `http.Flusher` and writes any pending reply before flushing; `FlushError` returns write or flush failures.
 
@@ -113,136 +128,71 @@ type ErrorHandler func(c *rest.Context, err error) error
 Handlers return domain or application errors without choosing an HTTP status. The application maps those errors where it assembles the application:
 
 ```go
-app := luna.New(luna.Options{
-	Errors: func(e *rest.Errors) {
-		e.Map(user.ErrNotFound, http.StatusNotFound)
-		e.Map(user.ErrDuplicate, http.StatusConflict)
+app := rest.New(rest.Options{
+	Middleware: []rest.Middleware{
+		middleware.Errors(func(e *rest.Errors) {
+			e.Map(user.ErrNotFound, http.StatusNotFound)
+			e.Map(user.ErrDuplicate, http.StatusConflict)
+		}),
 	},
 })
 ```
 
-`Map` matches with `errors.Is`, so a wrapped domain error matches its sentinel. It renders the status's standard message as JSON:
+`middleware.Errors` is an ordinary middleware around the handlers inside it. It consumes a returned error by preparing the reply from the error policy and rendering it. `Map` matches with `errors.Is`, so a wrapped domain error matches its sentinel. The first matching rule wins. Without a matching rule, `validation.Errors` becomes 422, `context.DeadlineExceeded` becomes 503, an error implementing `StatusCode() int` supplies its standard 4xx or 5xx status, request parsing failures supply 408 or 413, and every other error becomes 500.
+
+The default renderer writes the status text as JSON:
 
 ```json
 {"message":"Not Found"}
 ```
 
-The message comes from `http.StatusText`, never from `err.Error()`, so persistence
-details and other internal causes stay out of the client reply. `Map` accepts
-standard 4xx and 5xx statuses; a nil target or any other status panics while the
-application is built. `luna.Options.Errors` is the hook on the full application; a standalone
-`rest.Kernel` exposes its resolved `Errors` policy as a field that hosts can
-configure before serving.
+The message comes from `http.StatusText`, never from `err.Error()`, so persistence details and other internal causes stay out of the client reply. `Map` accepts standard 4xx and 5xx statuses; a nil target or any other status panics when the middleware is constructed. Validation failures also include the field messages. `DefaultErrorHandler` keeps a status already resolved by the policy.
 
-`RenderFor` selects a custom renderer for matching errors, including wrapped ones:
+`Handler` replaces the default renderer for the whole policy. It receives the original error after the mapped or resolved status has been prepared:
 
 ```go
-e.RenderFor(user.ErrDuplicate, func(c *rest.Context, err error) error {
-	return c.Status(http.StatusConflict).JSON(map[string]string{
-		"message": "user already exists",
-		"code":    "user_duplicate",
+middleware.Errors(func(e *rest.Errors) {
+	e.Map(user.ErrDuplicate, http.StatusConflict)
+	e.Handler(func(c *rest.Context, err error) error {
+		if errors.Is(err, user.ErrDuplicate) {
+			return c.JSON(map[string]string{"message": "user already exists"})
+		}
+
+		return rest.DefaultErrorHandler(c, err)
 	})
 })
 ```
 
-Rules are evaluated in registration order. `Map` and `RenderFor` are independent: the
-first matching status and the first matching renderer are used, and they may come from
-different rules. A `RenderFor` rule without a `Map` rule still resolves a status:
-`validation.Errors` becomes 422, `context.DeadlineExceeded` becomes 503, errors
-implementing a valid `StatusCode() int` use that status, request parsing failures map
-to 408/413, and everything else defaults to 500.
+The renderer receives the original error, so `errors.Is` and `errors.As` still reach its cause. Declaring `c.JSON(v)` without `c.Status` keeps the resolved status; an explicit status overrides it. Returning nil accepts the reply declared by the renderer. If none was declared, the resolved status is written with an empty body. A nil renderer or mapping target panics against the policy configuration, not while serving a request.
 
-An error with no matching renderer goes to `Errors.Render`, or to
-`DefaultErrorHandler` when it is nil:
-
-```go
-luna.New(luna.Options{
-	Errors: func(e *rest.Errors) {
-		e.Map(user.ErrNotFound, http.StatusNotFound)
-		e.Render = func(c *rest.Context, err error) error {
-			slog.ErrorContext(c.Req.Context(), "unhandled", "error", err)
-
-			return rest.DefaultErrorHandler(c, err)
-		}
-	},
-})
-```
-
-`DefaultErrorHandler` renders `validation.Errors` as a 422 with field messages,
-recognises framework HTTP errors (bad request, not found, method not allowed,
-unsupported media type, timeout, too large), and turns every other error,
-including an unmapped application error that implements `StatusCode`, into:
+A renderer failure is an ordinary returned error. If it returns an error, outer middleware can observe it; an unhandled error reaching `Engine` produces the fixed safe response:
 
 ```json
 {"message":"Internal Server Error"}
 ```
 
-`Errors.Handle` prepares the error reply from the resolved status, then invokes the
-selected `ErrorHandler`. A renderer returning `c.JSON(v)` without `c.Status` keeps the
-resolved status; `c.Status` overrides it. Renderers receive the original error, so
-`errors.Is` and `errors.As` still reach the domain cause.
-
-Normalization happens at every composed Handler boundary, before an outer middleware
-receives `next`'s return value. The error returned to that middleware is wrapped in an
-internal handled marker, but it still preserves the complete tree for `errors.Is`,
-`errors.As`, and `errors.Unwrap`. The error reply is already declared, and the outer
-middleware may change headers or replace it with a success reply before commit.
-Returning the handled error unchanged, wrapping it with `%w`, or joining it only with
-other handled errors does not render it again. Returning a new error renders that new
-error and replaces the previous reply. For `errors.Join(handledErr, newErr)`, only the
-unhandled branch is passed to the error policy, while the outer return value still
-keeps the whole tree.
-
-An `ErrorHandler` contract is strict:
-
-- Returning nil accepts the reply it declared. Returning nil without declaring a reply
-  is an error-handler failure.
-- Returning an error or panicking is an error-handler failure. The original error and
-  the handler failure are logged under `error handler failed` and passed to
-  `Errors.Report` unless `Ignore` excludes that error. The failure becomes terminal:
-  outer boundaries and the kernel's fallback never invoke a custom error renderer
-  again.
-- While the reply is uncommitted, an error-handler failure makes the kernel write a
-  fixed `500` with `{"message":"Internal Server Error"}` through the framework path,
-  bypassing custom renderers.
-- If the reply was already committed, no second status or body is written. A write
-  failure after commitment aborts the connection through `http.ErrAbortHandler`.
-
-Panics in handlers, middleware, and error renderers are recovered at their boundary,
-logged with the panic value and stack, and reported. A recovered panic is answered
-with the framework's fixed 500 JSON before outer middleware receives the error, so an
-outer middleware can observe the status and may still replace the reply. The kernel
-provides this recovery; applications do not register a recovery middleware.
-`http.ErrAbortHandler` is forwarded instead of being converted.
-
-Error rendering and error reporting are separate. When a new error is normalized
-to a 5xx reply, it is logged as `request failed` (or the panic stage) and passed
-once to `Errors.Report`; a mapped or handled 4xx reply is not reported as a server failure.
-An error-handler failure logs both errors and reports the original and the handler
-failure independently. If an uncommitted response write fails, the kernel logs
-`response failed`, reports the write failure, and falls back to the fixed 500; if the
-response was already committed, it reports the failure and aborts the connection.
-`Errors.Ignore` is evaluated separately for every normal error and panic, including
-each side of an error-handler failure, and suppresses only that error's normal
-reporting. A panic in `Ignore` or `Report` is logged and never recursively reported;
-an `Ignore` panic is treated as false. Request access logging remains a separate
-middleware concern.
+`Engine` does not recover panics. Install `middleware.Recovery` to turn a panic in an inner middleware or handler into a logged safe 500:
 
 ```go
-luna.New(luna.Options{
-	Errors: func(e *rest.Errors) {
-		e.Ignore = func(err error) bool { return errors.Is(err, context.Canceled) }
-		e.Report = func(ctx context.Context, err error) {
-			slog.ErrorContext(ctx, "application error", "error", err)
-		}
-	},
-})
+app := rest.New(rest.Options{Middleware: []rest.Middleware{
+	middleware.RequestID(),
+	middleware.Logger(middleware.LoggerConfig{}),
+	middleware.Recovery(middleware.RecoveryConfig{}),
+	middleware.Errors(func(e *rest.Errors) {
+		e.Map(user.ErrNotFound, http.StatusNotFound)
+		e.Map(user.ErrDuplicate, http.StatusConflict)
+	}),
+}})
 ```
+
+`Recovery` logs `"request panic"` at ERROR with the panic value and stack. While the response is uncommitted it renders a fixed 500, independent of the business error policy, and returns nil so outer access logging sees 500. Place `Recovery` outside `Errors` to catch panics from both handlers and custom error renderers. After a response is committed it aborts the connection through `http.ErrAbortHandler`; that sentinel passes through unchanged and is not logged. Without `Recovery`, a panic reaches the host's HTTP server; direct in-process calls observe the panic.
+
+The REST core has no error reporting hooks or logger. To record application errors, use a middleware inside `middleware.Errors`, or log from a custom renderer. `middleware.Logger` records the response status visible at its position in the chain. Response write failures leave an uncommitted reply on the fixed safe path and abort the connection after commitment.
 
 ## Routing
 
 ```go
-app := luna.New() // embeds *rest.Router
+app := rest.New() // *rest.Engine embeds *rest.Router
 
 app.Prefix("/api").Middleware(auth).Group(func(api *rest.Router) {
 	api.Get("/users/{id}", showUser)
@@ -252,32 +202,25 @@ app.Prefix("/api").Middleware(auth).Group(func(api *rest.Router) {
 
 Patterns follow `http.ServeMux`: `/{$}` matches only the root, `/docs/` matches a subtree, `{id}` matches one segment, `{path...}` captures the remainder, and GET also matches HEAD.
 
-- Global middleware runs in the kernel before the dispatcher matches a route. It wraps matched handlers, 404s, 405s, and the standard library's trailing-slash redirects, and may end a request early. `c.Req.Param` is readable only after a route has matched.
+- Global middleware runs before the dispatcher matches a route. It wraps matched handlers, 404s, 405s, and the standard library's trailing-slash redirects, and may end a request early. `c.Req.Param` is readable only after a route has matched.
 - `Router.Middleware` returns an independent scope; only routes registered through it receive those middleware. Discarding the return value registers nothing.
-- `Options.Routes` registers a module's routes while `New` is called; routes may also be added directly on `app` afterwards. The route table is compiled and frozen by startup, not by `New`.
-- `Options.Middleware` configures the global `rest.Chain`; trusted proxies are declared separately with `Options.Proxies`.
+- `New` consumes `rest.Options` once: assembly owns trusted proxies and global middleware. Register routes directly after construction or through modules. The first request compiles the routes and freezes declarations; an `App` compiles them during startup before building services.
 
 ```go
-app := luna.New(luna.Options{
-	Routes: func(r *rest.Router) {
-		r.Prefix("/api/v1").Group(api.Register)
-	},
-	Middleware: func(chain *rest.Chain) {
-		chain.Append(requestID)
-	},
+app := rest.New(rest.Options{
 	Proxies: []string{"127.0.0.1", "10.0.0.0/8"},
+	Middleware: []rest.Middleware{
+		middleware.RequestID(),
+	},
 })
 
 app.Get("/users", func(c *rest.Context) error { return c.JSON(listUsers(c)) })
-
-if err := app.Run(); err != nil {
-	return err
-}
+app.Prefix("/api/v1").Group(api.Register)
 ```
 - `Route.Middleware` adds middleware to a single route.
 - Derived scopes share the route table and keep their own `Prefix`, `Host`, and `Name` attributes.
-- `Run`, `Serve`, and the first direct `ServeHTTP` call compile the route table once. Registering a route afterwards panics. Invalid declarations, duplicate names, nil handlers, and invalid middleware are returned as startup errors instead of panicking in the request path when using `Run` or `Serve`.
-- Route-level `Timeout` and `Limits` apply after `ServeMux` selects the route, so global middleware cannot make a route bypass those limits by reading the body before `next`. Global middleware that reads `Body` or `Form*` before calling `next` receives `ErrBodyNotReady`; route policy arms the body first.
+- Global middleware is validated when passed to `New`; a nil or invalid middleware panics. Route declarations are checked when compiled by `Router.Handler` or on the first request to an `Engine`. Invalid or conflicting patterns, duplicate names, nil handlers, and nil route middleware are returned as errors. Successful compilation builds the route pipelines once and freezes the table; registering or changing routes afterwards panics. A standalone `Engine` answers 503 when compilation fails and keeps returning 503 on later requests; an `App` reports the error during startup.
+- Body limits are middleware, not route declarations. `middleware.BodyLimit` calls `c.Req.LimitBody`; it applies before `next`, so early readers share the same bounded body. `middleware.Timeout` derives a cooperative request context; handlers must return when it is done, and an expired context answers 503.
 
 `Router` also provides `Handle`/`HandleFunc` for standard `http.Handler` values.
 
@@ -305,11 +248,19 @@ if err := c.Req.BindQueryInto(&input); err != nil {
 `Bind`/`BindInto` dispatch on `Content-Type` and never merge query or path values.
 JSON and XML bodies, including structured-syntax types ending in `+json` or `+xml`,
 use the matching decoder.
+JSON decoding ignores unknown fields by default. Pass
+`rest.DecodeOptions{DisallowUnknownJSONFields: true}` to `Bind`, `BindJSON`,
+`BindInto`, `BindJSONInto`, `Validate`, or `ValidateInto` to reject them; the last
+options value wins.
 Each source also has a pair: `BindJSON[T]()`/`BindJSONInto(&v)`,
 `BindXML`, `BindForm`, `BindQuery`, `BindPath`, `BindHeader`, `BindCookie`.
 `BindForm`/`BindFormInto` (and `FormValue`/`FormFile`) accept only
 `application/x-www-form-urlencoded` and `multipart/form-data`; any other Content-Type
 reports 415 instead of silently binding nothing.
+Their optional `rest.FormOptions` controls one parse: `MaxMemory` sets the multipart
+memory threshold (0 uses 32 MiB), `MaxUploadBytes` caps each file, and `MaxFields`
+and `MaxFiles` cap the form shape. Zero means no explicit field, file, or per-file
+cap; exceeding one reports 413.
 
 The generic method returns the zero value of `T` together with a non-nil error, so
 check `err` before using the value. The `Into` methods bind in place: when an error
@@ -320,10 +271,10 @@ pointers, slices, and `encoding.TextUnmarshaler`. Missing fields keep their valu
 A `Request` belongs to one handler goroutine; its lazy query and form parsing is
 not safe for concurrent use.
 
-`Limits.Body` is applied once with `http.MaxBytesReader` at the request boundary, so
-JSON, XML, form, and multipart parsing all read through the same bounded body.
-Multipart buffering is `Config.MultipartMemory`, and every parsed temporary file is
-removed when the request finishes, including after a panic.
+`c.Req.LimitBody(maxBytes)` applies `http.MaxBytesReader` once to the underlying body,
+so JSON, XML, form, and multipart parsing and middleware that reads earlier all share
+that bounded body. `middleware.BodyLimit` is the standard way to call it. Every parsed
+temporary file is removed when the request finishes, including after a panic.
 `Upload.ContentType` and `Upload.Extension` inspect at most the first 512 bytes; a
 shorter file is still detected normally, while an empty or unreadable file reports
 `application/octet-stream` and falls back to the filename extension.
@@ -362,12 +313,9 @@ app := luna.New(luna.Options{
 		c.Server.Host = "127.0.0.1"
 		c.Server.Port = 9090
 		c.Server.MaxConnections = 4096
-		c.REST.Limits.Files = 10
-		c.REST.Limits.Fields = 500
-		c.REST.BodyTimeout = 30 * time.Second
 		c.Log.Format = "json"
 	},
-	Views: renderer,
+	Rest: rest.New(),
 })
 ```
 
@@ -375,7 +323,6 @@ app := luna.New(luna.Options{
 type Config struct {
 	App    AppConfig
 	Server ServerConfig
-	REST   rest.Config
 	Log    LogConfig
 }
 
@@ -387,47 +334,52 @@ type ServerConfig struct {
 }
 ```
 
-`New` starts with `DefaultConfig()` and applies `Configure`. Server settings cover
-the listener, connection cap and shutdown. Move the former `Server.MaxFileUploads`,
-`Server.MaxInputVars` and `Server.BodyTimeout` settings to `REST.Limits.Files`,
-`REST.Limits.Fields` and `REST.BodyTimeout` respectively. The application owns the
-resulting configuration.
+`luna.New` starts with `DefaultConfig()` and applies `Options.Configure`. Its
+configuration covers application identity, the listener, connection cap, shutdown,
+and logging. HTTP behavior is opt-in middleware and decoding options, not a
+framework settings object. `luna.Config` has no REST subtree and a prebuilt engine
+is not reinterpreted.
 
-Per-request policy is `rest.Config`: plain values, no functions and no runtime
-dependencies, so a caller can derive, compare, or serialize it. A standalone core
-configures it directly:
+`rest.New(options ...Options)` accepts zero or one `rest.Options`. `Options` is the
+complete assembly input for an `Engine`: `Proxies` for trusted proxies and
+`Middleware` for the global chain. Trusted proxies accept IP addresses, CIDR
+prefixes, and `"*"`; an
+untrusted `X-Forwarded-For` is ignored, while a trusted peer chain is walked from
+right to left.
 
-```go
-type Config struct {
-	Timeout                   time.Duration
-	BodyTimeout               time.Duration
-	Limits                    Limits
-	MultipartMemory           int64
-	DisallowUnknownJSONFields bool
-}
-
-type Limits struct {
-	Body    int64
-	Uploads int64
-	Fields  int
-	Files   int
-}
-```
-
-`rest.DefaultConfig()` starts with a disabled handler timeout (zero), a 60-second body-read timeout, an 8 MiB body limit, 64 MiB upload total, 1000 form fields, 20 files, a 4 MiB multipart memory threshold, and unknown JSON fields disallowed. `rest.NoLimit` (`-1`) disables a numeric limit explicitly. `Timeout` bounds one handler's execution, `BodyTimeout` bounds reading the body, `Limits.Body` caps the whole body through `http.MaxBytesReader`, `Uploads` caps the summed size of multipart file parts, and `Fields` and `Files` cap the form shape; exceeding any of them answers 413. `MultipartMemory` is the in-memory threshold for multipart parts.
-
-A route overrides what it names while registration is still open:
+Global middleware runs in slice order, with the first entry outermost. There are no
+`Engine`-level registration methods: the global chain comes from `rest.Options`.
+`New` panics for more than one `Options`, a nil or invalid middleware, or an invalid
+proxy entry. Middleware constructors validate their own configuration; `middleware.Errors`
+builds its policy and runs the configuration callback once when the slice is built.
 
 ```go
-r.Post("/uploads", handler).Limits(rest.Limits{Uploads: 512 << 20, Files: 5})
-r.Get("/events", stream).Timeout(0) // no deadline: the reply streams
+app := rest.New(rest.Options{
+	Middleware: []rest.Middleware{
+		middleware.RequestID(),
+		middleware.Logger(middleware.LoggerConfig{Logger: slog.Default()}),
+		middleware.Recovery(middleware.RecoveryConfig{Logger: slog.Default()}),
+		middleware.Errors(func(e *rest.Errors) {
+			e.Map(user.ErrNotFound, http.StatusNotFound)
+		}),
+		middleware.Timeout(30 * time.Second),
+		middleware.BodyLimit(10 << 20),
+	},
+})
+app.Post("/uploads", handler)
 ```
 
-Fields left at zero keep the configured limit; use `rest.NoLimit` to disable one for a route. `Route.Timeout(0)` disables the deadline for that route only, which a streaming reply needs; a handler must still return once its context is done, because Go cannot interrupt one that ignores it. An expired deadline answers 503.
+Order expresses behavior. `Logger` outside `Recovery` and `Errors` sees the final
+status those middleware produce. `Recovery` outside `Errors` catches renderer panics.
+`BodyLimit` accepts positive bytes and applies at that middleware position.
+`Timeout` derives a request context and leaves cancellation cooperative; a handler
+must return when its context is done. The former request-body timeout, numeric limit
+families, and their defaults are not framework settings. Configure form limits per
+binding call with `rest.FormOptions`.
 
-The body read timeout starts on the first body read.
-
-Runtime dependencies are declared where the application is assembled. `luna.Options` accepts `Views` for `Render`, `Files` for the filesystem used by `File`/`Download` (otherwise the OS path is used), `Logger` for application logging, `Middleware` for the global middleware chain, `Errors` for the error policy, and `Proxies` for trusted proxies. Trusted proxies accept IP addresses, CIDR prefixes, and `"*"`; an untrusted `X-Forwarded-For` is ignored, while a trusted peer chain is walked from right to left. A malformed proxy entry is a startup error. The standalone `rest.Kernel` exposes the resolved components as fields (`Config`, `Handler`, `Errors`, `Logger`, `Proxies`, `Views`, `Files`, `Scope`). `rest.New` accepts an optional `func(*rest.Config)` callback and starts from `DefaultConfig()`; the remaining fields are assigned directly by the host.
+The full application accepts `luna.Options.Rest` for a prebuilt `*rest.Engine`,
+`Services` for its application graph, `Logger` for the application logger, and
+`Configure` for `luna.Config`.
 
 ### Environment
 
@@ -499,9 +451,13 @@ A value that spans lines, such as a panic stack, opens a block of its own: the k
                    │ 	/runtime/debug/stack.go:26
 ```
 
-A recovered panic is logged once with its cause and stack; its reply is rendered as the fixed 500 before outer middleware continues. When a new error is normalized to a 5xx reply, it is logged once as `request failed` after the error policy resolves the status and is also passed to `Errors.Report`. An error-handler failure logs `error handler failed` with both the original `error` and `handler_error`; a panic inside it also records its stack, and both errors are reported unless individually ignored. A failed uncommitted response write is logged as `response failed` and falls back to the fixed 500; a failed committed write is logged and aborts the connection. A failed fallback write is recorded before the connection aborts. When `middleware.AccessLog` is installed, its row reports the logical status visible at its position in the chain.
-
-Logging belongs to the application, not to the HTTP layer. Luna writes through the standard library's `log/slog`, so a handler logs with `slog.InfoContext(c.Req.Context(), ...)` or `c.Logger()` and no module carries its own logger: REST error and panic reports, the application services graph and any future database, cache or queue package all share the process logger.
+Logging is an application and middleware concern. The REST core carries no logger
+and writes no records. A handler logs with
+`slog.InfoContext(c.Req.Context(), ...)`; a custom renderer or middleware inside
+`middleware.Errors` can log returned errors with the same logger. `middleware.Recovery`
+logs panics with their stack and renders a safe 500. `middleware.Logger` records access
+status at its position in the chain. The application services graph uses the
+application's configured logger.
 
 `luna.Options.Logger` overrides `Config.Log` outright when supplied; the two never both apply. `Run` installs the resulting logger as `slog.Default`, `New` and `Serve` leave the process logger untouched, and `rest.New` never changes it either. An application embedded through `Serve` therefore keeps its host's logging, while `luna.Runtime.Logger` still returns the application logger for code that runs outside a request.
 
@@ -510,18 +466,17 @@ Logging belongs to the application, not to the HTTP layer. Luna writes through t
 ### Access log and request ID
 
 Request IDs and access logging are opt-in middleware from
-`github.com/Cappucci-no/luna/middleware`; the REST core does not generate, store,
-or log IDs or timed records on its own. Register them on the global chain so they
-also observe 404s, 405s, redirects, and recovered panics:
+`github.com/Cappucci-no/luna/rest/middleware`; the REST core does not generate, store,
+or log IDs or timed records on its own. Put them in the engine's global middleware
+chain so they also observe 404s, 405s, redirects, and recovered panics:
 
 ```go
-import "github.com/Cappucci-no/luna/middleware"
+import "github.com/Cappucci-no/luna/rest/middleware"
 
-app := luna.New(luna.Options{
-	Middleware: func(chain *rest.Chain) {
-		chain.Append(middleware.RequestID(), middleware.AccessLog(nil))
-	},
-})
+app := rest.New(rest.Options{Middleware: []rest.Middleware{
+	middleware.RequestID(),
+	middleware.Logger(middleware.LoggerConfig{Logger: slog.Default()}),
+}})
 ```
 
 `middleware.RequestID()` preserves a valid incoming `X-Request-Id` (1–128
@@ -539,18 +494,18 @@ replacement. `RequestID` must run before handler code that reads the ID.
 The ID is a context value owned by middleware, not a field on `rest.Request`.
 Contexts derived from `c.Req.Context()` retain it, including
 `c.Req.SetContext(log.With(c.Req.Context(), ...))`. Replacing the context with an
-unrelated parent such as `context.Background()` discards it. `Kernel.Scope` runs
-before middleware installs the ID, so scope replacement does not remove it.
+unrelated parent such as `context.Background()` discards it.
 
-`middleware.AccessLog(logger)` runs after `next` returns and logs
+`middleware.Logger(config)` runs after `next` returns and logs
 `"request completed"` at INFO with `method`, `path`, `status`, and
 `duration_ms`; it adds `request_id` when the request has an ID and `route` when
-the matched route pattern differs from the raw path. A nil logger uses
-`c.Logger()`, so the application's logger configuration applies. `status` is the
+the matched route pattern differs from the raw path. `LoggerConfig` accepts a
+`*slog.Logger` and an optional `Skip func(*rest.Context) bool`; a nil logger uses
+`slog.Default()`. `status` is the
 logical response declared when the middleware regains control: it includes
 normalized 404/405 replies, a recovered panic's 500, and replies replaced by
-middleware inside it. Middleware outside `AccessLog` can still replace that
-reply, so register `AccessLog` outside middleware whose final status it should
+middleware inside it. Middleware outside `Logger` can still replace that
+reply, so register `Logger` outside middleware whose final status it should
 observe. It cannot report final wire bytes, encoding or write failures after it
 returns, or streaming completeness; use a transport-level `http.Handler`
 wrapper for those measurements.
@@ -558,8 +513,9 @@ wrapper for those measurements.
 A logger assembled through `luna.New` wraps the final `slog.Handler` with a
 request-ID source, so every record logged with the request's context through
 the application logger carries `request_id`; a handler that already had
-`log.Handler` sources keeps them and the sources are merged. `AccessLog` adds
-`request_id` to its own record directly. For a standalone `rest.Kernel`, wrap
+`log.Handler` sources keeps them and the sources are merged. `Logger` adds
+`request_id` to its own record directly. For middleware or services using a
+separate logger, wrap
 its logger with a source to give other records the same field:
 
 ```go
@@ -574,7 +530,9 @@ logger := slog.New(log.Handler(inner, func(ctx context.Context) []slog.Attr {
 
 ### Request context
 
-`log` attaches key-value pairs to a request's context, and the logger's handler is wrapped so every record written with that context carries them — including the records REST writes when a handler fails or a panic is recovered:
+`log` attaches key-value pairs to a request's context, and the logger's handler
+is wrapped so every record written with that context carries them — including
+records written by custom error middleware, `middleware.Recovery`, and `middleware.Logger`:
 
 ```go
 func Tenant(c *rest.Context, next rest.Handler) error {
@@ -585,7 +543,9 @@ func Tenant(c *rest.Context, next rest.Handler) error {
 }
 ```
 
-`SetContext` replaces the request with a shallow copy that carries the derived context, so one value is the request's context everywhere: `c.Req.Context()`, the framework's own records, and a handler registered with `WrapHandler`.
+`SetContext` replaces the request with a shallow copy that carries the derived
+context, so one value is the request's context everywhere: `c.Req.Context()`,
+middleware records, and a handler registered with `WrapHandler`.
 
 ```go
 ctx := log.With(ctx, "tenant", "acme", slog.Int("plan", 2)) // replaces the same keys in place
@@ -635,11 +595,11 @@ app.Get("/users/{id}", func(c *rest.Context) error {
 })
 ```
 
-`Options.Services` builds an application value once at startup — in `Run`, `Serve`, or the first direct `ServeHTTP` call — after route compilation succeeds, and publishes it to every request through the request scope read by the typed `ServicesOf`. Nothing is stored in a package variable and nothing is rebuilt per request: a handler pays one type assertion and, when the application does not use services, nothing at all.
+`Options.Services` builds an application value once at startup — in `Run`, `Serve`, or the first direct `ServeHTTP` call — and publishes it to every request through the request context read by the typed `ServicesOf`. Nothing is stored in a package variable and nothing is rebuilt per request: a handler pays one type assertion and, when the application does not use services, nothing at all.
 
 `luna.Runtime` is what a constructor may use while the graph is being built: `Logger` (the application logger), `Config` (the resolved `luna.Config`) and `OnShutdown`. Hooks run once, after the server stops and in reverse registration order, so a service that depends on another is torn down first; `Shutdown` passes its context, and `Close` supplies a fresh one bounded by `Config.ShutdownTimeout`. A failing hook never hides the others, and every failure is joined into the shutdown result.
 
-A build failure is permanent: `Run`, `Serve`, and direct `ServeHTTP` report it instead of serving a half-configured application. Shutdown hooks registered before a failed service build are run during cleanup, and if listening fails after services were built, their shutdown hooks are run as well. Keep the framework's serializable settings in `rest.Config` and the application's own configuration inside its services value; the two layers stay separate.
+A build failure is permanent: `Run`, `Serve`, and direct `ServeHTTP` report it instead of serving a half-configured application. Shutdown hooks registered before a failed service build are run during cleanup, and if listening fails after services were built, their shutdown hooks are run as well. Keep the application's own configuration inside its services value; request parsing options belong at the binding call and middleware configuration belongs to middleware.
 
 ## Server lifecycle
 
@@ -663,24 +623,27 @@ return app.Run()
 
 `Run` listens on `Config.Server` (`Host` and `Port` joined for `net.Listen`), caps concurrently served connections at `MaxConnections`, and handles SIGINT/SIGTERM. `Shutdown(ctx)` performs one shared graceful drain; `Close` stops immediately by closing the server's listeners and connections without waiting for active handlers. Construction performs no I/O. A library never calls `os.Exit`, so `Run` returns its error and `Main` — the function that says it exits — is the only thing that terminates the process.
 
-`luna.New(options...)`, `luna.Run(options...)`, and `luna.Main(options...)` accept zero or one `Options`. On an `App`, `Run(addr...)` and `RunContext(ctx, addr...)` accept zero or one listen address; a non-empty single address overrides `Config.Server.Host` and `Port`. Passing more than one address returns an error. `New` builds configuration, the router, middleware, error policy, and the logger but defers route compilation and service construction; `Run`, `Serve`, and the first direct `ServeHTTP` call perform that preparation once. A startup failure is sticky: later calls return the same failure and serve 503 through direct `ServeHTTP`. `New` itself returns `*App`; invalid options are reported when startup runs.
+`luna.New(options...)`, `luna.Run(options...)`, and `luna.Main(options...)` accept zero or one `Options`. On an `App`, `Run(addr...)` and `RunContext(ctx, addr...)` accept zero or one listen address; a non-empty single address overrides `Config.Server.Host` and `Port`. Passing more than one address returns an error. `New` builds the application configuration and logger, and captures an optional prebuilt `*rest.Engine` or creates `rest.New()`. It defers service construction; `Run`, `Serve`, and the first direct `ServeHTTP` call build services once. A service or application-configuration startup failure is sticky: later calls return the same failure and direct `ServeHTTP` answers 503. Invalid `luna.Config` server or log settings are startup errors. `rest.New` panics for more than one `Options`, an invalid proxy entry, or nil or invalid global middleware. Invalid route declarations are reported during startup, before services are built.
 
-Route compilation precedes optional service construction so declarations cannot acquire service resources for a server that never started. The kernel receives the fully compiled handler with global middleware already wrapped around it, and the router and kernel do not reference each other. A `Kernel` assembled as a struct literal uses the same execution path; if `Handler` is nil it answers 404.
+`Engine` implements `http.Handler` directly and compiles routes lazily on the first request. Successful compilation wraps the route handler with the global middleware supplied at construction and freezes the route table; later route registration or mutation panics. A compilation error answers 503 without entering middleware or handlers and keeps doing so on later requests. The compiled handler and request lifecycle are private to `Engine`. An `App` compiles routes during startup before building services, then injects optional services at the request boundary before serving.
 
 ## Performance
 
-Each pooled context owns its ServeMux probe. The shipped in-process benchmarks
-compare REST core requests with the equivalent
-bare `http.ServeMux` handler for static text, path parameters, and JSON, including
-allocation counts:
+The shipped benchmarks compare REST core requests with the equivalent bare
+`http.ServeMux` handler for static text, path parameters, JSON, and one
+middleware. They run both in-process and over real HTTP with a keep-alive client,
+and report allocation counts alongside latency:
 
 ```sh
-go test ./rest -run '^$' -bench 'Benchmark(StaticText|ServeMuxStatic|ParamText|ServeMuxParamText|ParamJSON|ServeMuxParamJSON)$' -benchmem
+go test ./rest -run '^$' -bench '^Benchmark(Engine|Stdlib)(StaticText|ParamText|ParamJSON|MiddlewareText)$' -benchmem
+go test ./rest -run '^$' -bench '^BenchmarkHTTP(Engine|Stdlib)(StaticText|ParamText|ParamJSON|MiddlewareText)$' -benchmem
 ```
 
-Use repeated `-count` runs and isolate the machine before treating a result as a
-ratio. The benchmarks cover probe and `Context` reuse on a single goroutine; run
-the race detector and concurrent request tests for safety under parallel load.
+Each handler pair produces the same response and the same allocation counts.
+The in-process benchmarks isolate framework overhead; the HTTP benchmarks also
+include transport work and client/server scheduling. Use repeated `-count` runs
+and isolate the machine before treating a result as a ratio. Run the race
+detector and concurrent request tests for safety under parallel load.
 
 ## Transport
 
@@ -698,14 +661,15 @@ rest ──▶ net/http            (zero third-party dependencies)
   └────▶ log (stdlib only)
 ```
 
-`Kernel` implements `http.Handler`. A `Router` compiles every registered route into
-a private `http.ServeMux` and returns a `Handler` backed by an internal dispatcher;
-the kernel receives that compiled handler at startup. Each `rest.Pattern` becomes
-the corresponding ServeMux pattern, so routing, method selection, trailing-slash
-redirects, and `{name}` / `{name...}` path values keep the standard library's
-semantics instead of a parallel implementation. The dispatcher preserves `Allow`
-for 405 replies and `Location` plus status for redirects, translates misses into
-Luna errors, and applies route middleware, limits, and timeouts after a match.
+`Engine` implements `http.Handler`. When it starts, `Router` compiles its declared
+routes into a new private `http.ServeMux` and builds the middleware pipelines.
+`Engine` then receives one `Handler` backed by that `http.ServeMux`. Each `rest.Pattern`
+becomes the corresponding ServeMux pattern, so routing,
+method selection, trailing-slash redirects, and `{name}` / `{name...}` path values
+keep the standard library's semantics instead of a parallel implementation. The
+dispatcher preserves `Allow` for 405 replies and `Location` plus status for
+redirects, translates misses into Luna errors, and applies route middleware
+after a match. Body limits and handler timeouts are cooperative middleware.
 `Request` is a view over `*http.Request`, while the request-scoped `Context` is
 both Luna's handler API and an `http.ResponseWriter`; a private phase machine
 backs it over the transport writer, so no adapter layer sits between the core
@@ -725,34 +689,28 @@ GOWORK=off go test ./...
 
 `examples/hello` runs the whole application.
 
-A library host that owns its own server can use the router and kernel directly:
+A library host that owns its own server can use `rest.Engine` directly:
 
 ```go
-router := rest.NewRouter()
-router.Get("/health", health)
+app := rest.New(rest.Options{Middleware: []rest.Middleware{
+	middleware.RequestID(),
+	middleware.Timeout(5 * time.Second),
+	middleware.BodyLimit(10 << 20),
+}})
+app.Get("/health", health)
 
-handler, err := router.Handler()
-if err != nil {
-	return err
-}
-
-kernel := rest.New(func(c *rest.Config) {
-	c.Timeout = 5 * time.Second
-})
-kernel.Handler = handler
-
-return http.ListenAndServe(":8080", kernel)
+return http.ListenAndServe(":8080", app)
 ```
 
-`Router.Handler` validates declarations, duplicate names, handlers, and middleware,
-then compiles and freezes the table; registering or recompiling after that is a
-programming error. For small services, `rest.New(configure ...func(*rest.Config))`
-derives a kernel whose `Config` starts from `DefaultConfig()` and passes the optional
-callback that value before validation. Omitted fields keep their defaults, while
-values set explicitly by the callback, including zero values, are preserved. More
-than one callback or an invalid configuration panics at construction. The kernel's
-remaining fields (`Handler`, `Errors`, `Logger`, `Proxies`, `Views`, `Files`, and
-`Scope`) are assigned directly by hosts that assemble the components themselves.
+On first use, the engine compiles routes once. Conflicting patterns, duplicate
+names, nil handlers, and nil route middleware are returned as errors; HTTP
+compilation failures produce 503, and the error stays sticky for later attempts.
+A successful start freezes the route table, so registering or changing routes
+afterwards panics. `New` validates global middleware and proxies immediately,
+accepts zero or one `rest.Options`, and panics for a second one or invalid entries.
+`Engine` embeds the open `*rest.Router`. Global middleware and trusted proxies are
+supplied once through `rest.Options`; hosts do not patch request execution after
+construction.
 
 ## Transport capabilities
 
@@ -761,11 +719,11 @@ on the same `*http.Request` / writer pair rather than an optional capability:
 
 | Behaviour          | Implementation                                                        |
 | ------------------ | --------------------------------------------------------------------- |
-| files and ranges   | `c.File`; wrapped `http.ServeFile` / `http.ServeFileFS` receive `c`    |
+| files and ranges   | `c.File(files, name)` / `c.Download(files, name, filename)`; wrapped `http.ServeFile` / `http.ServeFileFS` receive `c` |
 | standard handlers  | `rest.WrapHandler` / `Router.Handle`; `c` is the `http.ResponseWriter`  |
 | flushing           | `c.Flush()`, `c.FlushError()`, or `http.NewResponseController(c)`       |
 | body limit         | `http.MaxBytesReader`, once, at the request boundary                   |
-| form parsing       | `ParseForm` / `ParseMultipartForm(Config.MultipartMemory)`, then `Limits` |
+| form parsing       | `ParseForm` / `ParseMultipartForm`, then `rest.FormOptions` checks         |
 | routing            | `http.ServeMux` patterns                                               |
 
 `Context` implements `http.ResponseWriter` and `http.Flusher` directly and routes header,
@@ -773,7 +731,7 @@ status, body, and flush operations through the single response phase. Wrapped na
 handlers and file serving therefore share the same stable header map and write state as
 Luna replies. The standard library owns the protocol details — ranges, conditional
 requests, HEAD handling — while the private response state keeps ownership of the
-phase, status, and committed write. `middleware.AccessLog` observes the logical
+phase, status, and committed write. `middleware.Logger` observes the logical
 status before commit; a transport-level wrapper can measure final wire bytes.
 
 ## Check

@@ -7,24 +7,57 @@ import (
 	"strings"
 )
 
-type FieldRules interface {
-	FieldSpec() (ptr any, rules []Rule, label, invalid string)
-}
+type (
+	// FieldRules declares one field's rules and optional display metadata.
+	FieldRules interface {
+		FieldSpec() (ptr any, rules []Rule, label, invalid string)
+	}
 
-type Rules struct {
-	fields []fieldRuleSpec
-	labels map[string]string
-	types  map[string]reflect.Type
-}
+	// Rules holds compiled field rules for repeated validation.
+	Rules struct {
+		fields []fieldRuleSpec
+		labels map[string]string
+		types  map[string]reflect.Type
+	}
 
-type fieldRuleSpec struct {
-	pattern string
-	rules   []Rule
-	bail    bool
-}
+	fieldRuleSpec struct {
+		pattern string
+		rules   []Rule
+		bail    bool
+	}
+
+	ruleGroup interface {
+		UnwrapRules() []Rule
+	}
+
+	fieldResolver interface {
+		ResolveField(resolve func(ptr any) string) Rule
+	}
+
+	eachRule interface {
+		EachSpec() (rules []Rule, label string)
+	}
+
+	fieldIndex struct {
+		root   reflect.Type
+		info   map[uintptr]fieldInfo
+		ptrErr []pointerRange
+	}
+
+	fieldInfo struct {
+		path string
+		typ  reflect.Type
+	}
+
+	pointerRange struct {
+		start, end uintptr
+		field      string
+	}
+)
 
 // For compiles field declarations, including bail markers, for repeated validation.
 // An explicit empty set overrides the target's Rules method.
+// It panics if target is nil or not a pointer to a struct.
 //
 //	rules := validation.For(input, rule.Field(&input.Name, rule.Required))
 func For[S any](target *S, fields ...FieldRules) Rules {
@@ -36,24 +69,25 @@ func For[S any](target *S, fields ...FieldRules) Rules {
 		panic(fmt.Sprintf("validation: For requires a pointer to a struct, not %T", target))
 	}
 
-	index := indexFields(elem)
+	idx := indexFields(elem)
 	rs := Rules{
 		fields: make([]fieldRuleSpec, 0, len(fields)),
 		types:  make(map[string]reflect.Type, len(fields)),
 	}
-	resolve := func(ptr any) string { return index.lookup(ptr).path }
+	resolve := func(ptr any) string { return idx.lookup(ptr).path }
 	for _, entry := range fields {
 		if entry == nil {
 			continue
 		}
 		ptr, list, label, _ := entry.FieldSpec()
-		info := index.lookup(ptr)
+		info := idx.lookup(ptr)
 		rs.describe(info.path, label)
 		addFieldRules(&rs, resolve, info.path, info.typ, list)
 	}
 	return rs
 }
 
+// addFieldRules flattens grouped and each-item rules while recording bail regardless of marker order.
 func addFieldRules(rs *Rules, resolve func(any) string, path string, fieldType reflect.Type, list []Rule) {
 	rs.types[path] = fieldType
 	var dest *fieldRuleSpec
@@ -114,18 +148,6 @@ func (rs *Rules) typeOf(pattern string) (reflect.Type, string) {
 	return rs.types[pattern], rs.labels[pattern]
 }
 
-type ruleGroup interface {
-	UnwrapRules() []Rule
-}
-
-type fieldResolver interface {
-	ResolveField(resolve func(ptr any) string) Rule
-}
-
-type eachRule interface {
-	EachSpec() (rules []Rule, label string)
-}
-
 func elementType(t reflect.Type, path string) reflect.Type {
 	if t == nil {
 		return nil
@@ -145,28 +167,13 @@ func elementType(t reflect.Type, path string) reflect.Type {
 	panic(fmt.Sprintf("validation: rule.Each on %s requires a slice, array, or map field, not %s", path, t))
 }
 
-type fieldIndex struct {
-	root   reflect.Type
-	info   map[uintptr]fieldInfo
-	ptrErr []pointerRange
-}
-
-type fieldInfo struct {
-	path string
-	typ  reflect.Type
-}
-
-type pointerRange struct {
-	start, end uintptr
-	field      string
-}
-
 func indexFields(elem reflect.Value) *fieldIndex {
 	idx := &fieldIndex{root: elem.Type(), info: map[uintptr]fieldInfo{}}
 	idx.walk(elem, "")
 	return idx
 }
 
+// walk indexes exported JSON fields and records non-nil pointer structs to reject references through them.
 func (idx *fieldIndex) walk(elem reflect.Value, prefix string) {
 	t := elem.Type()
 	for i := 0; i < t.NumField(); i++ {
@@ -247,6 +254,7 @@ var (
 	jsonMarshaler   = reflect.TypeOf((*interface{ MarshalJSON() ([]byte, error) })(nil)).Elem()
 )
 
+// implementsScalar prevents scalar-encoded structs from being traversed as nested fields.
 func implementsScalar(t reflect.Type) bool {
 	if t.Implements(textUnmarshaler) || reflect.PointerTo(t).Implements(textUnmarshaler) {
 		return true

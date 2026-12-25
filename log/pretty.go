@@ -13,6 +13,28 @@ import (
 	"sync/atomic"
 )
 
+const pathWidth = 16
+
+type (
+	prettyState struct {
+		mu    sync.Mutex
+		out   io.Writer
+		color bool
+		width atomic.Int32
+	}
+
+	prettyHandler struct {
+		state  *prettyState
+		level  slog.Level
+		attrs  []slog.Attr
+		groups []string
+	}
+)
+
+// Pretty returns a human-readable handler that writes aligned log rows to out.
+// Color is enabled only when out is a terminal and NO_COLOR is unset.
+//
+//	logger := slog.New(log.Pretty(os.Stdout, nil))
 func Pretty(out io.Writer, options *slog.HandlerOptions) slog.Handler {
 	level := slog.LevelInfo
 	if options != nil && options.Level != nil {
@@ -25,44 +47,12 @@ func Pretty(out io.Writer, options *slog.HandlerOptions) slog.Handler {
 	return &prettyHandler{state: state, level: level}
 }
 
-const pathWidth = 16
-
-type prettyState struct {
-	mu    sync.Mutex
-	out   io.Writer
-	color bool
-	width atomic.Int32
-}
-
-func (s *prettyState) observe(length int) int {
-	width := int(s.width.Load())
-	if length <= width {
-		return width
-	}
-
-	for {
-		widened := (length + 3) &^ 3
-		if s.width.CompareAndSwap(int32(width), int32(widened)) {
-			return widened
-		}
-		width = int(s.width.Load())
-		if length <= width {
-			return width
-		}
-	}
-}
-
-type prettyHandler struct {
-	state  *prettyState
-	level  slog.Level
-	attrs  []slog.Attr
-	groups []string
-}
-
+// Enabled reports whether records at level are enabled.
 func (h *prettyHandler) Enabled(_ context.Context, level slog.Level) bool {
 	return level >= h.level
 }
 
+// WithAttrs returns a handler with attrs bound to subsequent records.
 func (h *prettyHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	if len(attrs) == 0 {
 		return h
@@ -78,6 +68,7 @@ func (h *prettyHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	return &derived
 }
 
+// WithGroup returns a handler with name added to its group path.
 func (h *prettyHandler) WithGroup(name string) slog.Handler {
 	if name == "" {
 		return h
@@ -88,6 +79,7 @@ func (h *prettyHandler) WithGroup(name string) slog.Handler {
 	return &derived
 }
 
+// Handle formats r and writes it to the configured output.
 func (h *prettyHandler) Handle(_ context.Context, r slog.Record) error {
 	attrs := make([]slog.Attr, 0, len(h.attrs)+r.NumAttrs())
 	attrs = append(attrs, h.attrs...)
@@ -97,12 +89,12 @@ func (h *prettyHandler) Handle(_ context.Context, r slog.Record) error {
 	})
 
 	var (
-		method   string
-		path     string
-		status   int64
-		duration float64
-		hasPath  bool
-		hasCode  bool
+		method    string
+		path      string
+		status    int64
+		duration  float64
+		hasPath   bool
+		hasStatus bool
 	)
 	for _, attr := range attrs {
 		switch attr.Key {
@@ -113,13 +105,13 @@ func (h *prettyHandler) Handle(_ context.Context, r slog.Record) error {
 			hasPath = true
 		case "status":
 			status = attr.Value.Int64()
-			hasCode = true
+			hasStatus = true
 		case "duration_ms":
 			duration = attr.Value.Float64()
 		}
 	}
 
-	access := hasPath && hasCode
+	access := hasPath && hasStatus
 
 	var row bytes.Buffer
 	row.WriteString(r.Time.Format("15:04:05.000"))
@@ -164,16 +156,24 @@ func (h *prettyHandler) Handle(_ context.Context, r slog.Record) error {
 	return err
 }
 
-func isMultiline(value slog.Value) bool {
-	return value.Kind() != slog.KindGroup && strings.Contains(value.String(), "\n")
-}
-
-func isColumn(key string) bool {
-	switch key {
-	case "method", "path", "status", "duration_ms":
-		return true
+// observe widens the path column atomically to fit length,
+// rounding up to a multiple of four.
+func (s *prettyState) observe(length int) int {
+	width := int(s.width.Load())
+	if length <= width {
+		return width
 	}
-	return false
+
+	for {
+		widened := (length + 3) &^ 3
+		if s.width.CompareAndSwap(int32(width), int32(widened)) {
+			return widened
+		}
+		width = int(s.width.Load())
+		if length <= width {
+			return width
+		}
+	}
 }
 
 func (h *prettyHandler) key(name string) string {
@@ -184,40 +184,52 @@ func (h *prettyHandler) key(name string) string {
 	return strings.Join(h.groups, ".") + "." + name
 }
 
-func (h *prettyHandler) writeLevel(out *bytes.Buffer, level slog.Level) {
+func (h *prettyHandler) writeLevel(row *bytes.Buffer, level slog.Level) {
 	name := pad(level.String(), 6, false)
 	if h.state.color {
-		out.WriteString(color(level))
-		out.WriteString(name)
-		out.WriteString("\x1b[0m")
+		row.WriteString(color(level))
+		row.WriteString(name)
+		row.WriteString("\x1b[0m")
 		return
 	}
 
-	out.WriteString(name)
+	row.WriteString(name)
 }
 
-func (h *prettyHandler) writeAttr(out *bytes.Buffer, lines *[]string, key string, value slog.Value) {
+func (h *prettyHandler) writeAttr(row *bytes.Buffer, lines *[]string, key string, value slog.Value) {
 	if value.Kind() == slog.KindGroup {
 		for _, member := range value.Group() {
-			h.writeAttr(out, lines, key+"."+member.Key, member.Value)
+			h.writeAttr(row, lines, key+"."+member.Key, member.Value)
 		}
 		return
 	}
 
 	text := value.String()
 	if strings.Contains(text, "\n") {
-		out.WriteByte(' ')
-		out.WriteString(key)
-		out.WriteByte(':')
+		row.WriteByte(' ')
+		row.WriteString(key)
+		row.WriteByte(':')
 		*lines = append(*lines, splitLines(text)...)
 
 		return
 	}
 
-	out.WriteByte(' ')
-	out.WriteString(key)
-	out.WriteByte('=')
-	out.WriteString(quoteValue(value, text))
+	row.WriteByte(' ')
+	row.WriteString(key)
+	row.WriteByte('=')
+	row.WriteString(quoteValue(value, text))
+}
+
+func isMultiline(value slog.Value) bool {
+	return value.Kind() != slog.KindGroup && strings.Contains(value.String(), "\n")
+}
+
+func isColumn(key string) bool {
+	switch key {
+	case "method", "path", "status", "duration_ms":
+		return true
+	}
+	return false
 }
 
 func splitLines(text string) []string {
@@ -254,9 +266,10 @@ func writeRow(row *bytes.Buffer, lines []string) {
 	}
 }
 
-const messageColumn = 20
-
-const continuationPrefix = "│ "
+const (
+	messageColumn      = 20
+	continuationPrefix = "│ "
+)
 
 func color(level slog.Level) string {
 	switch {

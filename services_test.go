@@ -6,8 +6,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/Cappucci-no/luna/config/env"
 	"github.com/Cappucci-no/luna/rest"
@@ -20,12 +25,8 @@ func TestServicesBuildOnceAndReachHandler(t *testing.T) {
 	options := Options{}
 	options.Services = Services(func(runtime Runtime) (*appServices, error) {
 		builds++
-		if runtime.Logger() == nil {
-			t.Error("runtime logger is nil")
-		}
-		if runtime.Config().Server.Port != DefaultConfig().Server.Port {
-			t.Errorf("runtime config port: %d", runtime.Config().Server.Port)
-		}
+		assert.NotNil(t, runtime.Logger(), "runtime logger is nil")
+		assert.Equal(t, DefaultConfig().Server.Port, runtime.Config().Server.Port)
 
 		return &appServices{Name: "luna"}, nil
 	})
@@ -40,18 +41,13 @@ func TestServicesBuildOnceAndReachHandler(t *testing.T) {
 	})
 
 	for range 2 {
-		if err := app.prepare(); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, app.prepare())
 	}
-	if builds != 1 {
-		t.Fatalf("builds: %d", builds)
-	}
+	assert.Equal(t, 1, builds)
 
-	response := serve(t, app, httptest.NewRequest(http.MethodGet, "/services", nil))
-	if response.Code != http.StatusOK || response.Body.String() != "luna" {
-		t.Fatalf("response: %d %q", response.Code, response.Body.String())
-	}
+	resp := serve(t, app, httptest.NewRequest(http.MethodGet, "/services", nil))
+	require.Equal(t, http.StatusOK, resp.Code)
+	assert.Equal(t, "luna", resp.Body.String())
 }
 
 func TestServicesOfRejectsOtherType(t *testing.T) {
@@ -69,17 +65,12 @@ func TestServicesOfRejectsOtherType(t *testing.T) {
 
 		return c.NoContent()
 	})
-	if err := app.prepare(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, app.prepare())
 
-	response := serve(t, app, httptest.NewRequest(http.MethodGet, "/", nil))
-	if response.Code != http.StatusNoContent {
-		t.Fatalf("response: %d", response.Code)
-	}
-	if rejected || observed.Name != "" {
-		t.Fatalf("wrong type accepted: %v %#v", rejected, observed)
-	}
+	resp := serve(t, app, httptest.NewRequest(http.MethodGet, "/", nil))
+	assert.Equal(t, http.StatusNoContent, resp.Code)
+	assert.False(t, rejected, "wrong type accepted")
+	assert.Empty(t, observed.Name)
 }
 
 func TestServicesBuildFailureBlocksServe(t *testing.T) {
@@ -90,18 +81,11 @@ func TestServicesBuildFailureBlocksServe(t *testing.T) {
 	app.Get("/", func(c *rest.Context) error { return c.NoContent() })
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
 
-	if err := app.Serve(context.Background(), listener); !errors.Is(err, sentinel) {
-		t.Fatalf("serve error: %v", err)
-	}
-
-	if err := app.prepare(); !errors.Is(err, sentinel) {
-		t.Fatalf("retry error: %v", err)
-	}
+	require.ErrorIs(t, app.Serve(context.Background(), listener), sentinel)
+	require.ErrorIs(t, app.prepare(), sentinel)
 }
 
 func TestServicesHooksRunInReverseOnce(t *testing.T) {
@@ -124,19 +108,12 @@ func TestServicesHooksRunInReverseOnce(t *testing.T) {
 		return &appServices{Name: "luna"}, nil
 	})
 	app := New(options)
-	if err := app.prepare(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, app.prepare())
 
 	for range 2 {
-		if err := app.Close(); !errors.Is(err, hookErr) {
-			t.Fatalf("close error: %v", err)
-		}
+		require.ErrorIs(t, app.Close(), hookErr)
 	}
-
-	if len(order) != 2 || order[0] != "second" || order[1] != "first" {
-		t.Fatalf("hook order: %v", order)
-	}
+	assert.Equal(t, []string{"second", "first"}, order)
 }
 
 func TestDirectServeBuildsServices(t *testing.T) {
@@ -158,15 +135,11 @@ func TestDirectServeBuildsServices(t *testing.T) {
 	})
 
 	for range 2 {
-		response := serve(t, app, httptest.NewRequest(http.MethodGet, "/services", nil))
-		if response.Code != http.StatusOK || response.Body.String() != "direct" {
-			t.Fatalf("status: %d, body: %s", response.Code, response.Body)
-		}
+		resp := serve(t, app, httptest.NewRequest(http.MethodGet, "/services", nil))
+		require.Equal(t, http.StatusOK, resp.Code)
+		assert.Equal(t, "direct", resp.Body.String())
 	}
-
-	if builds != 1 {
-		t.Fatalf("built %d times, want once", builds)
-	}
+	assert.Equal(t, 1, builds, "services built more than once")
 }
 
 func TestDirectServeReportsBuildFailure(t *testing.T) {
@@ -177,38 +150,27 @@ func TestDirectServeReportsBuildFailure(t *testing.T) {
 	app := New(options)
 	app.Get("/services", func(c *rest.Context) error { return c.Text("served") })
 
-	response := serve(t, app, httptest.NewRequest(http.MethodGet, "/services", nil))
-	if response.Code != http.StatusServiceUnavailable {
-		t.Fatalf("status: %d, body: %s", response.Code, response.Body)
-	}
+	resp := serve(t, app, httptest.NewRequest(http.MethodGet, "/services", nil))
+	assert.Equal(t, http.StatusServiceUnavailable, resp.Code)
+	assert.Contains(t, resp.Body.String(), "Service Unavailable")
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
 
-	if err := app.Serve(context.Background(), listener); err == nil {
-		t.Fatal("Serve served a half built application")
-	}
+	require.Error(t, app.Serve(context.Background(), listener), "Serve served a half built application")
 }
 
 func TestServicesReceiveResolvedConfig(t *testing.T) {
 	app := New(Options{
 		Configure: func(c *Config) { c.App.Name = "shop" },
 		Services: Services(func(rt Runtime) (*appServices, error) {
-			if rt.Config().App.Name != "shop" {
-				t.Fatal("missing configured name")
-			}
+			require.Equal(t, "shop", rt.Config().App.Name, "missing configured name")
 			return &appServices{Name: rt.Config().App.Name}, nil
 		}),
 	})
-	if err := app.prepare(); err != nil {
-		t.Fatal(err)
-	}
-	if app.builder != nil {
-		t.Fatal("startup builder retained")
-	}
+	require.NoError(t, app.prepare())
+	assert.Nil(t, app.builder, "startup builder retained")
 }
 
 func TestServiceEnvFailureCleansUp(t *testing.T) {
@@ -219,10 +181,111 @@ func TestServiceEnvFailureCleansUp(t *testing.T) {
 		name, err := env.Require("SHOP_NAME")
 		return &appServices{Name: name}, err
 	})})
-	if err := app.prepare(); err == nil || !strings.Contains(err.Error(), "SHOP_NAME") {
-		t.Fatalf("startup error = %v", err)
+
+	err := app.prepare()
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "SHOP_NAME")
+	assert.Equal(t, 1, closed, "cleanup calls")
+	assert.Nil(t, app.services)
+}
+
+func TestFailedStartupReleasesHooksRegisteredByPartialServiceBuild(t *testing.T) {
+	sentinel := errors.New("database unavailable")
+	hookErr := errors.New("connection close failed")
+	var hooks atomic.Int32
+	app := New(Options{Services: Services(func(runtime Runtime) (*appServices, error) {
+		runtime.OnShutdown(func(context.Context) error {
+			hooks.Add(1)
+			return hookErr
+		})
+
+		return nil, sentinel
+	})})
+	app.Get("/", func(c *rest.Context) error { return c.NoContent() })
+
+	err := app.Run("127.0.0.1:0")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, sentinel)
+	assert.ErrorIs(t, err, hookErr)
+	assert.Equal(t, int32(1), hooks.Load(), "cleanup hooks did not run once")
+}
+
+func TestRESTMiddlewareSeesApplicationServices(t *testing.T) {
+	var observed string
+	mux := rest.New(rest.Options{Middleware: []rest.Middleware{
+		func(c *rest.Context, next rest.Handler) error {
+			services, ok := ServicesOf[*appServices](c)
+			if ok && services != nil {
+				observed = services.Name
+			}
+
+			return next(c)
+		},
+	}})
+	app := New(Options{
+		Rest: mux,
+		Services: Services(func(Runtime) (*appServices, error) {
+			return &appServices{Name: "inventory"}, nil
+		}),
+	})
+	app.Get("/", func(c *rest.Context) error { return c.NoContent() })
+
+	resp := serve(t, app, httptest.NewRequest(http.MethodGet, "/", nil))
+	assert.Equal(t, http.StatusNoContent, resp.Code)
+	assert.Equal(t, "inventory", observed)
+}
+
+func TestConcurrentFirstRequestsPrepareOnceAndShareServices(t *testing.T) {
+	var builds atomic.Int32
+	app := New(Options{Services: Services(func(Runtime) (*appServices, error) {
+		builds.Add(1)
+		time.Sleep(5 * time.Millisecond)
+		return &appServices{Name: "shared"}, nil
+	})})
+	app.Get("/services", func(c *rest.Context) error {
+		services, ok := ServicesOf[*appServices](c)
+		if !ok || services == nil {
+			return errors.New("services unavailable")
+		}
+
+		return c.Text(services.Name)
+	})
+	require.Zero(t, builds.Load(), "New built services eagerly")
+
+	const requests = 64
+	var wg sync.WaitGroup
+	wg.Add(requests)
+	failures := make(chan string, requests)
+	for range requests {
+		go func() {
+			defer wg.Done()
+			resp := httptest.NewRecorder()
+			app.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/services", nil))
+			if resp.Code != http.StatusOK || resp.Body.String() != "shared" {
+				failures <- resp.Body.String()
+			}
+		}()
 	}
-	if closed != 1 || app.kernel.Scope != nil {
-		t.Fatalf("cleanup calls = %d", closed)
+	wg.Wait()
+	close(failures)
+
+	for body := range failures {
+		assert.Failf(t, "request failed", "body %q", body)
 	}
+	assert.Equal(t, int32(1), builds.Load(), "services rebuilt across concurrent requests")
+}
+
+func TestWithoutServicesLeavesRequestScopeEmpty(t *testing.T) {
+	app := New()
+	app.Get("/", func(c *rest.Context) error {
+		if _, ok := ServicesOf[*appServices](c); ok {
+			return errors.New("unexpected services")
+		}
+		return c.NoContent()
+	})
+	require.NoError(t, app.prepare())
+	assert.Nil(t, app.services, "stored an empty service scope")
+
+	resp := serve(t, app, httptest.NewRequest(http.MethodGet, "/", nil))
+	assert.Equal(t, http.StatusNoContent, resp.Code)
 }

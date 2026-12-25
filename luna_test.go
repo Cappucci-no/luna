@@ -7,101 +7,76 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/Cappucci-no/luna/rest"
+	"github.com/Cappucci-no/luna/rest/middleware"
 )
 
-func serve(t *testing.T, app *App, request *http.Request) *httptest.ResponseRecorder {
-	t.Helper()
-
-	response := httptest.NewRecorder()
-	app.ServeHTTP(response, request)
-
-	return response
-}
-
 func TestAppRoutingAndMiddleware(t *testing.T) {
-	options := Options{}
-	options.Middleware = func(m *rest.Chain) {
-		m.Append(func(c *rest.Context, next rest.Handler) error {
-			c.Header().Set("X-Global", "yes")
-			return next(c)
-		})
-	}
-	app := New(options)
+	mux := rest.New(rest.Options{
+		Middleware: []rest.Middleware{
+			func(c *rest.Context, next rest.Handler) error {
+				c.Header().Set("X-Global", "yes")
+				return next(c)
+			},
+		},
+	})
+	app := New(Options{Rest: mux})
 	app.Prefix("/api").Middleware(func(c *rest.Context, next rest.Handler) error {
 		c.Header().Set("X-Group", "yes")
 		return next(c)
 	}).Group(func(api *rest.Router) {
 		api.Get("/users/{id}", func(c *rest.Context) error { return c.Text(c.Req.Param("id")) })
 	})
-	for _, test := range []struct {
+
+	tests := []struct {
+		name   string
 		path   string
 		code   int
 		global string
 		group  string
 	}{
-
-		{"/api/users/42", 200, "yes", "yes"},
-
-		{"/missing", 404, "yes", ""},
-	} {
-		response := serve(t, app, httptest.NewRequest("GET", test.path, nil))
-		if response.Code != test.code || response.Header().Get("X-Global") != test.global ||
-			response.Header().Get("X-Group") != test.group {
-			t.Fatalf("response: %d %v", response.Code, response.Header())
-		}
-	}
-}
-
-func TestAppCopiesRequestPolicy(t *testing.T) {
-	options := Options{}
-
-	configured := &Config{}
-	options.Configure = func(c *Config) {
-		configured = c
-		c.REST.Limits.Fields = 1
+		{name: "group route", path: "/api/users/42", code: http.StatusOK, global: "yes", group: "yes"},
+		{name: "missing route", path: "/missing", code: http.StatusNotFound, global: "yes"},
 	}
 
-	app := New(options)
-	configured.REST.Limits.Fields = 100
-
-	app.Post("/", func(c *rest.Context) error {
-		_, err := c.Req.FormValue("name")
-
-		return err
-	})
-
-	request := httptest.NewRequest("POST", "/", strings.NewReader("name=Luna&age=3"))
-	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	response := serve(t, app, request)
-	if response.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("caller mutation changed request limits: %d %s", response.Code, response.Body.String())
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			resp := serve(t, app, httptest.NewRequest(http.MethodGet, test.path, nil))
+			assert.Equal(t, test.code, resp.Code)
+			assert.Equal(t, test.global, resp.Header().Get("X-Global"))
+			assert.Equal(t, test.group, resp.Header().Get("X-Group"))
+		})
 	}
 }
 
 func TestAppCustomErrorMapping(t *testing.T) {
 	missing := errors.New("business error")
-	options := Options{}
-	options.Errors = func(errors *rest.Errors) {
-		errors.RenderFor(missing, func(c *rest.Context, err error) error {
-			if err != missing {
-				t.Fatalf("business error changed: %v", err)
-			}
-
-			return c.JSON(map[string]string{"message": "not found"}).Status(http.StatusNotFound)
-		})
-	}
-	app := New(options)
+	mux := rest.New(rest.Options{
+		Middleware: []rest.Middleware{
+			middleware.Errors(func(policy *rest.Errors) {
+				policy.Handler(func(c *rest.Context, err error) error {
+					require.ErrorIs(t, err, missing)
+					return c.JSON(map[string]string{"message": "not found"}).Status(http.StatusNotFound)
+				})
+			}),
+		},
+	})
+	app := New(Options{Rest: mux})
 	app.Get("/", func(c *rest.Context) error { return missing })
-	response := serve(t, app, httptest.NewRequest("GET", "/", nil))
-	if response.Code != 404 || response.Body.String() != `{"message":"not found"}` {
-		t.Fatalf("response: %d %s", response.Code, response.Body.String())
-	}
+
+	resp := serve(t, app, httptest.NewRequest(http.MethodGet, "/", nil))
+	assert.Equal(t, http.StatusNotFound, resp.Code)
+	assert.Equal(t, `{"message":"not found"}`, resp.Body.String())
 }
 
 func TestAppMiddlewareCreatesRouteScope(t *testing.T) {
@@ -111,13 +86,22 @@ func TestAppMiddlewareCreatesRouteScope(t *testing.T) {
 		return next(c)
 	}).Get("/private", func(c *rest.Context) error { return c.NoContent() })
 	app.Get("/public", func(c *rest.Context) error { return c.NoContent() })
-	for _, test := range []struct{ path, auth string }{
-		{"/private", "yes"}, {"/public", ""},
-	} {
-		response := serve(t, app, httptest.NewRequest("GET", test.path, nil))
-		if response.Code != 204 || response.Header().Get("X-Auth") != test.auth {
-			t.Fatalf("%s: status=%d auth=%q", test.path, response.Code, response.Header().Get("X-Auth"))
-		}
+
+	tests := []struct {
+		name string
+		path string
+		auth string
+	}{
+		{name: "private route", path: "/private", auth: "yes"},
+		{name: "public route", path: "/public"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			resp := serve(t, app, httptest.NewRequest(http.MethodGet, test.path, nil))
+			assert.Equal(t, http.StatusNoContent, resp.Code)
+			assert.Equal(t, test.auth, resp.Header().Get("X-Auth"))
+		})
 	}
 }
 
@@ -127,60 +111,49 @@ func TestRunInstallsProcessLogger(t *testing.T) {
 
 	held := listen(t)
 	port := held.Addr().(*net.TCPAddr).Port
-
-	options := Options{}
-	options.Configure = func(c *Config) {
-		c.Server.Host = "127.0.0.1"
-		c.Server.Port = port
+	options := Options{
+		Configure: func(c *Config) {
+			c.Server.Host = "127.0.0.1"
+			c.Server.Port = port
+		},
+		Logger: slog.New(slog.NewJSONHandler(nopWriter{}, nil)),
 	}
-	options.Logger = slog.New(slog.NewJSONHandler(nopWriter{}, nil))
 	app := New(options)
 
-	if err := app.Run(); err == nil {
-		t.Fatal("listen should fail")
-	}
-	if slog.Default() != app.Logger() {
-		t.Fatal("Run did not install the application logger")
-	}
+	err := app.Run()
+	require.Error(t, err, "listen should fail")
+	assert.Same(t, app.Logger(), slog.Default(), "Run did not install the application logger")
 }
 
-func TestNewRegistersOptionRoutes(t *testing.T) {
-	app := New(Options{Routes: func(r *rest.Router) {
-		r.Get("/ping", func(c *rest.Context) error { return c.Text("pong") })
-	}})
+func TestNewWrapsPrebuiltMux(t *testing.T) {
+	mux := rest.New()
+	mux.Get("/ping", func(c *rest.Context) error { return c.Text("pong") })
+	app := New(Options{Rest: mux})
 
-	response := serve(t, app, httptest.NewRequest(http.MethodGet, "/ping", nil))
-	if response.Code != http.StatusOK || response.Body.String() != "pong" {
-		t.Fatalf("ping: %d %q", response.Code, response.Body.String())
-	}
+	resp := serve(t, app, httptest.NewRequest(http.MethodGet, "/ping", nil))
+	assert.Equal(t, http.StatusOK, resp.Code)
+	assert.Equal(t, "pong", resp.Body.String())
 }
 
 func TestNewWithoutOptionsBuildsUsableApp(t *testing.T) {
 	app := New()
 	app.Get("/", func(c *rest.Context) error { return c.NoContent() })
 
-	if code := serve(t, app, httptest.NewRequest(http.MethodGet, "/", nil)).Code; code != http.StatusNoContent {
-		t.Fatalf("code %d", code)
-	}
+	resp := serve(t, app, httptest.NewRequest(http.MethodGet, "/", nil))
+	assert.Equal(t, http.StatusNoContent, resp.Code)
 }
 
 func TestNewRejectsSecondOptions(t *testing.T) {
-	defer func() {
-		if recover() == nil {
-			t.Fatal("expected panic for a second Options")
-		}
-	}()
-
-	New(Options{}, Options{})
+	requirePanic(t, func() {
+		New(Options{}, Options{})
+	})
 }
 
 func TestRunContextStopsWhenCancelled(t *testing.T) {
-	options := Options{}
-	options.Configure = func(config *Config) {
-		config.Server.Host = "127.0.0.1"
-		config.Server.Port = 0
-	}
-	app := New(options)
+	app := New(Options{Configure: func(cfg *Config) {
+		cfg.Server.Host = "127.0.0.1"
+		cfg.Server.Port = 0
+	}})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -189,11 +162,9 @@ func TestRunContextStopsWhenCancelled(t *testing.T) {
 
 	select {
 	case err := <-done:
-		if err != nil {
-			t.Fatalf("RunContext: %v", err)
-		}
+		require.NoError(t, err)
 	case <-time.After(10 * time.Second):
-		t.Fatal("RunContext did not return after cancellation")
+		require.Fail(t, "RunContext did not return after cancellation")
 	}
 }
 
@@ -205,18 +176,156 @@ func TestGlobalChainOrder(t *testing.T) {
 			return next(c)
 		}
 	}
-	opts := Options{}
-	opts.Middleware = func(chain *rest.Chain) {
-		chain.Append(trace("B"), trace("C"))
-		chain.Prepend(trace("A"))
-	}
-	app := New(opts)
-	app.Get("/", func(c *rest.Context) error {
-		return c.Text(order)
-	}).Middleware(trace("D"))
+	var chain rest.Chain
+	chain.Append(trace("B"), trace("C"))
+	chain.Prepend(trace("A"))
+	app := New(Options{Rest: rest.New(rest.Options{Middleware: chain})})
+	app.Get("/", func(c *rest.Context) error { return c.Text(order) }).Middleware(trace("D"))
 
-	res := serve(t, app, httptest.NewRequest("GET", "/", nil))
-	if got := res.Body.String(); got != "ABCD" {
-		t.Fatalf("middleware order = %q", got)
+	resp := serve(t, app, httptest.NewRequest(http.MethodGet, "/", nil))
+	assert.Equal(t, "ABCD", resp.Body.String())
+}
+
+func TestNewDefersServiceBuildsAndFinalizesRoutesOnFirstRequest(t *testing.T) {
+	var builds atomic.Int32
+	app := New(Options{Services: Services(func(Runtime) (*appServices, error) {
+		builds.Add(1)
+		return &appServices{Name: "ready"}, nil
+	})})
+
+	app.Get("/after-new", func(c *rest.Context) error { return c.Text("ok") })
+	assert.Zero(t, builds.Load(), "New built services")
+	require.NoError(t, app.prepare())
+	assert.Equal(t, int32(1), builds.Load())
+	require.NoError(t, app.prepare())
+	assert.Equal(t, int32(1), builds.Load(), "repeated prepare rebuilt services")
+
+	resp := serve(t, app, httptest.NewRequest(http.MethodGet, "/after-new", nil))
+	require.Equal(t, http.StatusOK, resp.Code)
+	assert.Equal(t, "ok", resp.Body.String())
+
+	requirePanic(t, func() {
+		app.Get("/too-late", func(c *rest.Context) error { return c.NoContent() })
+	})
+}
+
+func TestInvalidRouteDeclarationFailsBeforeServiceBuild(t *testing.T) {
+	var builds atomic.Int32
+	app := New(Options{Services: Services(func(Runtime) (*appServices, error) {
+		builds.Add(1)
+		return &appServices{Name: "unused"}, nil
+	})})
+	handle := func(c *rest.Context) error { return c.Text("first") }
+	app.Get("/first", handle).Name("same")
+	app.Get("/second", handle).Name("same")
+
+	err := app.prepare()
+	require.Error(t, err)
+	assert.Zero(t, builds.Load(), "services were built for an invalid declaration")
+}
+
+func TestInvalidProxyConfigurationPanicsAtConstruction(t *testing.T) {
+	tests := []struct {
+		name    string
+		proxies []string
+	}{
+		{name: "not cidr or ip", proxies: []string{"not-a-cidr-or-ip"}},
+		{name: "invalid cidr", proxies: []string{"10.0.0.0/33"}},
+		{name: "invalid address after valid", proxies: []string{"127.0.0.1", "bad"}},
 	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			requirePanic(t, func() {
+				New(Options{Rest: rest.New(rest.Options{Proxies: test.proxies})})
+			})
+		})
+	}
+}
+
+func TestProxiesReachMuxClientIP(t *testing.T) {
+	tests := []struct {
+		name      string
+		proxies   []string
+		remote    string
+		forwarded string
+		want      string
+	}{
+		{
+			name:      "trusted proxy",
+			proxies:   []string{"127.0.0.0/8"},
+			remote:    "127.0.0.1:43210",
+			forwarded: "203.0.113.9",
+			want:      "203.0.113.9",
+		},
+		{
+			name:      "untrusted proxy",
+			remote:    "198.51.100.10:43210",
+			forwarded: "203.0.113.9",
+			want:      "198.51.100.10",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			app := New(Options{Rest: rest.New(rest.Options{Proxies: test.proxies})})
+			app.Get("/ip", func(c *rest.Context) error { return c.Text(c.Req.ClientIP()) })
+
+			req := httptest.NewRequest(http.MethodGet, "/ip", nil)
+			req.RemoteAddr = test.remote
+			req.Header.Set("X-Forwarded-For", test.forwarded)
+			resp := serve(t, app, req)
+			require.Equal(t, http.StatusOK, resp.Code)
+			assert.Equal(t, test.want, resp.Body.String())
+		})
+	}
+}
+
+// Check production dependencies, including indirect imports, without test fixtures.
+func TestComponentBoundaries(t *testing.T) {
+	const module = "github.com/Cappucci-no/luna"
+	tests := []struct {
+		name    string
+		pkg     string
+		allowed string
+	}{
+		{name: "root package", pkg: ".", allowed: "rest rest/middleware log validation"},
+		{name: "rest", pkg: "./rest", allowed: "validation"},
+		{name: "config env", pkg: "./config/env"},
+		{name: "log", pkg: "./log"},
+		{name: "validation", pkg: "./validation"},
+		{name: "validation rule", pkg: "./validation/rule", allowed: "validation"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			out, err := exec.Command("go", "list", "-f", `{{join .Deps " "}}`, test.pkg).Output()
+			require.NoError(t, err)
+
+			for _, dep := range strings.Fields(string(out)) {
+				unexpected := dep == module ||
+					strings.HasPrefix(dep, module+"/") && !slices.Contains(strings.Fields(test.allowed), strings.TrimPrefix(dep, module+"/"))
+				assert.Falsef(t, unexpected, "%s unexpectedly depends on %s", test.pkg, dep)
+			}
+		})
+	}
+}
+
+func serve(t *testing.T, app *App, req *http.Request) *httptest.ResponseRecorder {
+	t.Helper()
+
+	resp := httptest.NewRecorder()
+	app.ServeHTTP(resp, req)
+
+	return resp
+}
+
+func requirePanic(t *testing.T, fn func()) {
+	t.Helper()
+	defer func() {
+		if recover() == nil {
+			require.Fail(t, "expected panic")
+		}
+	}()
+	fn()
 }

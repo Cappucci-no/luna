@@ -18,28 +18,19 @@ func configure(c *luna.Config) {
 	c.Server.ShutdownTimeout = env.Duration("SERVER_SHUTDOWN_TIMEOUT", c.Server.ShutdownTimeout)
 	c.Server.MaxConnections = env.Int("SERVER_MAX_CONNECTIONS", c.Server.MaxConnections)
 
-	r := &c.REST
-	r.Timeout = env.Duration("REST_TIMEOUT", r.Timeout)
-	r.BodyTimeout = env.Duration("SERVER_BODY_TIMEOUT", r.BodyTimeout)
-	r.DisallowUnknownJSONFields = env.Bool("REST_DISALLOW_UNKNOWN_JSON_FIELDS", r.DisallowUnknownJSONFields)
-	r.MultipartMemory = env.Int64("REST_MULTIPART_MEMORY", r.MultipartMemory)
-	r.Limits.Body = env.Int64("REST_MAX_BODY_BYTES", r.Limits.Body)
-	r.Limits.Uploads = env.Int64("REST_MAX_UPLOAD_BYTES", r.Limits.Uploads)
-	r.Limits.Files = env.Int("SERVER_MAX_FILE_UPLOADS", r.Limits.Files)
-	r.Limits.Fields = env.Int("SERVER_MAX_INPUT_VARS", r.Limits.Fields)
-
 	c.Log.Format = env.String("LOG_FORMAT", "pretty")
 	c.Log.Level = logLevel("LOG_LEVEL", c.Log.Level)
 }
 
 func logLevel(key string, fallback slog.Level) slog.Level {
 	level, err := env.Value(key, fallback, func(s string) (slog.Level, error) {
-		var level slog.Level
-		err := level.UnmarshalText([]byte(s))
-		return level, err
+		var parsed slog.Level
+		err := parsed.UnmarshalText([]byte(s))
+		return parsed, err
 	})
 	if err != nil {
 		panic(err)
 	}
+
 	return level
 }

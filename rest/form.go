@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/url"
 	"path"
-	"reflect"
 	"strings"
 	"sync"
 
@@ -16,26 +15,78 @@ import (
 )
 
 var (
-	ErrTooManyFields   = errors.New("rest: request has too many form fields")
-	ErrTooManyFiles    = errors.New("rest: request has too many uploaded files")
+	// ErrTooManyFields is returned when a form exceeds its field limit.
+	ErrTooManyFields = errors.New("rest: request has too many form fields")
+
+	// ErrTooManyFiles is returned when a form exceeds its file count limit.
+	ErrTooManyFiles = errors.New("rest: request has too many uploaded files")
+
+	// ErrUploadsTooLarge is returned when uploaded files exceed the total size limit.
 	ErrUploadsTooLarge = errors.New("rest: uploaded files exceed the size limit")
+
+	_ validation.File = (*Upload)(nil)
 )
 
-type Form struct {
-	Values url.Values
-	Files  map[string][]*multipart.FileHeader
+const (
+	defaultMultipartMemory int64 = 32 << 20
+	sniffLen                     = 512
+)
+
+type (
+	// FormOptions controls form parsing and optional input limits. Zero values use
+	// the multipart default and leave fields, files, and upload bytes unlimited.
+	FormOptions struct {
+		// MaxMemory is the number of multipart bytes kept in memory before spilling to disk.
+		MaxMemory int64
+		MaxFields int
+		MaxFiles  int
+		// MaxUploadBytes bounds the combined size of uploaded files.
+		MaxUploadBytes int64
+	}
+
+	// A Form holds parsed form values and uploaded files.
+	Form struct {
+		Values url.Values
+		Files  map[string][]*multipart.FileHeader
+	}
+
+	// An Upload represents an uploaded file with lazily detected content type and extension.
+	Upload struct {
+		header *multipart.FileHeader
+
+		once        sync.Once
+		contentType string
+		extension   string
+	}
+)
+
+// NewUpload wraps a multipart file header as an Upload.
+//
+//	upload := rest.NewUpload(header)
+func NewUpload(header *multipart.FileHeader) *Upload {
+	return &Upload{header: header}
 }
 
-func (r *Request) FormValue(name string) (string, error) {
-	form, err := r.form("")
+// FormValue returns the first form value for name.
+// It parses the form on first access and returns a binding error for malformed input.
+//
+//	value, err := c.Req.FormValue("name")
+func (r *Request) FormValue(name string, options ...FormOptions) (string, error) {
+	form, err := r.form("", resolveFormOptions(options))
 	if err != nil {
 		return "", err
 	}
+
 	return form.Values.Get(name), nil
 }
 
-func (r *Request) FormFile(name string) (multipart.File, *multipart.FileHeader, error) {
-	form, err := r.form("")
+// FormFile returns the first uploaded file for name.
+// It parses the form on first access and returns a binding error for malformed input.
+// A missing file returns a 400 Error wrapping http.ErrMissingFile.
+//
+//	file, header, err := c.Req.FormFile("avatar")
+func (r *Request) FormFile(name string, options ...FormOptions) (multipart.File, *multipart.FileHeader, error) {
+	form, err := r.form("", resolveFormOptions(options))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -52,49 +103,42 @@ func (r *Request) FormFile(name string) (multipart.File, *multipart.FileHeader, 
 	if err != nil {
 		return nil, nil, bindError(err)
 	}
+
 	return f, files[0], nil
 }
 
-var _ validation.File = (*Upload)(nil)
-
-const sniffLen = 512
-
-type Upload struct {
-	header *multipart.FileHeader
-
-	once        sync.Once
-	contentType string
-	extension   string
-}
-
-func NewUpload(header *multipart.FileHeader) *Upload {
-	return &Upload{header: header}
-}
-
+// Name returns the file's base name.
 func (u *Upload) Name() string {
 	return path.Base(u.header.Filename)
 }
 
+// Size returns the upload size in bytes.
 func (u *Upload) Size() int64 {
 	return u.header.Size
 }
 
+// Open opens the uploaded file for reading. The caller must close it.
+//
+//	file, err := upload.Open()
 func (u *Upload) Open() (multipart.File, error) {
 	return u.header.Open()
 }
 
+// ContentType returns the detected media type, defaulting to "application/octet-stream".
 func (u *Upload) ContentType() string {
 	u.detect()
 
 	return u.contentType
 }
 
+// Extension returns the detected extension without a leading dot, falling back to the filename.
 func (u *Upload) Extension() string {
 	u.detect()
 
 	return u.extension
 }
 
+// detect sniffs content type and extension at most once.
 func (u *Upload) detect() {
 	u.once.Do(func() {
 		u.contentType = "application/octet-stream"
@@ -127,12 +171,21 @@ func (u *Upload) detect() {
 	})
 }
 
-func (r *Request) form(mediaType string) (Form, error) {
+// resolveFormOptions returns the last supplied option set, or zero defaults.
+func resolveFormOptions(options []FormOptions) FormOptions {
+	var resolved FormOptions
+	for _, option := range options {
+		resolved = option
+	}
+
+	return resolved
+}
+
+// form parses and caches the request form, reusing mediaType when it is non-empty.
+// Options apply when the form is first parsed.
+func (r *Request) form(mediaType string, options FormOptions) (Form, error) {
 	if r.formState.done {
 		return r.formBody, r.formState.err
-	}
-	if !r.bodyArmed {
-		return r.formBody, ErrBodyNotReady
 	}
 	r.formState.done = true
 
@@ -150,10 +203,8 @@ func (r *Request) form(mediaType string) (Form, error) {
 		return r.formBody, r.formState.err
 	}
 
-	r.armReadDeadline()
-
 	r.formBody, r.formState.err = parseForm(
-		r.raw, mediaType, r.multipartMemory, r.limits,
+		r.raw, mediaType, options,
 	)
 	if r.formState.err != nil {
 		r.formState.err = bindError(r.formState.err)
@@ -162,9 +213,14 @@ func (r *Request) form(mediaType string) (Form, error) {
 	return r.formBody, r.formState.err
 }
 
-func parseForm(r *http.Request, mediaType string, maxMemory int64, limits Limits) (Form, error) {
+// parseForm parses the form according to mediaType and applies its options.
+func parseForm(r *http.Request, mediaType string, options FormOptions) (Form, error) {
 	var form Form
 	if mediaType == "multipart/form-data" {
+		maxMemory := options.MaxMemory
+		if maxMemory <= 0 {
+			maxMemory = defaultMultipartMemory
+		}
 		if err := r.ParseMultipartForm(maxMemory); err != nil {
 			return Form{}, err
 		}
@@ -176,18 +232,20 @@ func parseForm(r *http.Request, mediaType string, maxMemory int64, limits Limits
 	}
 
 	form.Values = r.PostForm
-	if err := form.check(limits); err != nil {
+	if err := form.check(options); err != nil {
 		return Form{}, err
 	}
+
 	return form, nil
 }
 
-func (f Form) check(limits Limits) error {
-	if limits.Fields > 0 && len(f.Values) > limits.Fields {
+// check reports the first field, file count, or upload size limit exceeded.
+func (f Form) check(options FormOptions) error {
+	if options.MaxFields > 0 && len(f.Values) > options.MaxFields {
 		return ErrTooManyFields
 	}
 
-	if limits.Files <= 0 && limits.Uploads <= 0 {
+	if options.MaxFiles <= 0 && options.MaxUploadBytes <= 0 {
 		return nil
 	}
 
@@ -195,58 +253,21 @@ func (f Form) check(limits Limits) error {
 	for _, headers := range f.Files {
 		total += len(headers)
 	}
-	if limits.Files > 0 && total > limits.Files {
+	if options.MaxFiles > 0 && total > options.MaxFiles {
 		return ErrTooManyFiles
 	}
 
-	if limits.Uploads > 0 {
+	if options.MaxUploadBytes > 0 {
 		var size int64
 		for _, headers := range f.Files {
 			for _, header := range headers {
 				size += header.Size
 			}
 		}
-		if size > limits.Uploads {
+		if size > options.MaxUploadBytes {
 			return ErrUploadsTooLarge
 		}
 	}
 
 	return nil
-}
-
-func bindUploads(v any, files map[string][]*multipart.FileHeader) {
-	rv := reflect.ValueOf(v).Elem()
-	t := rv.Type()
-
-	for i := 0; i < rv.NumField(); i++ {
-		f := t.Field(i)
-		if !f.IsExported() {
-			continue
-		}
-
-		name := f.Tag.Get("form")
-		if name == "" {
-			name, _, _ = strings.Cut(f.Tag.Get("json"), ",")
-		}
-		if name == "" || name == "-" {
-			continue
-		}
-
-		headers := files[name]
-		if len(headers) == 0 {
-			continue
-		}
-
-		fv := rv.Field(i)
-		switch fv.Type() {
-		case reflect.TypeFor[*Upload]():
-			fv.Set(reflect.ValueOf(NewUpload(headers[0])))
-		case reflect.TypeFor[[]*Upload]():
-			uploads := make([]*Upload, len(headers))
-			for j, header := range headers {
-				uploads[j] = NewUpload(header)
-			}
-			fv.Set(reflect.ValueOf(uploads))
-		}
-	}
 }

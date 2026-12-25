@@ -1,5 +1,4 @@
 package two
 
 func main() {
-
 }

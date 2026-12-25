@@ -10,33 +10,45 @@ import (
 	"github.com/Cappucci-no/luna/validation"
 )
 
-var Date = Check{name: "date", passes: func(f validation.Field) bool {
-	_, ok := calendar(f.Value)
-	return ok
-}}
+var (
+	// Date requires a valid YYYY-MM-DD date or a time.Time at 00:00:00.
+	Date = Check{name: "date", passes: func(f validation.Field) bool {
+		_, ok := calendar(f.Value)
+		return ok
+	}}
 
-var DateTime = Check{name: "date", passes: func(f validation.Field) bool {
-	_, ok := instant(f.Value)
-	return ok
-}}
+	// DateTime requires an RFC 3339 timestamp or a time.Time value.
+	DateTime = Check{name: "date", passes: func(f validation.Field) bool {
+		_, ok := instant(f.Value)
+		return ok
+	}}
 
-var Timezone = Check{name: "timezone", passes: func(f validation.Field) bool {
-	name, ok := f.String()
-	if !ok || name == "" || name == "Local" {
-		return false
-	}
-	_, err := time.LoadLocation(name)
-	return err == nil
-}}
+	// Timezone requires a non-empty, loadable time zone name other than Local.
+	Timezone = Check{name: "timezone", passes: func(f validation.Field) bool {
+		name, ok := f.String()
+		if !ok || name == "" || name == "Local" {
+			return false
+		}
+		_, err := time.LoadLocation(name)
+		return err == nil
+	}}
 
-var AfterToday = today("after_today", func(order int) bool { return order > 0 })
+	// AfterToday requires the field date to be later than today's UTC date.
+	AfterToday = today("after_today", func(order int) bool { return order > 0 })
 
-var TodayOrAfter = today("today_or_after", func(order int) bool { return order >= 0 })
+	// TodayOrAfter requires the field date to be on or after today's UTC date.
+	TodayOrAfter = today("today_or_after", func(order int) bool { return order >= 0 })
 
-var BeforeToday = today("before_today", func(order int) bool { return order < 0 })
+	// BeforeToday requires the field date to be earlier than today's UTC date.
+	BeforeToday = today("before_today", func(order int) bool { return order < 0 })
 
-var TodayOrBefore = today("today_or_before", func(order int) bool { return order <= 0 })
+	// TodayOrBefore requires the field date to be on or before today's UTC date.
+	TodayOrBefore = today("today_or_before", func(order int) bool { return order <= 0 })
+)
 
+// DateFormat requires the text to parse with one of layouts and format back unchanged.
+//
+//	rule.Field(&f.Start, rule.DateFormat("02/01/2006"))
 func DateFormat(layouts ...string) Check {
 	return Check{
 		name: "date_format",
@@ -56,27 +68,50 @@ func DateFormat(layouts ...string) Check {
 	}
 }
 
+// After requires the field date to be later than other.
+// other may be a time.Time or a pointer to another date field; both values must use the same form.
+// It panics if other is zero or not a usable field pointer.
+//
+//	rule.Field(&f.End, rule.After(&f.Start))
 func After(other any) Check { return dated("after", other, func(o int) bool { return o > 0 }) }
 
+// AfterOrEqual requires the field date to be later than or equal to other.
+// It panics if other is zero or not a usable field pointer.
+//
+//	rule.Field(&f.End, rule.AfterOrEqual(&f.Start))
 func AfterOrEqual(other any) Check {
 	return dated("after_or_equal", other, func(o int) bool { return o >= 0 })
 }
 
+// Before requires the field date to be earlier than other.
+// It panics if other is zero or not a usable field pointer.
+//
+//	rule.Field(&f.Start, rule.Before(&f.End))
 func Before(other any) Check { return dated("before", other, func(o int) bool { return o < 0 }) }
 
+// BeforeOrEqual requires the field date to be earlier than or equal to other.
+// It panics if other is zero or not a usable field pointer.
+//
+//	rule.Field(&f.Start, rule.BeforeOrEqual(&f.End))
 func BeforeOrEqual(other any) Check {
 	return dated("before_or_equal", other, func(o int) bool { return o <= 0 })
 }
 
+// DateEquals requires the field date to equal other in the same calendar or timestamp form.
+// It panics if other is zero or not a usable field pointer.
+//
+//	rule.Field(&f.End, rule.DateEquals(&f.Start))
 func DateEquals(other any) Check {
 	return dated("date_equals", other, func(o int) bool { return o == 0 })
 }
 
+// moment records whether a date value is a calendar date or an instant.
 type moment struct {
 	t       time.Time
 	instant bool
 }
 
+// parseMoment prefers calendar dates and falls back to timestamps.
 func parseMoment(value any) (moment, bool) {
 	if t, ok := calendar(value); ok {
 		return moment{t: t}, true
@@ -85,6 +120,7 @@ func parseMoment(value any) (moment, bool) {
 	return moment{t: t, instant: true}, ok
 }
 
+// dated builds a date comparison against a fixed time.Time or a referenced field.
 func dated(name string, other any, passes func(order int) bool) Check {
 	if fixed, ok := other.(time.Time); ok {
 		if fixed.IsZero() {
@@ -119,6 +155,7 @@ func dated(name string, other any, passes func(order int) bool) Check {
 	}
 }
 
+// today builds a UTC calendar-date comparison evaluated at validation time.
 func today(name string, passes func(order int) bool) Check {
 	return Check{
 		name: name,
@@ -127,12 +164,13 @@ func today(name string, passes func(order int) bool) Check {
 			if !ok {
 				return false
 			}
-			today := time.Now().UTC().Format(time.DateOnly)
-			return passes(strings.Compare(value.t.UTC().Format(time.DateOnly), today))
+			day := time.Now().UTC().Format(time.DateOnly)
+			return passes(strings.Compare(value.t.UTC().Format(time.DateOnly), day))
 		},
 	}
 }
 
+// calendar accepts a time.Time at 00:00:00 or a YYYY-MM-DD string.
 func calendar(value any) (time.Time, bool) {
 	if t, ok := value.(time.Time); ok {
 		return t, t.Hour() == 0 && t.Minute() == 0 && t.Second() == 0
@@ -145,6 +183,7 @@ func calendar(value any) (time.Time, bool) {
 	return t, err == nil
 }
 
+// instant accepts any time.Time or an RFC 3339 string.
 func instant(value any) (time.Time, bool) {
 	if t, ok := value.(time.Time); ok {
 		return t, true
@@ -157,6 +196,7 @@ func instant(value any) (time.Time, bool) {
 	return t, err == nil
 }
 
+// stringValue accepts both string and defined string types.
 func stringValue(value any) (string, bool) {
 	if text, ok := value.(string); ok {
 		return text, true

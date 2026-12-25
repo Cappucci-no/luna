@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -19,21 +20,27 @@ import (
 	"github.com/Cappucci-no/luna/validation"
 )
 
+// DecodeOptions controls request decoding. Its zero value uses the decoder defaults.
+type DecodeOptions struct {
+	// DisallowUnknownJSONFields rejects JSON object members without a matching destination field.
+	DisallowUnknownJSONFields bool
+}
+
 // Bind binds the request body based on its Content-Type.
 //
 //	user, err := c.Req.Bind[User]()
-func (r *Request) Bind[T any]() (T, error) {
+func (r *Request) Bind[T any](options ...DecodeOptions) (T, error) {
 	var v T
-	err := r.BindInto(&v)
+	err := r.BindInto(&v, options...)
 	return v, err
 }
 
 // BindJSON binds the JSON request body.
 //
 //	user, err := c.Req.BindJSON[User]()
-func (r *Request) BindJSON[T any]() (T, error) {
+func (r *Request) BindJSON[T any](options ...DecodeOptions) (T, error) {
 	var v T
-	err := r.BindJSONInto(&v)
+	err := r.BindJSONInto(&v, options...)
 	return v, err
 }
 
@@ -48,10 +55,10 @@ func (r *Request) BindXML[T any]() (T, error) {
 
 // BindForm binds the form values and uploaded files.
 //
-//	form, err := c.Req.BindForm[Form]()
-func (r *Request) BindForm[T any]() (T, error) {
+//	form, err := c.Req.BindForm[Form](rest.FormOptions{MaxMemory: 1 << 20})
+func (r *Request) BindForm[T any](options ...FormOptions) (T, error) {
 	var v T
-	err := r.BindFormInto(&v)
+	err := r.BindFormInto(&v, options...)
 	return v, err
 }
 
@@ -94,9 +101,9 @@ func (r *Request) BindCookie[T any]() (T, error) {
 // Validate binds and validates the request body.
 //
 //	user, err := c.Req.Validate[User]()
-func (r *Request) Validate[T any]() (T, error) {
+func (r *Request) Validate[T any](options ...DecodeOptions) (T, error) {
 	var v T
-	err := r.ValidateInto(&v)
+	err := r.ValidateInto(&v, options...)
 	return v, err
 }
 
@@ -104,7 +111,7 @@ func (r *Request) Validate[T any]() (T, error) {
 //
 //	var user User
 //	err := c.Req.BindInto(&user)
-func (r *Request) BindInto(v any) error {
+func (r *Request) BindInto(v any, options ...DecodeOptions) error {
 	mediaType, err := r.mediaType()
 	if err != nil {
 		return err
@@ -112,12 +119,12 @@ func (r *Request) BindInto(v any) error {
 
 	switch {
 	case mediaType == "application/json", strings.HasSuffix(mediaType, "+json"):
-		return r.BindJSONInto(v)
+		return r.BindJSONInto(v, options...)
 	case mediaType == "application/xml", mediaType == "text/xml",
 		strings.HasSuffix(mediaType, "+xml"):
 		return r.BindXMLInto(v)
 	case mediaType == "application/x-www-form-urlencoded", mediaType == "multipart/form-data":
-		return r.bindForm(v, mediaType)
+		return r.bindForm(v, mediaType, FormOptions{})
 	default:
 		return errUnsupportedMediaType
 	}
@@ -127,9 +134,13 @@ func (r *Request) BindInto(v any) error {
 //
 //	var user User
 //	err := c.Req.BindJSONInto(&user)
-func (r *Request) BindJSONInto(v any) error {
+func (r *Request) BindJSONInto(v any, options ...DecodeOptions) error {
 	dec := json.NewDecoder(r.Body())
-	if r.disallowUnknownJSONFields {
+	var decode DecodeOptions
+	for _, option := range options {
+		decode = option
+	}
+	if decode.DisallowUnknownJSONFields {
 		dec.DisallowUnknownFields()
 	}
 
@@ -185,8 +196,8 @@ func (r *Request) BindXMLInto(v any) error {
 //
 //	var form Form
 //	err := c.Req.BindFormInto(&form)
-func (r *Request) BindFormInto(v any) error {
-	return r.bindForm(v, "")
+func (r *Request) BindFormInto(v any, options ...FormOptions) error {
+	return r.bindForm(v, "", resolveFormOptions(options))
 }
 
 // BindPathInto binds the path parameters into v.
@@ -198,6 +209,7 @@ func (r *Request) BindPathInto(v any) error {
 		if value := r.Param(name); value != "" {
 			return []string{value}
 		}
+
 		return nil
 	})
 }
@@ -211,6 +223,7 @@ func (r *Request) BindQueryInto(v any) error {
 	if err != nil {
 		return err
 	}
+
 	return bindFields(v, "query", func(key string) []string {
 		return values[key]
 	})
@@ -243,8 +256,8 @@ func (r *Request) BindCookieInto(v any) error {
 //
 //	var user User
 //	err := c.Req.ValidateInto(&user)
-func (r *Request) ValidateInto(v any) error {
-	if err := r.BindInto(v); err != nil {
+func (r *Request) ValidateInto(v any, options ...DecodeOptions) error {
+	if err := r.BindInto(v, options...); err != nil {
 		return err
 	}
 
@@ -261,8 +274,8 @@ func (r *Request) ValidateInto(v any) error {
 }
 
 // bindForm reuses the media type already parsed by BindInto.
-func (r *Request) bindForm(v any, mediaType string) error {
-	form, err := r.form(mediaType)
+func (r *Request) bindForm(v any, mediaType string, options FormOptions) error {
+	form, err := r.form(mediaType, options)
 	if err != nil {
 		return err
 	}
@@ -283,6 +296,7 @@ func (r *Request) mediaType() (string, error) {
 	if err != nil {
 		return "", Error{Status: http.StatusUnsupportedMediaType, Err: err}
 	}
+
 	return typ, nil
 }
 
@@ -310,6 +324,44 @@ func bindFields(v any, tag string, lookup func(string) []string) error {
 	}
 
 	return nil
+}
+
+// bindUploads attaches uploaded files to exported struct fields by form or json name.
+func bindUploads(v any, files map[string][]*multipart.FileHeader) {
+	rv := reflect.ValueOf(v).Elem()
+	t := rv.Type()
+
+	for i := 0; i < rv.NumField(); i++ {
+		f := t.Field(i)
+		if !f.IsExported() {
+			continue
+		}
+
+		name := f.Tag.Get("form")
+		if name == "" {
+			name, _, _ = strings.Cut(f.Tag.Get("json"), ",")
+		}
+		if name == "" || name == "-" {
+			continue
+		}
+
+		headers := files[name]
+		if len(headers) == 0 {
+			continue
+		}
+
+		fv := rv.Field(i)
+		switch fv.Type() {
+		case reflect.TypeFor[*Upload]():
+			fv.Set(reflect.ValueOf(NewUpload(headers[0])))
+		case reflect.TypeFor[[]*Upload]():
+			uploads := make([]*Upload, len(headers))
+			for j, header := range headers {
+				uploads[j] = NewUpload(header)
+			}
+			fv.Set(reflect.ValueOf(uploads))
+		}
+	}
 }
 
 // bindValue converts and assigns values to rv.

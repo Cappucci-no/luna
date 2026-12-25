@@ -29,6 +29,14 @@ including empty strings. Earlier loads win over later ones. Expansion checks
 the process first, then earlier file entries. Load changes the whole process.
 Use `env.ReadFile(path)` to parse without exporting. Tests using `t.Setenv`
 must run serially. Separate applications can use different Configure callbacks.
+Request behavior belongs to the component that implements it. Pass
+`middleware.BodyLimit`, `middleware.Timeout`, and other global middleware in
+`rest.Options.Middleware` when constructing the engine. Error mappings, panic
+recovery, and access logging are opt-in middleware in that same chain. Configure
+an individual decoding call with
+`rest.FormOptions` or `rest.DecodeOptions`. The REST engine has no default limit
+family or runtime `Configure` callback; bounds belong to middleware position or
+an individual binding call.
 
 ## Errors and migration
 
@@ -58,9 +66,13 @@ func newServices(rt luna.Runtime) (*Services, error) {
 ```
 
 Services receive the resolved configuration through rt.Config(). Register
-cleanup with rt.OnShutdown. Builder errors trigger cleanup. Server and REST
-validation failures prevent service construction. Run and Serve return startup
-errors. Direct ServeHTTP reports 503. Use os.LookupEnv to check for presence.
+cleanup with rt.OnShutdown. Builder errors trigger cleanup. Server and application
+log configuration failures prevent service construction. Run and Serve return
+startup errors. Direct ServeHTTP reports 503. `rest.New` panics for more than one
+`rest.Options`, an invalid proxy entry, nil or invalid global middleware, or an
+invalid error middleware. Invalid route declarations are reported during application startup, before services are built; a
+standalone engine answers 503 on the first request and keeps answering 503 when
+compilation fails. Use os.LookupEnv to check for presence.
 
 ## Moving off config/preset
 
@@ -74,7 +86,7 @@ For independent applications or parallel tests, pass configuration values
 directly to Configure. ReadFile returns a map without exporting it. Variable
 expansion still consults the process. Use literal values in fully isolated tests.
 
-The hello app maps 18 settings directly in Configure. The first malformed
+The hello app reads its settings directly through env. The first malformed
 typed value stops New with a panic naming the key. Luna does not recover
 configuration panics. For recoverable errors, use env.Value before calling
 New and combine errors in the application if needed. Server and REST range
@@ -87,10 +99,9 @@ checks stay with their owning components.
 | App | APP_NAME, APP_ENV, APP_URL | String |
 | App | APP_DEBUG | Boolean |
 | Server | SERVER_HOST, SERVER_PORT | Host and decimal port |
-| Server | SERVER_SHUTDOWN_TIMEOUT, SERVER_BODY_TIMEOUT, REST_TIMEOUT | Whole seconds or Go durations such as 250ms and 5s |
+| Server | SERVER_SHUTDOWN_TIMEOUT | Whole seconds or Go durations such as 250ms and 5s |
 | Server | SERVER_MAX_CONNECTIONS | Integer count |
-| REST | SERVER_MAX_FILE_UPLOADS, SERVER_MAX_INPUT_VARS | Integer counts |
-| REST | REST_MAX_BODY_BYTES, REST_MAX_UPLOAD_BYTES, REST_MULTIPART_MEMORY | Decimal bytes |
-| REST | REST_DISALLOW_UNKNOWN_JSON_FIELDS | Boolean |
+| REST middleware | REST_TIMEOUT | Go duration such as 250ms or 5s |
+| REST middleware | REST_MAX_BODY_BYTES | Decimal bytes |
 | Logging | LOG_LEVEL | slog level such as debug, info, warn or error |
 | Logging | LOG_FORMAT | text, json or pretty |

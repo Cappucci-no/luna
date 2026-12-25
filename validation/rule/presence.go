@@ -6,43 +6,50 @@ import (
 	"github.com/Cappucci-no/luna/validation"
 )
 
-var Required = Check{name: "required", implicit: true, fail: func(f validation.Field) (bool, map[string]string) {
-	return f.Present, nil
-}}
+var (
+	// Required requires the field to be present with a non-blank value.
+	Required = Check{name: "required", implicit: true, fail: func(f validation.Field) (bool, map[string]string) {
+		return f.Present, nil
+	}}
 
-var Present = Check{name: "present", implicit: true, fail: func(f validation.Field) (bool, map[string]string) {
-	return f.Present, nil
-}}
+	// Present requires the field to be present with a non-blank value.
+	Present = Check{name: "present", implicit: true, fail: func(f validation.Field) (bool, map[string]string) {
+		return f.Present, nil
+	}}
 
-var Filled = Check{name: "filled", fail: func(f validation.Field) (bool, map[string]string) {
-	return f.Present, nil
-}}
+	// Filled accepts present values; the validator skips absent or blank fields before it runs.
+	Filled = Check{name: "filled", fail: func(f validation.Field) (bool, map[string]string) {
+		return f.Present, nil
+	}}
 
-var Accepted = Check{name: "accepted", implicit: true, fail: func(f validation.Field) (bool, map[string]string) {
-	switch v := f.Value.(type) {
-	case bool:
-		return v, nil
-	case string:
-		return truthy(v), nil
-	}
-	if n, ok := f.Numeric(); ok {
-		return n == 1, nil
-	}
-	return false, nil
-}}
+	// Accepted requires true, numeric 1, or the text "yes", "on", "1", or "true".
+	Accepted = Check{name: "accepted", implicit: true, fail: func(f validation.Field) (bool, map[string]string) {
+		switch v := f.Value.(type) {
+		case bool:
+			return v, nil
+		case string:
+			return truthy(v), nil
+		}
+		if n, ok := f.Numeric(); ok {
+			return n == 1, nil
+		}
+		return false, nil
+	}}
 
-var Declined = Check{name: "declined", implicit: true, fail: func(f validation.Field) (bool, map[string]string) {
-	switch v := f.Value.(type) {
-	case bool:
-		return !v, nil
-	case string:
-		return falsy(v), nil
-	}
-	if n, ok := f.Numeric(); ok {
-		return n == 0, nil
-	}
-	return false, nil
-}}
+	// Declined requires false, numeric 0, or the text "no", "off", "0", or "false".
+	Declined = Check{name: "declined", implicit: true, fail: func(f validation.Field) (bool, map[string]string) {
+		switch v := f.Value.(type) {
+		case bool:
+			return !v, nil
+		case string:
+			return falsy(v), nil
+		}
+		if n, ok := f.Numeric(); ok {
+			return n == 0, nil
+		}
+		return false, nil
+	}}
+)
 
 func truthy(text string) bool {
 	switch text {

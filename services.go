@@ -8,17 +8,18 @@ import (
 	"github.com/Cappucci-no/luna/rest"
 )
 
-// Runtime exposes application dependencies and shutdown hooks during startup.
+// A Runtime exposes the application logger, resolved configuration, and shutdown hooks
+// during startup.
 type Runtime interface {
 	Logger() *slog.Logger
-
 	Config() Config
-
 	OnShutdown(hook func(context.Context) error)
 }
 
-// ServicesBuilder builds the services shared by all requests.
+// A ServicesBuilder builds the services shared by all requests.
 type ServicesBuilder func(Runtime) (any, error)
+
+type servicesKey struct{}
 
 // Services adapts a typed constructor for Options.Services.
 //
@@ -29,10 +30,15 @@ func Services[T any](build func(Runtime) (T, error)) ServicesBuilder {
 	}
 }
 
-type servicesKey struct{}
+// ServicesOf returns the application services if they have type T.
+//
+//	services, ok := luna.ServicesOf[*Services](c)
+func ServicesOf[T any](c *rest.Context) (T, bool) {
+	services, ok := c.Req.Context().Value(servicesKey{}).(T)
+	return services, ok
+}
 
-// buildServices runs after route compilation and before the first request.
-// A builder that wires dependencies directly leaves the request scope empty.
+// buildServices runs once and publishes a non-nil service graph to requests.
 func (app *App) buildServices() error {
 	if app.builder == nil {
 		return nil
@@ -44,18 +50,8 @@ func (app *App) buildServices() error {
 	}
 
 	if services != nil {
-		app.kernel.Scope = func(req *rest.Request) context.Context {
-			return context.WithValue(req.Context(), servicesKey{}, services)
-		}
+		app.services = services
 	}
 
 	return nil
-}
-
-// ServicesOf returns the application services if they have type T.
-//
-//	services, ok := luna.ServicesOf[*Services](c)
-func ServicesOf[T any](c *rest.Context) (T, bool) {
-	services, ok := c.Req.Context().Value(servicesKey{}).(T)
-	return services, ok
 }

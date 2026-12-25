@@ -8,25 +8,29 @@ import (
 
 var errNilRouter = errors.New("rest: router is uninitialized")
 
-type dispatcher struct {
-	mux *http.ServeMux
-}
+type (
+	dispatcher struct {
+		mux *http.ServeMux
+	}
 
-type match struct {
-	route   *Route
-	handler Handler
-}
+	match struct {
+		route   *Route
+		handler Handler
+	}
 
+	probe struct {
+		header  http.Header
+		matched *match
+		status  int
+	}
+)
+
+// ServeHTTP records the matched route on the router probe.
 func (m *match) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	w.(*probe).matched = m
 }
 
-type probe struct {
-	header  http.Header
-	matched *match
-	status  int
-}
-
+// Header returns the probe's header map, allocating it on first use.
 func (p *probe) Header() http.Header {
 	if p.header == nil {
 		p.header = make(http.Header)
@@ -35,12 +39,14 @@ func (p *probe) Header() http.Header {
 	return p.header
 }
 
+// WriteHeader records the first status emitted by ServeMux.
 func (p *probe) WriteHeader(status int) {
 	if p.status == 0 {
 		p.status = status
 	}
 }
 
+// Write records the implicit status produced by a matching ServeMux handler.
 func (p *probe) Write(body []byte) (int, error) {
 	if p.status == 0 {
 		p.status = http.StatusOK
@@ -49,8 +55,8 @@ func (p *probe) Write(body []byte) (int, error) {
 	return len(body), nil
 }
 
-// compile validates the declarations, builds the route pipelines, registers
-// them with a private ServeMux, and returns the dispatcher entry point.
+// compile validates the routes and builds the dispatcher Handler.
+// On success it consumes the route table and freezes registration.
 func (t *table) compile() (Handler, error) {
 	var problems []error
 	names := make(map[string]*Route)
@@ -74,16 +80,15 @@ func (t *table) compile() (Handler, error) {
 			problems = append(problems, fmt.Errorf("route %s has no handler", route.pattern()))
 			continue
 		}
-		if route.timeout != nil && *route.timeout < 0 {
-			problems = append(problems, fmt.Errorf("route %s has a negative timeout", route.pattern()))
-			continue
-		}
 		if err := validateChain(route.chain); err != nil {
 			problems = append(problems, fmt.Errorf("route %s middleware: %w", route.pattern(), err))
 			continue
 		}
 
-		handler := route.handler.Through(route.chain...)
+		handler := route.handler
+		if len(route.chain) > 0 {
+			handler = handler.compose(route.chain)
+		}
 		entry := &match{route: route, handler: handler}
 		if err := registerRoute(d.mux, route.pattern(), entry); err != nil {
 			problems = append(problems, err)
@@ -100,28 +105,7 @@ func (t *table) compile() (Handler, error) {
 	return t.handler, nil
 }
 
-func validateChain(chain Chain) error {
-	for i, middleware := range chain {
-		if middleware == nil {
-			return fmt.Errorf("middleware %d is nil", i)
-		}
-	}
-
-	return nil
-}
-
-func registerRoute(mux *http.ServeMux, pattern string, handler http.Handler) (err error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("route %q: %v", pattern, recovered)
-		}
-	}()
-
-	mux.Handle(pattern, handler)
-
-	return nil
-}
-
+// dispatch resolves a request to a route, redirect, or classified HTTP error.
 func (d *dispatcher) dispatch(c *Context) error {
 	p := &c.probe
 	// A middleware may dispatch again on the same context.
@@ -132,21 +116,9 @@ func (d *dispatcher) dispatch(c *Context) error {
 	p.matched = nil
 	d.mux.ServeHTTP(p, c.Req.raw)
 
-	config := c.kernel.config()
 	if matched := p.matched; matched != nil {
-		timeout := config.Timeout
-		if matched.route.timeout != nil {
-			timeout = *matched.route.timeout
-		}
-		c.applyPolicy(config.Limits.merge(matched.route.limits), timeout)
-
 		return matched.handler(c)
 	}
-
-	// Misses have no route handler, but global middleware still runs around
-	// dispatch and may inspect the request after next returns. Apply the base
-	// limits and make the body available only now.
-	c.applyPolicy(config.Limits, config.Timeout)
 
 	status := p.status
 	switch status {
@@ -170,4 +142,17 @@ func (d *dispatcher) dispatch(c *Context) error {
 	}
 
 	return errNotFound
+}
+
+// registerRoute registers pattern on mux and returns ServeMux conflicts as errors.
+func registerRoute(mux *http.ServeMux, pattern string, handler http.Handler) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("route %q: %v", pattern, recovered)
+		}
+	}()
+
+	mux.Handle(pattern, handler)
+
+	return nil
 }

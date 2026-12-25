@@ -10,11 +10,13 @@ func (r *run) message(field Field, failure *Failure) string {
 	if !strings.ContainsRune(text, ':') {
 		return text
 	}
+
 	index, position, hasPos := field.Position()
 	return replaceMessage(text, field.Label(), index, position, hasPos, failure.Replace)
 }
 
-func replaceMessage(text, label, index, position string, hasPos bool, extra map[string]string) string {
+// replaceMessage substitutes known placeholders, preferring the longest match at each colon.
+func replaceMessage(text, label, index, position string, hasPos bool, replacements map[string]string) string {
 	var b strings.Builder
 	last := 0
 	for i := 0; i < len(text); {
@@ -41,7 +43,7 @@ func replaceMessage(text, label, index, position string, hasPos bool, extra map[
 				bestLen, bestVal = 5, index
 			}
 		}
-		for name, value := range extra {
+		for name, value := range replacements {
 			if len(name) >= bestLen && strings.HasPrefix(rest, name) {
 				bestLen, bestVal = len(name), value
 			}
@@ -85,6 +87,7 @@ func upperFirst(text string) string {
 	return strings.ToUpper(text)
 }
 
+// messages stores built-in message templates by rule or rule.kind.
 var messages = map[string]string{
 	"accepted":         "The :attribute field must be accepted.",
 	"after":            "The :attribute field must be a date after :date.",

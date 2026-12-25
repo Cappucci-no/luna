@@ -7,10 +7,13 @@ import (
 )
 
 var (
-	ErrNotFound  = errors.New("user not found")
+	// ErrNotFound reports a missing user.
+	ErrNotFound = errors.New("user not found")
+	// ErrDuplicate reports an email already in use.
 	ErrDuplicate = errors.New("user already exists")
 )
 
+// A User is the public representation of a stored user.
 type User struct {
 	ID    string `json:"id"`
 	Name  string `json:"name"`
@@ -34,6 +37,7 @@ func (s *Store) Find(id string) (User, error) {
 	if !ok {
 		return User{}, ErrNotFound
 	}
+
 	return u, nil
 }
 
@@ -55,5 +59,6 @@ func (s *Store) Create(name, email string) (User, error) {
 		s.users = make(map[string]User)
 	}
 	s.users[u.ID] = u
+
 	return u, nil
 }

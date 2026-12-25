@@ -9,14 +9,28 @@ import (
 	"github.com/Cappucci-no/luna/validation/rule"
 )
 
+type createUser struct {
+	Name     string   `json:"name"`
+	Email    string   `json:"email"`
+	Password string   `json:"password"`
+	Birthday string   `json:"birthday"`
+	Website  string   `json:"website"`
+	Roles    []string `json:"roles"`
+	Terms    bool     `json:"terms"`
+}
+
+type avatarForm struct {
+	Title  string       `json:"title" form:"title"`
+	Avatar *rest.Upload `json:"avatar" form:"avatar"`
+}
+
 // Register binds the application's store to its HTTP handlers.
 //
-//	routes.Register(app.Router, users)
+//	routes.Register(engine.Router, new(user.Store))
 func Register(r *rest.Router, users *user.Store) {
 	r.Get("/health", func(c *rest.Context) error {
 		return c.Text("ok")
 	})
-	
 
 	r.Get("/users/{id}", func(c *rest.Context) error {
 		found, err := users.Find(c.Req.Param("id"))
@@ -69,31 +83,16 @@ func Register(r *rest.Router, users *user.Store) {
 	r.Prefix("/v1").Group(V1)
 }
 
-type createUser struct {
-	Name     string   `json:"name"`
-	Email    string   `json:"email"`
-	Password string   `json:"password"`
-	Birthday string   `json:"birthday"`
-	Website  string   `json:"website"`
-	Roles    []string `json:"roles"`
-	Terms    bool     `json:"terms"`
-}
-
-func (f *createUser) Rules() validation.Rules {
-	return validation.For(f,
-		rule.Field(&f.Name, rule.Required, rule.Max(50)),
-		rule.Field(&f.Email, rule.Required, rule.Email),
-		rule.Field(&f.Password, rule.Required, rule.Password.Min(8).MixedCase().Numbers()),
-		rule.Field(&f.Birthday, rule.Required, rule.Date, rule.BeforeToday),
-		rule.Field(&f.Website, rule.URL),
-		rule.Field(&f.Roles, rule.Each(rule.In("admin", "editor", "viewer"))),
-		rule.Field(&f.Terms, rule.Accepted),
+func (u *createUser) Rules() validation.Rules {
+	return validation.For(u,
+		rule.Field(&u.Name, rule.Required, rule.Max(50)),
+		rule.Field(&u.Email, rule.Required, rule.Email),
+		rule.Field(&u.Password, rule.Required, rule.Password.Min(8).MixedCase().Numbers()),
+		rule.Field(&u.Birthday, rule.Required, rule.Date, rule.BeforeToday),
+		rule.Field(&u.Website, rule.URL),
+		rule.Field(&u.Roles, rule.Each(rule.In("admin", "editor", "viewer"))),
+		rule.Field(&u.Terms, rule.Accepted),
 	)
-}
-
-type avatarForm struct {
-	Title  string       `json:"title" form:"title"`
-	Avatar *rest.Upload `json:"avatar" form:"avatar"`
 }
 
 func (f *avatarForm) Rules() validation.Rules {

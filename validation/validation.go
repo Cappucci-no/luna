@@ -12,39 +12,72 @@ import (
 	"strings"
 )
 
-type Rule interface {
-	Validate(ctx context.Context, field Field) error
-}
+type (
+	// Rule validates one field.
+	Rule interface {
+		Validate(ctx context.Context, field Field) error
+	}
 
-type File interface {
-	Name() string
+	// File describes an uploaded file exposed to validation rules.
+	File interface {
+		Name() string
+		Size() int64
+		ContentType() string
+		Extension() string
+	}
 
-	Size() int64
+	// Failure records a rule failure before its message is formatted.
+	Failure struct {
+		Rule    string
+		Message string
+		Replace map[string]string
+	}
 
-	ContentType() string
+	// FieldError groups the messages recorded for one field path.
+	FieldError struct {
+		Field    string
+		Messages []string
+	}
 
-	Extension() string
-}
+	// Errors groups validation messages by field path.
+	Errors []FieldError
 
-type Failure struct {
-	Rule string
+	// Validator holds compiled rules for repeated input validation.
+	Validator struct {
+		Rules Rules
+	}
 
-	Message string
+	// Input holds the validation target and optional data for partial validation.
+	Input struct {
+		Target any
+		Data   map[string]any
+	}
 
-	Replace map[string]string
-}
+	run struct {
+		rules   Rules
+		partial bool
+		lookup  func(path string) (any, bool)
+	}
 
+	fieldTarget struct {
+		path  string
+		typ   reflect.Type
+		label string
+		index int
+	}
+)
+
+// MaxError is the maximum number of field entries validation collects before stopping.
+const MaxError = 128
+
+// Error returns the failure message or a fallback naming the failed rule.
 func (f *Failure) Error() string {
 	return cmp.Or(f.Message, "the "+f.Rule+" rule failed")
 }
 
-type FieldError struct {
-	Field    string
-	Messages []string
-}
-
-type Errors []FieldError
-
+// Messages returns the messages recorded for path, or nil if none exist.
+//
+//	messages := failures.Messages("email")
 func (e Errors) Messages(path string) []string {
 	for _, field := range e {
 		if field.Field == path {
@@ -54,8 +87,14 @@ func (e Errors) Messages(path string) []string {
 	return nil
 }
 
-func (e Errors) Any() bool { return len(e) > 0 }
+// Any reports whether validation recorded any field errors.
+//
+//	hasErrors := failures.Any()
+func (e Errors) Any() bool {
+	return len(e) > 0
+}
 
+// Error returns a summary of the validation failures.
 func (e Errors) Error() string {
 	if len(e) == 0 {
 		return "validation failed"
@@ -63,6 +102,9 @@ func (e Errors) Error() string {
 	return "validation failed: " + e[0].Field
 }
 
+// Add appends a message for path, creating the field entry when needed.
+//
+//	failures.Add("email", "is invalid")
 func (e *Errors) Add(path, message string) {
 	for i := range *e {
 		if (*e)[i].Field == path {
@@ -73,6 +115,7 @@ func (e *Errors) Add(path, message string) {
 	*e = append(*e, FieldError{Field: path, Messages: []string{message}})
 }
 
+// MarshalJSON implements json.Marshaler.
 func (e Errors) MarshalJSON() ([]byte, error) {
 	var b strings.Builder
 	b.WriteByte('{')
@@ -96,18 +139,10 @@ func (e Errors) MarshalJSON() ([]byte, error) {
 	return []byte(b.String()), nil
 }
 
-const MaxError = 128
-
-type Validator struct {
-	Rules Rules
-}
-
-type Input struct {
-	Target any
-
-	Data map[string]any
-}
-
+// Validate checks in using v.Rules, or the target's Rules method when v.Rules is unset.
+// A non-nil error reports invalid input or a rule execution error.
+//
+//	failures, err := v.Validate(ctx, validation.Input{Target: &user})
 func (v Validator) Validate(ctx context.Context, in Input) (Errors, error) {
 	run, err := newRun(v.Rules, in)
 	if err != nil {
@@ -116,6 +151,10 @@ func (v Validator) Validate(ctx context.Context, in Input) (Errors, error) {
 	return run.check(ctx)
 }
 
+// Validate checks target using explicit fields or its Rules method.
+// It panics if target is nil.
+//
+//	failures, err := validation.Validate(ctx, &user, rule.Field(&user.Email, rule.Required))
 func Validate[S any](ctx context.Context, target *S, fields ...FieldRules) (Errors, error) {
 	if target == nil {
 		panic(fmt.Sprintf("validation: Validate requires a non-nil pointer, not nil %T", target))
@@ -127,12 +166,7 @@ func Validate[S any](ctx context.Context, target *S, fields ...FieldRules) (Erro
 	return v.Validate(ctx, Input{Target: target})
 }
 
-type run struct {
-	rules   Rules
-	partial bool
-	lookup  func(path string) (any, bool)
-}
-
+// newRun requires Target and uses non-nil Data for partial lookups.
 func newRun(rules Rules, in Input) (*run, error) {
 	if in.Target == nil {
 		return nil, errors.New("validation: Input.Target is required")
@@ -148,6 +182,7 @@ func newRun(rules Rules, in Input) (*run, error) {
 		}
 		r.lookup = func(path string) (any, bool) { return lookupStruct(target, path) }
 	}
+
 	if r.rules.fields == nil {
 		if provider, ok := in.Target.(interface{ Rules() Rules }); ok {
 			r.rules = provider.Rules()
@@ -156,6 +191,7 @@ func newRun(rules Rules, in Input) (*run, error) {
 	return r, nil
 }
 
+// check collects unique messages per path and stops at MaxError field entries.
 func (r *run) check(ctx context.Context) (Errors, error) {
 	var failed Errors
 	for _, spec := range r.rules.fields {
@@ -175,9 +211,12 @@ func (r *run) check(ctx context.Context) (Errors, error) {
 			}
 		}
 	}
+
 	return failed, nil
 }
 
+// checkField skips absent optional fields, runs implicit rules on absent fields in full input,
+// and stops after failures for implicit or bailed rules.
 func (r *run) checkField(ctx context.Context, field Field, spec fieldRuleSpec) ([]string, error) {
 	var messages []string
 	for _, rule := range spec.rules {
@@ -205,6 +244,7 @@ func (r *run) checkField(ctx context.Context, field Field, spec fieldRuleSpec) (
 			break
 		}
 	}
+
 	return messages, nil
 }
 
@@ -222,6 +262,7 @@ func (r *run) field(target fieldTarget) Field {
 	if target.index >= 0 {
 		field.index, field.hasPos = target.index, true
 	}
+
 	return field
 }
 
@@ -232,9 +273,11 @@ func (r *run) expand(pattern string) []fieldTarget {
 	}
 	var result []fieldTarget
 	r.expandInto(strings.Split(pattern, "."), nil, label, &result)
+
 	return result
 }
 
+// expandInto resolves wildcard segments, inheriting the wildcard label and indexing matched elements.
 func (r *run) expandInto(segments, prefix []string, label string, out *[]fieldTarget) {
 	if len(segments) == 0 {
 		path := strings.Join(prefix, ".")
@@ -279,13 +322,6 @@ func (r *run) expandInto(segments, prefix []string, label string, out *[]fieldTa
 		sub := append(slices.Clip(prefix), strconv.Itoa(i))
 		r.expandInto(rest, sub, label, out)
 	}
-}
-
-type fieldTarget struct {
-	path  string
-	typ   reflect.Type
-	label string
-	index int
 }
 
 func extractFailures(err error) ([]*Failure, bool) {

@@ -22,11 +22,6 @@ func RequestIDFrom(ctx context.Context) string {
 	return id
 }
 
-// withRequestID attaches id to ctx for RequestIDFrom.
-func withRequestID(ctx context.Context, id string) context.Context {
-	return context.WithValue(ctx, requestIDKey{}, id)
-}
-
 // RequestID preserves a reasonable incoming request ID or generates a new one.
 // It stores the ID in the request context and echoes it in the response header.
 //
@@ -44,6 +39,12 @@ func RequestID() rest.Middleware {
 	}
 }
 
+// withRequestID stores id as the request ID value in ctx.
+func withRequestID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, requestIDKey{}, id)
+}
+
+// generateRequestID returns a random 128-bit request ID in hexadecimal.
 func generateRequestID() string {
 	var id [16]byte
 	_, _ = rand.Read(id[:])
@@ -58,8 +59,8 @@ func isReasonableID(id string) bool {
 
 	for i := 0; i < len(id); i++ {
 		c := id[i]
-		alphanumeric := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-		if !alphanumeric && c != '-' && c != '_' && c != '.' && c != ':' {
+		alnum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !alnum && c != '-' && c != '_' && c != '.' && c != ':' {
 			return false
 		}
 	}
