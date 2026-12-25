@@ -304,8 +304,8 @@ func TestEngineFinalizesOnFirstRequest(t *testing.T) {
 	const freezeMessage = "rest: routes must be registered before Router.Handler freezes the table"
 
 	var calls atomic.Int32
-	engine := newEngine(testOptions{Middleware: func(chain *rest.Chain) {
-		chain.Append(func(c *rest.Context, next rest.Handler) error {
+	engine := newEngine(testOptions{Middleware: func(chain *[]rest.Middleware) {
+		*chain = append(*chain, func(c *rest.Context, next rest.Handler) error {
 			calls.Add(1)
 			return next(c)
 		})
@@ -445,8 +445,8 @@ func TestEngineCompilationFailureModes(t *testing.T) {
 				routeCalls   atomic.Int32
 				handlerCalls atomic.Int32
 			)
-			engine := newEngine(testOptions{Middleware: func(chain *rest.Chain) {
-				chain.Append(func(c *rest.Context, next rest.Handler) error {
+			engine := newEngine(testOptions{Middleware: func(chain *[]rest.Middleware) {
+				*chain = append(*chain, func(c *rest.Context, next rest.Handler) error {
 					globalCalls.Add(1)
 					return next(c)
 				})
@@ -538,7 +538,7 @@ func TestEngineGlobalErrorMiddleware(t *testing.T) {
 		Middleware: []rest.Middleware{
 			func(c *rest.Context, next rest.Handler) error {
 				err := next(c)
-				statuses = append(statuses, c.StatusCode())
+				statuses = append(statuses, c.Resp.StatusCode())
 				causes = append(causes, err)
 				return err
 			},
@@ -679,8 +679,8 @@ func TestEngineRequestPoolReusesContexts(t *testing.T) {
 		seen       []*rest.Context
 		wantHeader string
 	)
-	engine := newEngine(testOptions{Middleware: func(chain *rest.Chain) {
-		chain.Append(func(c *rest.Context, next rest.Handler) error {
+	engine := newEngine(testOptions{Middleware: func(chain *[]rest.Middleware) {
+		*chain = append(*chain, func(c *rest.Context, next rest.Handler) error {
 			if c.Get("leak") != nil {
 				return errors.New("context value leaked between requests")
 			}
@@ -1100,7 +1100,7 @@ func BenchmarkHTTPStdlibMiddlewareText(b *testing.B) {
 
 type testOptions struct {
 	Routes     func(*rest.Router)
-	Middleware func(*rest.Chain)
+	Middleware func(*[]rest.Middleware)
 	Errors     func(*rest.Errors)
 	Proxies    []string
 }
@@ -1111,12 +1111,12 @@ func newEngine(options ...testOptions) *rest.Engine {
 		opts = options[0]
 	}
 
-	var global rest.Chain
+	var global []rest.Middleware
 	if opts.Middleware != nil {
 		opts.Middleware(&global)
 	}
 	if opts.Errors != nil {
-		global.Append(middleware.Errors(opts.Errors))
+		global = append(global, middleware.Errors(opts.Errors))
 	}
 	engine := rest.New(rest.Options{
 		Proxies:    opts.Proxies,

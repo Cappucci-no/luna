@@ -9,9 +9,9 @@ app := rest.New(rest.Options{Middleware: []rest.Middleware{
         e.Map(user.ErrDuplicate, http.StatusConflict)
         e.Handler(func(c *rest.Context, err error) error {
             if errors.Is(err, user.ErrDuplicate) {
-                return c.Status(http.StatusConflict).JSON(map[string]string{
+                return c.JSON(map[string]string{
                     "message": "邮箱已注册",
-                })
+                }).Status(http.StatusConflict)
             }
 
             return rest.DefaultErrorHandler(c, err)
@@ -20,7 +20,7 @@ app := rest.New(rest.Options{Middleware: []rest.Middleware{
 }})
 ```
 
-`Map` 只声明错误到标准 4xx、5xx 状态的映射，`errors.Is` 匹配，注册顺序中第一个命中生效。`Handler` 为整个策略设置渲染器，接收错误链中的原始 error。渲染前策略已经设置好状态：`c.JSON(v)` 不写 `c.Status` 时保留该状态，显式状态可以覆盖。渲染器返回 nil 表示接受当前声明；没有声明响应时，提交已解析的状态和空正文。`Map` 的 nil 目标或非法状态、`Handler(nil)` 都在构造策略时 panic。
+`Map` 只声明错误到标准 4xx、5xx 状态的映射，`errors.Is` 匹配，注册顺序中第一个命中生效。`Handler` 为整个策略设置渲染器，接收错误链中的原始 error。渲染前策略已经设置好状态：`c.JSON(v)` 不设置显式状态时保留该状态，reply 的 `Status` 方法可以覆盖。渲染器返回 nil 表示接受当前声明；没有声明响应时，提交已解析的状态和空正文。`Map` 的 nil 目标或非法状态、`Handler(nil)` 都在构造策略时 panic。
 
 未写自定义渲染器，或渲染器调用 `DefaultErrorHandler` 时，使用内置安全 JSON。`http.StatusText` 决定消息，不输出 `err.Error()`。状态解析顺序为：`validation.Errors` 422，`context.DeadlineExceeded` 503，错误链中首个 `StatusCode() int` 给出的合法状态，请求超限 413 或读取超时 408，其他错误 500。验证失败额外携带字段错误。
 
@@ -29,8 +29,8 @@ app := rest.New(rest.Options{Middleware: []rest.Middleware{
 ```go
 app := rest.New(rest.Options{Middleware: []rest.Middleware{
     middleware.RequestID(),
-    middleware.Logger(middleware.LoggerConfig{}),
-    middleware.Recovery(middleware.RecoveryConfig{}),
+    middleware.Logger(),
+    middleware.Recovery(),
     middleware.Errors(func(e *rest.Errors) {
         e.Map(user.ErrNotFound, http.StatusNotFound)
     }),

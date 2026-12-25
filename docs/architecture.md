@@ -43,7 +43,7 @@
 | `engine.go` | `Options`、`New`、`Engine` 的生命周期、请求上下文池与响应提交 |
 | `router.go` | 路由声明、派生作用域和路由表 |
 | `dispatcher.go` | 路由编译、`ServeMux` 适配与分发 |
-| `handler.go` | `Handler`、`Middleware`、`Chain` 与标准 Handler 适配 |
+| `handler.go` | `Handler`、`Middleware` 与标准 Handler 适配 |
 | `context.go`、`request.go`、`response.go` | `Context` 接口、请求输入与响应状态机 |
 | `error.go` | 错误类型、策略、渲染与状态解析 |
 | `bind.go`、`form.go` | 数据与文件绑定、校验接入、表单解析与上传 |

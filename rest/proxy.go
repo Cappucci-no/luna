@@ -8,21 +8,19 @@ import (
 	"strings"
 )
 
-// Proxies describes the peers whose forwarding headers Luna trusts.
-// A zero Proxies trusts no peer.
-type Proxies struct {
+// proxies describes the peers whose forwarding headers Luna trusts.
+// A zero value trusts no peer.
+type proxies struct {
 	all      bool
 	networks []netip.Prefix
 }
 
-// ParseProxies parses trusted proxy IP addresses and CIDR prefixes.
+// parseProxies parses trusted proxy IP addresses and CIDR prefixes.
 // Blank entries are ignored, and "*" trusts every peer.
-//
-//	proxies, err := rest.ParseProxies("10.0.0.0/8", "192.168.1.10")
-func ParseProxies(proxies ...string) (Proxies, error) {
-	var parsed Proxies
+func parseProxies(entries ...string) (proxies, error) {
+	var parsed proxies
 
-	for _, raw := range proxies {
+	for _, raw := range entries {
 		value := strings.TrimSpace(raw)
 		if value == "" {
 			continue
@@ -35,7 +33,7 @@ func ParseProxies(proxies ...string) (Proxies, error) {
 		if strings.Contains(value, "/") {
 			prefix, err := netip.ParsePrefix(value)
 			if err != nil {
-				return Proxies{}, fmt.Errorf("rest: invalid trusted proxy %q: %w", raw, err)
+				return proxies{}, fmt.Errorf("rest: invalid trusted proxy %q: %w", raw, err)
 			}
 			parsed.networks = append(parsed.networks, prefix.Masked())
 			continue
@@ -43,7 +41,7 @@ func ParseProxies(proxies ...string) (Proxies, error) {
 
 		address, err := netip.ParseAddr(value)
 		if err != nil {
-			return Proxies{}, fmt.Errorf("rest: invalid trusted proxy %q: %w", raw, err)
+			return proxies{}, fmt.Errorf("rest: invalid trusted proxy %q: %w", raw, err)
 		}
 		address = address.Unmap()
 		parsed.networks = append(parsed.networks, netip.PrefixFrom(address, address.BitLen()))
@@ -53,7 +51,7 @@ func ParseProxies(proxies ...string) (Proxies, error) {
 }
 
 // contains reports whether address belongs to a trusted proxy network.
-func (p Proxies) contains(address netip.Addr) bool {
+func (p proxies) contains(address netip.Addr) bool {
 	if !address.IsValid() {
 		return false
 	}
@@ -73,7 +71,7 @@ func (p Proxies) contains(address netip.Addr) bool {
 
 // clientIP returns the first untrusted X-Forwarded-For address walking right
 // to left, falling back to the leftmost forwarded or peer address.
-func (p Proxies) clientIP(r *http.Request) string {
+func (p proxies) clientIP(r *http.Request) string {
 	remote, host := peerAddress(r.RemoteAddr)
 	if !remote.IsValid() || !p.contains(remote) {
 		return host

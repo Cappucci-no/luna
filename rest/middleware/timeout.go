@@ -11,7 +11,9 @@ import (
 // A non-positive duration leaves the deadline unchanged.
 // Context deadlines are cooperative and can only tighten an enclosing deadline.
 //
-//	chain.Append(middleware.Timeout(5 * time.Second))
+//	app := rest.New(rest.Options{Middleware: []rest.Middleware{
+//		middleware.Timeout(5 * time.Second),
+//	}})
 func Timeout(timeout time.Duration) rest.Middleware {
 	return func(c *rest.Context, next rest.Handler) error {
 		c.Timeout(timeout)

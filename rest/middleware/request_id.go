@@ -25,7 +25,9 @@ func RequestIDFrom(ctx context.Context) string {
 // RequestID preserves a reasonable incoming request ID or generates a new one.
 // It stores the ID in the request context and echoes it in the response header.
 //
-//	chain.Append(middleware.RequestID())
+//	app := rest.New(rest.Options{Middleware: []rest.Middleware{
+//		middleware.RequestID(),
+//	}})
 func RequestID() rest.Middleware {
 	return func(c *rest.Context, next rest.Handler) error {
 		id := c.Req.Header(RequestIDHeader)

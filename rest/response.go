@@ -82,24 +82,6 @@ func (c *Context) Header() http.Header {
 	return c.Resp.header
 }
 
-// Status stages the response status without committing.
-// Before a reply it supplies the next declaration's status; after one
-// it changes that reply. A later declaration uses its own default status.
-//
-//	c.Status(http.StatusCreated)
-//	return c.JSON(user)
-func (c *Context) Status(status int) *Context {
-	c.Resp.stageStatus(status)
-	return c
-}
-
-// StatusCode returns the current response status, 200 by default.
-//
-//	code := c.StatusCode()
-func (c *Context) StatusCode() int {
-	return c.Resp.StatusCode()
-}
-
 // Cookie appends a Set-Cookie header to the response.
 //
 //	c.Cookie(&http.Cookie{Name: "session", Value: id})

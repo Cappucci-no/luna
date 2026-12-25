@@ -22,7 +22,7 @@ type (
 		name       string
 		namePrefix string
 		handler    Handler
-		chain      Chain
+		chain      []Middleware
 		table      *table
 	}
 
@@ -36,7 +36,7 @@ type (
 		prefix     string
 		host       string
 		namePrefix string
-		chain      Chain
+		chain      []Middleware
 	}
 )
 
@@ -253,7 +253,7 @@ func (r *Route) Name(name string) *Route {
 //	r.Get("/users", ...).Middleware(Auth)
 func (r *Route) Middleware(middleware ...Middleware) *Route {
 	r.mutate(func() {
-		r.chain.Append(middleware...)
+		r.chain = append(r.chain, middleware...)
 	})
 
 	return r

@@ -303,8 +303,8 @@ func TestFormFile(t *testing.T) {
 
 			opts := testOptions{}
 			if test.removeBacking {
-				opts.Middleware = func(chain *rest.Chain) {
-					chain.Append(middleware.BodyLimit(1 << 20))
+				opts.Middleware = func(chain *[]rest.Middleware) {
+					*chain = append(*chain, middleware.BodyLimit(1<<20))
 				}
 			}
 			engine := newEngine(opts)
@@ -551,8 +551,8 @@ func TestUploadFallbackMetadata(t *testing.T) {
 				t.Setenv("TMPDIR", dir)
 			}
 
-			engine := newEngine(testOptions{Middleware: func(chain *rest.Chain) {
-				chain.Append(middleware.BodyLimit(1 << 20))
+			engine := newEngine(testOptions{Middleware: func(chain *[]rest.Middleware) {
+				*chain = append(*chain, middleware.BodyLimit(1<<20))
 			}})
 			var got struct {
 				contentType string
@@ -633,8 +633,8 @@ func TestUploadCachesDetection(t *testing.T) {
 			dir := t.TempDir()
 			t.Setenv("TMPDIR", dir)
 
-			engine := newEngine(testOptions{Middleware: func(chain *rest.Chain) {
-				chain.Append(middleware.BodyLimit(1 << 20))
+			engine := newEngine(testOptions{Middleware: func(chain *[]rest.Middleware) {
+				*chain = append(*chain, middleware.BodyLimit(1<<20))
 			}})
 			var (
 				gotType string
@@ -716,8 +716,8 @@ func TestMultipartTempFilesRemovedAfterRequest(t *testing.T) {
 			dir := t.TempDir()
 			t.Setenv("TMPDIR", dir)
 
-			engine := newEngine(testOptions{Middleware: func(chain *rest.Chain) {
-				chain.Append(middleware.BodyLimit(1 << 20))
+			engine := newEngine(testOptions{Middleware: func(chain *[]rest.Middleware) {
+				*chain = append(*chain, middleware.BodyLimit(1<<20))
 			}})
 			var spilled int
 			engine.Post("/upload", func(c *rest.Context) error {
@@ -1151,8 +1151,8 @@ func TestFormParseErrors(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			opts := testOptions{}
 			if test.limit > 0 {
-				opts.Middleware = func(chain *rest.Chain) {
-					chain.Append(middleware.BodyLimit(test.limit))
+				opts.Middleware = func(chain *[]rest.Middleware) {
+					*chain = append(*chain, middleware.BodyLimit(test.limit))
 				}
 			}
 			engine := newEngine(opts)

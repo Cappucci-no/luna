@@ -16,11 +16,21 @@ type RecoveryConfig struct {
 
 // Recovery logs a handler panic with its stack, answers 500 while the response
 // is uncommitted, and aborts the connection after commitment.
+// It panics if given more than one RecoveryConfig.
 //
 //	app := rest.New(rest.Options{Middleware: []rest.Middleware{
+//		middleware.Recovery(),
 //		middleware.Recovery(middleware.RecoveryConfig{Logger: logger}),
 //	}})
-func Recovery(config RecoveryConfig) rest.Middleware {
+func Recovery(options ...RecoveryConfig) rest.Middleware {
+	if len(options) > 1 {
+		panic("middleware: Recovery accepts at most one RecoveryConfig")
+	}
+
+	var config RecoveryConfig
+	if len(options) == 1 {
+		config = options[0]
+	}
 	logger := loggerOrDefault(config.Logger)
 
 	return func(c *rest.Context, next rest.Handler) (err error) {
@@ -41,7 +51,6 @@ func Recovery(config RecoveryConfig) rest.Middleware {
 				panic(http.ErrAbortHandler)
 			}
 
-			c.Status(http.StatusInternalServerError)
 			err = rest.DefaultErrorHandler(c, rest.Error{Status: http.StatusInternalServerError})
 		}()
 

@@ -22,8 +22,8 @@ type (
 	Engine struct {
 		*Router
 
-		proxies Proxies
-		global  Chain
+		proxies proxies
+		global  []Middleware
 		handler Handler
 		once    sync.Once
 		err     error
@@ -46,7 +46,7 @@ func New(options ...Options) *Engine {
 		opts = options[0]
 	}
 
-	proxies, err := ParseProxies(opts.Proxies...)
+	proxies, err := parseProxies(opts.Proxies...)
 	if err != nil {
 		panic(err)
 	}
@@ -57,7 +57,7 @@ func New(options ...Options) *Engine {
 	return &Engine{
 		Router:  NewRouter(),
 		proxies: proxies,
-		global:  Chain(slices.Clone(opts.Middleware)),
+		global:  slices.Clone(opts.Middleware),
 	}
 }
 

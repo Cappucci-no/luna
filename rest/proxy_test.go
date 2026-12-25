@@ -11,32 +11,7 @@ import (
 	"github.com/Cappucci-no/luna/rest"
 )
 
-func TestParseProxies(t *testing.T) {
-	tests := []struct {
-		name    string
-		proxies []string
-	}{
-		{name: "empty"},
-		{name: "blank entries", proxies: []string{"", "   ", "\t"}},
-		{name: "ipv4 address", proxies: []string{"192.168.1.10"}},
-		{name: "ipv6 address", proxies: []string{"2001:db8::1"}},
-		{name: "ipv4 mapped address", proxies: []string{"::ffff:192.168.1.10"}},
-		{name: "cidr with host bits", proxies: []string{"10.0.0.7/8"}},
-		{name: "ipv4 and ipv6 cidr", proxies: []string{"192.168.1.0/24", "2001:db8::/32"}},
-		{name: "whitespace around entries", proxies: []string{" 192.168.1.10 ", "\t10.0.0.0/8\n"}},
-		{name: "wildcard", proxies: []string{"*"}},
-		{name: "wildcard mixed with entries", proxies: []string{" * ", "10.0.0.1", ""}},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			_, err := rest.ParseProxies(test.proxies...)
-			require.NoError(t, err)
-		})
-	}
-}
-
-func TestParseProxiesRejectsInvalid(t *testing.T) {
+func TestEngineRejectsInvalidProxies(t *testing.T) {
 	tests := []struct {
 		name      string
 		proxies   []string
@@ -86,29 +61,15 @@ func TestParseProxiesRejectsInvalid(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			got, err := rest.ParseProxies(test.proxies...)
-			require.Error(t, err)
-			assert.ErrorContains(t, err, test.wantError)
-			assert.Equal(t, rest.Proxies{}, got)
-		})
-	}
-}
-
-func TestEngineRejectsInvalidProxies(t *testing.T) {
-	tests := []struct {
-		name    string
-		proxies []string
-	}{
-		{name: "invalid address", proxies: []string{"not-an-ip"}},
-		{name: "invalid cidr", proxies: []string{"10.0.0.0/33"}},
-		{name: "valid then invalid", proxies: []string{"10.0.0.1", "bad"}},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			requirePanic(t, func() {
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
 				rest.New(rest.Options{Proxies: test.proxies})
-			})
+			}()
+
+			err, ok := recovered.(error)
+			require.True(t, ok, "recovered = %v", recovered)
+			assert.ErrorContains(t, err, test.wantError)
 		})
 	}
 }

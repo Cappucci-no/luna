@@ -33,8 +33,8 @@ func restEngine() *rest.Engine {
 	engine := rest.New(rest.Options{
 		Middleware: []rest.Middleware{
 			middleware.RequestID(),
-			middleware.Logger(middleware.LoggerConfig{}),
-			middleware.Recovery(middleware.RecoveryConfig{}),
+			middleware.Logger(),
+			middleware.Recovery(),
 			middleware.Errors(func(e *rest.Errors) {
 				e.Map(user.ErrNotFound, http.StatusNotFound)
 				e.Map(user.ErrDuplicate, http.StatusConflict)

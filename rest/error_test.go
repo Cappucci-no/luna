@@ -220,10 +220,10 @@ func TestErrorsMiddleware(t *testing.T) {
 				innerStatus    int
 			)
 			engine := newEngine(testOptions{
-				Middleware: func(chain *rest.Chain) {
-					chain.Append(func(c *rest.Context, next rest.Handler) error {
+				Middleware: func(chain *[]rest.Middleware) {
+					*chain = append(*chain, func(c *rest.Context, next rest.Handler) error {
 						observedErr = next(c)
-						observedStatus = c.StatusCode()
+						observedStatus = c.Resp.StatusCode()
 
 						return observedErr
 					})
@@ -237,7 +237,7 @@ func TestErrorsMiddleware(t *testing.T) {
 			engine.Get("/", func(*rest.Context) error { return test.err }).Middleware(
 				func(c *rest.Context, next rest.Handler) error {
 					innerErr = next(c)
-					innerStatus = c.StatusCode()
+					innerStatus = c.Resp.StatusCode()
 
 					return innerErr
 				},
@@ -314,9 +314,9 @@ func TestErrorsHandler(t *testing.T) {
 			wantBody:   `{"error":"missing"}`,
 		},
 		{
-			name: "staged status overrides mapping",
+			name: "reply status overrides mapping",
 			render: func(c *rest.Context, _ error) error {
-				return c.Status(http.StatusAccepted).JSON(map[string]string{"error": "missing"})
+				return c.JSON(map[string]string{"error": "missing"}).Status(http.StatusAccepted)
 			},
 			wantStatus: http.StatusAccepted,
 			wantBody:   `{"error":"missing"}`,
@@ -622,10 +622,10 @@ func TestDefaultErrorHandler(t *testing.T) {
 			wantBody:   `{"message":"Not Found"}`,
 		},
 		{
-			name: "resolves status over staged status",
+			name: "replaces status of previous reply",
 			route: func(r *rest.Router) {
 				r.Get("/", func(c *rest.Context) error {
-					c.Status(http.StatusTeapot)
+					c.JSON(map[string]string{"stale": "reply"}).Status(http.StatusTeapot)
 
 					return rest.DefaultErrorHandler(c, errors.New("boom"))
 				})
@@ -634,7 +634,7 @@ func TestDefaultErrorHandler(t *testing.T) {
 			wantBody:   `{"message":"Internal Server Error"}`,
 		},
 		{
-			name: "replaces staged reply and retracts generated headers",
+			name: "replaces previous reply and retracts generated headers",
 			route: func(r *rest.Router) {
 				r.Get("/", func(c *rest.Context) error {
 					c.Redirect("/stale")
@@ -745,8 +745,8 @@ func TestOuterResponseReplacesRouterError(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			engine := newEngine(testOptions{
-				Middleware: func(chain *rest.Chain) {
-					chain.Append(func(c *rest.Context, next rest.Handler) error {
+				Middleware: func(chain *[]rest.Middleware) {
+					*chain = append(*chain, func(c *rest.Context, next rest.Handler) error {
 						if test.allow != "" {
 							c.Header().Set("Allow", test.allow)
 						}

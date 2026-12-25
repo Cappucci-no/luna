@@ -6,7 +6,7 @@ Requires Go 1.27 or newer. The HTTP layer uses the standard library.
 
 ## Request and response
 
-A handler reads the request through `c.Req` and builds the reply directly on `c`. The response object is private: there is no `c.Resp`, and the same names can mean "read" on the request and "write" on the response without aliases.
+A handler reads the request through `c.Req` and builds the reply directly on `c`. The response state is exposed as `c.Resp`; reply modifiers declare status and headers on the reply being returned.
 
 ```go
 func Store(c *rest.Context) error {
@@ -18,7 +18,7 @@ func Store(c *rest.Context) error {
 	if err != nil {
 		return err
 	}
-	return c.Status(http.StatusCreated).JSON(user)
+	return c.JSON(user).Status(http.StatusCreated)
 }
 ```
 
@@ -56,12 +56,12 @@ returns an `io.Reader`. `limit := int64(10 << 20); c.Req.LimitBody(limit)` wraps
 Pass `middleware.BodyLimit(limit)` to `rest.New` through
 `rest.Options.Middleware`.
 
-`Context` is the response's only public entry point and implements `http.ResponseWriter`. `c.Header()` returns the request's single stable `http.Header` map; `c.Status`, `c.Cookie`, and the standard writer methods act on the response phase. Content methods return a reply value that implements `error`, so handlers can still write `return c.JSON(v)` and the reply also supports chainable modifiers:
+`Context` is the response's public entry point and implements `http.ResponseWriter`. `c.Header()` returns the request's single stable `http.Header` map; `c.Cookie`, and the standard writer methods act on the response phase. Content methods return a reply value that implements `error`, so handlers can still write `return c.JSON(v)` and the reply also supports chainable modifiers:
 
 ```go
 c.Header() http.Header
-c.Status(code) *rest.Context
 c.Cookie(cookie) *rest.Context
+c.Resp.StatusCode() int
 c.WriteHeader(code)
 c.Write(p []byte) (int, error)
 c.WriteString(s string) (int, error)
@@ -104,14 +104,14 @@ return c.JSON(user).
 	WithoutHeader("X-Debug")
 ```
 
-`c.Status(201).JSON(v)` and `c.JSON(v).Status(201)` are equivalent. Status belongs to the reply being declared: a later declaration replaces the previous reply and starts from its own default status unless it sets an explicit status; an older reply's status never carries over. Direct writes through `c.WriteHeader` or `c.Write` commit immediately with `http.ResponseWriter` semantics; the first commit wins.
+`c.JSON(v).Status(201)` declares the reply status as part of building the reply. `c.Resp.StatusCode()` reads the current logical status without changing it. Status belongs to the reply being declared: a later declaration replaces the previous reply and starts from its own default status unless it sets an explicit status; an older reply's status never carries over. Direct writes through `c.WriteHeader` or `c.Write` commit immediately with `http.ResponseWriter` semantics; the first commit wins.
 
 Content methods declare a complete reply (default status, media metadata, body or deferred producer) and replace the previous declaration. Framework defaults (`Content-Type`, `Location`, `Content-Disposition`, and the automatic `Allow` header on a 405) are written into the stable map immediately, only when that key is absent. The user's explicit choice wins over defaults regardless of order:
 
 - A header already present before a declaration prevents that declaration from writing its default. Setting a different value afterwards overwrites the default, and the value survives a later replacement.
 - Replacing a reply retracts only old defaults that are still untouched and equal to their generated value; it then applies the new reply's defaults. Explicit headers and cookies survive. `WithoutHeader` and `c.Header().Del` remove a key at that point in the sequence, so a later declaration can fill its default again.
 - If a user explicitly sets a value equal to a generated default, use `reply.Header(key, value)` (or `WithoutHeader` followed by a set) to mark it as user-owned. The raw `c.Header()` map cannot distinguish an identical direct assignment from an untouched default, so a replacement can retract that default.
-- When an error is normalized, its mapped or resolved status becomes the default status of the new error reply, and untouched defaults from the previous reply are retracted while user-owned headers, including a custom `Content-Type`, survive. A custom error renderer that declares its reply without `c.Status` therefore keeps the resolved error status; setting `c.Status` on that reply overrides it.
+- When an error is normalized, its mapped or resolved status becomes the default status of the new error reply, and untouched defaults from the previous reply are retracted while user-owned headers, including a custom `Content-Type`, survive. A custom error renderer that declares its reply without an explicit status therefore keeps the resolved error status; setting reply `Status` overrides it.
 
 Declared output is written after the handler and error handling complete. `JSON` and `XML` encode at declaration time, so an encoding failure becomes a clean error reply. `StreamFunc` runs when the reply is written, except for `HEAD` and statuses that forbid a body. `204`, `205`, and `304` suppress the body and skip JSON/XML encoding. Changes after commit never reach the wire.
 
@@ -163,7 +163,7 @@ middleware.Errors(func(e *rest.Errors) {
 })
 ```
 
-The renderer receives the original error, so `errors.Is` and `errors.As` still reach its cause. Declaring `c.JSON(v)` without `c.Status` keeps the resolved status; an explicit status overrides it. Returning nil accepts the reply declared by the renderer. If none was declared, the resolved status is written with an empty body. A nil renderer or mapping target panics against the policy configuration, not while serving a request.
+The renderer receives the original error, so `errors.Is` and `errors.As` still reach its cause. Declaring `c.JSON(v)` without an explicit status keeps the resolved status; reply `Status` overrides it. Returning nil accepts the reply declared by the renderer. If none was declared, the resolved status is written with an empty body. A nil renderer or mapping target panics against the policy configuration, not while serving a request.
 
 A renderer failure is an ordinary returned error. If it returns an error, outer middleware can observe it; an unhandled error reaching `Engine` produces the fixed safe response:
 
@@ -176,8 +176,8 @@ A renderer failure is an ordinary returned error. If it returns an error, outer 
 ```go
 app := rest.New(rest.Options{Middleware: []rest.Middleware{
 	middleware.RequestID(),
-	middleware.Logger(middleware.LoggerConfig{}),
-	middleware.Recovery(middleware.RecoveryConfig{}),
+	middleware.Logger(),
+	middleware.Recovery(),
 	middleware.Errors(func(e *rest.Errors) {
 		e.Map(user.ErrNotFound, http.StatusNotFound)
 		e.Map(user.ErrDuplicate, http.StatusConflict)
@@ -496,12 +496,13 @@ Contexts derived from `c.Req.Context()` retain it, including
 `c.Req.SetContext(log.With(c.Req.Context(), ...))`. Replacing the context with an
 unrelated parent such as `context.Background()` discards it.
 
-`middleware.Logger(config)` runs after `next` returns and logs
+`middleware.Logger()` runs after `next` returns and logs
 `"request completed"` at INFO with `method`, `path`, `status`, and
 `duration_ms`; it adds `request_id` when the request has an ID and `route` when
 the matched route pattern differs from the raw path. `LoggerConfig` accepts a
 `*slog.Logger` and an optional `Skip func(*rest.Context) bool`; a nil logger uses
-`slog.Default()`. `status` is the
+`slog.Default()`. `Logger` and `Recovery` each accept zero or one configuration
+struct; passing more than one panics when constructing the middleware. `status` is the
 logical response declared when the middleware regains control: it includes
 normalized 404/405 replies, a recovered panic's 500, and replies replaced by
 middleware inside it. Middleware outside `Logger` can still replace that

@@ -19,9 +19,21 @@ type LoggerConfig struct {
 // Logger logs the request method, path, logical status, duration, and available
 // metadata after the remaining handler returns.
 // Register it outside middleware whose final status it should see.
+// It panics if given more than one LoggerConfig.
 //
-//	chain.Append(middleware.Logger(middleware.LoggerConfig{Logger: logger}))
-func Logger(config LoggerConfig) rest.Middleware {
+//	app := rest.New(rest.Options{Middleware: []rest.Middleware{
+//		middleware.Logger(),
+//		middleware.Logger(middleware.LoggerConfig{Logger: logger}),
+//	}})
+func Logger(options ...LoggerConfig) rest.Middleware {
+	if len(options) > 1 {
+		panic("middleware: Logger accepts at most one LoggerConfig")
+	}
+
+	var config LoggerConfig
+	if len(options) == 1 {
+		config = options[0]
+	}
 	logger := loggerOrDefault(config.Logger)
 
 	return func(c *rest.Context, next rest.Handler) error {
@@ -32,7 +44,7 @@ func Logger(config LoggerConfig) rest.Middleware {
 		start := time.Now()
 		err := next(c)
 		path := c.Req.Path()
-		status := c.StatusCode()
+		status := c.Resp.StatusCode()
 
 		var storage [6]slog.Attr
 		attrs := append(storage[:0],

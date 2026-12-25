@@ -84,8 +84,8 @@ func TestContextRoute(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			var gotRoute string
 			engine := newEngine(testOptions{
-				Middleware: func(chain *rest.Chain) {
-					chain.Append(func(c *rest.Context, next rest.Handler) error {
+				Middleware: func(chain *[]rest.Middleware) {
+					*chain = append(*chain, func(c *rest.Context, next rest.Handler) error {
 						err := next(c)
 						gotRoute = c.Route()
 						return err
@@ -215,10 +215,9 @@ func TestContextReplies(t *testing.T) {
 			wantBody:   `{"id":1}`,
 		},
 		{
-			name: "json with staged status",
+			name: "json with explicit status",
 			handle: func(c *rest.Context) error {
-				c.Status(http.StatusCreated)
-				return c.JSON(map[string]int{"id": 1})
+				return c.JSON(map[string]int{"id": 1}).Status(http.StatusCreated)
 			},
 			wantStatus: http.StatusCreated,
 			wantType:   "application/json",
@@ -576,8 +575,8 @@ func TestContextValues(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			var got any
 			engine := newEngine(testOptions{
-				Middleware: func(chain *rest.Chain) {
-					chain.Append(func(c *rest.Context, next rest.Handler) error {
+				Middleware: func(chain *[]rest.Middleware) {
+					*chain = append(*chain, func(c *rest.Context, next rest.Handler) error {
 						assert.Nil(t, c.Get(test.key))
 						c.Set(test.key, test.value)
 						err := next(c)

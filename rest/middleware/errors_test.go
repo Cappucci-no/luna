@@ -118,7 +118,7 @@ func TestErrors(t *testing.T) {
 				e.Map(conflict, http.StatusConflict)
 				e.Handler(func(c *rest.Context, err error) error {
 					assert.ErrorIs(t, err, conflict)
-					assert.Equal(t, http.StatusConflict, c.StatusCode())
+					assert.Equal(t, http.StatusConflict, c.Resp.StatusCode())
 					return c.JSON(map[string]string{"error": "conflict"})
 				})
 			},
@@ -132,7 +132,7 @@ func TestErrors(t *testing.T) {
 			configure: func(t *testing.T, e *rest.Errors) {
 				e.Handler(func(c *rest.Context, err error) error {
 					assert.ErrorIs(t, err, secret)
-					assert.Equal(t, http.StatusInternalServerError, c.StatusCode())
+					assert.Equal(t, http.StatusInternalServerError, c.Resp.StatusCode())
 					return c.Text("handled").Status(http.StatusInternalServerError)
 				})
 			},

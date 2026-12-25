@@ -238,8 +238,8 @@ func TestDispatchAgainFromMiddleware(t *testing.T) {
 			var req *http.Request
 			calls := 0
 			app := newEngine(testOptions{
-				Middleware: func(chain *rest.Chain) {
-					chain.Append(func(c *rest.Context, next rest.Handler) error {
+				Middleware: func(chain *[]rest.Middleware) {
+					*chain = append(*chain, func(c *rest.Context, next rest.Handler) error {
 						_ = next(c)
 						test.retry(req)
 						return next(c)

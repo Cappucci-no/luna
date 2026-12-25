@@ -126,10 +126,10 @@ func TestWrapHandler(t *testing.T) {
 				observedStatus int
 				committed      bool
 			)
-			engine := newEngine(testOptions{Middleware: func(chain *rest.Chain) {
-				chain.Append(func(c *rest.Context, next rest.Handler) error {
+			engine := newEngine(testOptions{Middleware: func(chain *[]rest.Middleware) {
+				*chain = append(*chain, func(c *rest.Context, next rest.Handler) error {
 					observedErr = next(c)
-					observedStatus = c.StatusCode()
+					observedStatus = c.Resp.StatusCode()
 					committed = c.Resp.Committed()
 
 					return observedErr
@@ -182,89 +182,6 @@ func TestWrapHandlerRejectsCommittedResponse(t *testing.T) {
 			assert.Empty(t, resp.Body.String())
 			assert.ErrorIs(t, got, rest.ErrResponseCommitted)
 			assert.False(t, called)
-		})
-	}
-}
-
-func TestChainOrder(t *testing.T) {
-	const handlerEntry = "handler"
-	tests := []struct {
-		name     string
-		start    []string
-		append   []string
-		prepend  []string
-		wantLogs []string
-	}{
-		{
-			name:     "append to nil chain",
-			append:   []string{"a", "b"},
-			wantLogs: []string{"a:before", "b:before", handlerEntry, "b:after:nil", "a:after:nil"},
-		},
-		{
-			name:     "append keeps existing entries",
-			start:    []string{"base"},
-			append:   []string{"a", "b"},
-			wantLogs: []string{"base:before", "a:before", "b:before", handlerEntry, "b:after:nil", "a:after:nil", "base:after:nil"},
-		},
-		{
-			name:     "append with no entries",
-			start:    []string{"base"},
-			wantLogs: []string{"base:before", handlerEntry, "base:after:nil"},
-		},
-		{
-			name:     "prepend to nil chain",
-			prepend:  []string{"a", "b"},
-			wantLogs: []string{"a:before", "b:before", handlerEntry, "b:after:nil", "a:after:nil"},
-		},
-		{
-			name:     "prepend puts entries before existing chain",
-			start:    []string{"base"},
-			prepend:  []string{"a", "b"},
-			wantLogs: []string{"a:before", "b:before", "base:before", handlerEntry, "base:after:nil", "b:after:nil", "a:after:nil"},
-		},
-		{
-			name:     "prepend with no entries",
-			start:    []string{"base"},
-			wantLogs: []string{"base:before", handlerEntry, "base:after:nil"},
-		},
-		{
-			name:     "append then prepend combine",
-			start:    []string{"base"},
-			append:   []string{"tail"},
-			prepend:  []string{"head", "next"},
-			wantLogs: []string{"head:before", "next:before", "base:before", "tail:before", handlerEntry, "tail:after:nil", "base:after:nil", "next:after:nil", "head:after:nil"},
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			var logs []string
-			chain := make(rest.Chain, 0, len(test.start)+len(test.append)+len(test.prepend))
-			for _, name := range test.start {
-				chain = append(chain, handlerTrace(&logs, name))
-			}
-			appendMiddleware := make([]rest.Middleware, 0, len(test.append))
-			for _, name := range test.append {
-				appendMiddleware = append(appendMiddleware, handlerTrace(&logs, name))
-			}
-			prependMiddleware := make([]rest.Middleware, 0, len(test.prepend))
-			for _, name := range test.prepend {
-				prependMiddleware = append(prependMiddleware, handlerTrace(&logs, name))
-			}
-
-			chain.Append(appendMiddleware...)
-			chain.Prepend(prependMiddleware...)
-
-			engine := rest.New(rest.Options{Middleware: chain})
-			engine.Get("/", func(c *rest.Context) error {
-				logs = append(logs, handlerEntry)
-
-				return c.NoContent()
-			})
-
-			resp := serve(engine, http.MethodGet, "/", "", "")
-			assert.Equal(t, http.StatusNoContent, resp.Code)
-			assert.Equal(t, test.wantLogs, logs)
 		})
 	}
 }
@@ -359,7 +276,7 @@ func TestHandlerThrough(t *testing.T) {
 	const internalBody = `{"message":"Internal Server Error"}`
 	tests := []struct {
 		name         string
-		middleware   func(*[]string) rest.Chain
+		middleware   func(*[]string) []rest.Middleware
 		handler      func(*rest.Context, *[]string) error
 		wantStatus   int
 		wantBody     string
@@ -383,8 +300,8 @@ func TestHandlerThrough(t *testing.T) {
 		},
 		{
 			name: "runs middleware in declared order",
-			middleware: func(logs *[]string) rest.Chain {
-				return rest.Chain{handlerTrace(logs, "outer"), handlerTrace(logs, "inner")}
+			middleware: func(logs *[]string) []rest.Middleware {
+				return []rest.Middleware{handlerTrace(logs, "outer"), handlerTrace(logs, "inner")}
 			},
 			handler: func(c *rest.Context, logs *[]string) error {
 				*logs = append(*logs, "handler")
@@ -397,8 +314,8 @@ func TestHandlerThrough(t *testing.T) {
 		},
 		{
 			name: "middleware stops chain with reply",
-			middleware: func(logs *[]string) rest.Chain {
-				return rest.Chain{
+			middleware: func(logs *[]string) []rest.Middleware {
+				return []rest.Middleware{
 					handlerTrace(logs, "outer"),
 					func(c *rest.Context, _ rest.Handler) error {
 						*logs = append(*logs, "blocker:before")
@@ -418,15 +335,13 @@ func TestHandlerThrough(t *testing.T) {
 			wantTrace:  []string{"outer:before", "blocker:before", "outer:after:nil"},
 		},
 		{
-			name: "middleware stops chain with nil",
-			middleware: func(logs *[]string) rest.Chain {
-				return rest.Chain{
+			name: "middleware stops chain with empty reply",
+			middleware: func(logs *[]string) []rest.Middleware {
+				return []rest.Middleware{
 					handlerTrace(logs, "outer"),
 					func(c *rest.Context, _ rest.Handler) error {
 						*logs = append(*logs, "blocker:before")
-						c.Status(http.StatusNoContent)
-
-						return nil
+						return c.NoContent()
 					},
 					handlerTrace(logs, "never"),
 				}
@@ -442,8 +357,8 @@ func TestHandlerThrough(t *testing.T) {
 		},
 		{
 			name: "middleware error propagates to outer layers",
-			middleware: func(logs *[]string) rest.Chain {
-				return rest.Chain{
+			middleware: func(logs *[]string) []rest.Middleware {
+				return []rest.Middleware{
 					handlerTrace(logs, "outer"),
 					func(*rest.Context, rest.Handler) error {
 						*logs = append(*logs, "rejecter:before")
@@ -466,8 +381,8 @@ func TestHandlerThrough(t *testing.T) {
 		},
 		{
 			name: "outer middleware replaces reply",
-			middleware: func(logs *[]string) rest.Chain {
-				return rest.Chain{func(c *rest.Context, next rest.Handler) error {
+			middleware: func(logs *[]string) []rest.Middleware {
+				return []rest.Middleware{func(c *rest.Context, next rest.Handler) error {
 					*logs = append(*logs, "outer:before")
 					err := next(c)
 					if err != nil {
@@ -490,8 +405,8 @@ func TestHandlerThrough(t *testing.T) {
 		},
 		{
 			name: "outer middleware error replaces staged reply",
-			middleware: func(logs *[]string) rest.Chain {
-				return rest.Chain{func(c *rest.Context, next rest.Handler) error {
+			middleware: func(logs *[]string) []rest.Middleware {
+				return []rest.Middleware{func(c *rest.Context, next rest.Handler) error {
 					*logs = append(*logs, "outer:before")
 					err := next(c)
 					if err != nil {
@@ -516,8 +431,8 @@ func TestHandlerThrough(t *testing.T) {
 		},
 		{
 			name: "handler business error passes through wrapped",
-			middleware: func(logs *[]string) rest.Chain {
-				return rest.Chain{handlerTrace(logs, "outer")}
+			middleware: func(logs *[]string) []rest.Middleware {
+				return []rest.Middleware{handlerTrace(logs, "outer")}
 			},
 			handler: func(c *rest.Context, logs *[]string) error {
 				*logs = append(*logs, "handler")
@@ -532,8 +447,8 @@ func TestHandlerThrough(t *testing.T) {
 		},
 		{
 			name: "handler failed reply is unwrapped",
-			middleware: func(logs *[]string) rest.Chain {
-				return rest.Chain{handlerTrace(logs, "outer")}
+			middleware: func(logs *[]string) []rest.Middleware {
+				return []rest.Middleware{handlerTrace(logs, "outer")}
 			},
 			handler: func(c *rest.Context, logs *[]string) error {
 				*logs = append(*logs, "handler")
@@ -548,8 +463,8 @@ func TestHandlerThrough(t *testing.T) {
 		},
 		{
 			name: "middleware failed reply is unwrapped",
-			middleware: func(logs *[]string) rest.Chain {
-				return rest.Chain{
+			middleware: func(logs *[]string) []rest.Middleware {
+				return []rest.Middleware{
 					handlerTrace(logs, "outer"),
 					func(c *rest.Context, _ rest.Handler) error {
 						*logs = append(*logs, "broken:before")
@@ -574,7 +489,7 @@ func TestHandlerThrough(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			var logs []string
-			var middlewares rest.Chain
+			var middlewares []rest.Middleware
 			if test.middleware != nil {
 				middlewares = test.middleware(&logs)
 			}

@@ -13,7 +13,7 @@ type (
 		raw *http.Request
 
 		writer  http.ResponseWriter
-		proxies Proxies
+		proxies proxies
 
 		query      url.Values
 		queryState inputState

@@ -148,7 +148,7 @@ func renderDefaultError(c *Context, err error) error {
 		}
 	}
 
-	return c.Status(code).JSON(body).err
+	return c.JSON(body).Status(code).err
 }
 
 // handleUnhandledError replaces any prior reply with a default response for err.

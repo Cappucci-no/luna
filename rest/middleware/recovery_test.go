@@ -179,6 +179,60 @@ func TestRecovery(t *testing.T) {
 	}
 }
 
+func TestRecoveryOptions(t *testing.T) {
+	tests := []struct {
+		name      string
+		options   func(*slog.Logger) []middleware.RecoveryConfig
+		wantPanic string
+	}{
+		{
+			name:    "no arguments uses default logger",
+			options: func(*slog.Logger) []middleware.RecoveryConfig { return nil },
+		},
+		{
+			name: "one argument uses configured logger",
+			options: func(logger *slog.Logger) []middleware.RecoveryConfig {
+				return []middleware.RecoveryConfig{{Logger: logger}}
+			},
+		},
+		{
+			name: "multiple arguments panic",
+			options: func(logger *slog.Logger) []middleware.RecoveryConfig {
+				return []middleware.RecoveryConfig{{Logger: logger}, {}}
+			},
+			wantPanic: "middleware: Recovery accepts at most one RecoveryConfig",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var out bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&out, nil))
+			previous := slog.Default()
+			slog.SetDefault(logger)
+			t.Cleanup(func() { slog.SetDefault(previous) })
+
+			if test.wantPanic != "" {
+				assert.PanicsWithValue(t, test.wantPanic, func() {
+					middleware.Recovery(test.options(logger)...)
+				})
+				return
+			}
+
+			engine := rest.New(rest.Options{Middleware: []rest.Middleware{
+				middleware.Recovery(test.options(logger)...),
+			}})
+			engine.Get("/", func(*rest.Context) error { panic("boom") })
+			resp := httptest.NewRecorder()
+			engine.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/", nil))
+
+			assert.Equal(t, http.StatusInternalServerError, resp.Code)
+			assert.JSONEq(t, `{"message":"Internal Server Error"}`, resp.Body.String())
+			assert.Contains(t, out.String(), `"msg":"request panic"`)
+		})
+	}
+}
+
 func TestRecoveryCommittedResponse(t *testing.T) {
 	tests := []struct {
 		name           string

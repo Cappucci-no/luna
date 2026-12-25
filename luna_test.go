@@ -168,7 +168,7 @@ func TestRunContextStopsWhenCancelled(t *testing.T) {
 	}
 }
 
-func TestGlobalChainOrder(t *testing.T) {
+func TestGlobalMiddlewareOrder(t *testing.T) {
 	var order string
 	trace := func(name string) rest.Middleware {
 		return func(c *rest.Context, next rest.Handler) error {
@@ -176,10 +176,8 @@ func TestGlobalChainOrder(t *testing.T) {
 			return next(c)
 		}
 	}
-	var chain rest.Chain
-	chain.Append(trace("B"), trace("C"))
-	chain.Prepend(trace("A"))
-	app := New(Options{Rest: rest.New(rest.Options{Middleware: chain})})
+	middleware := []rest.Middleware{trace("A"), trace("B"), trace("C")}
+	app := New(Options{Rest: rest.New(rest.Options{Middleware: middleware})})
 	app.Get("/", func(c *rest.Context) error { return c.Text(order) }).Middleware(trace("D"))
 
 	resp := serve(t, app, httptest.NewRequest(http.MethodGet, "/", nil))

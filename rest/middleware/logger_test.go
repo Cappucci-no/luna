@@ -287,3 +287,56 @@ func TestLoggerDoesNotRecordPanickingHandler(t *testing.T) {
 	})
 	assert.Empty(t, out.String())
 }
+
+func TestLoggerOptions(t *testing.T) {
+	tests := []struct {
+		name      string
+		options   func(*slog.Logger) []middleware.LoggerConfig
+		wantPanic string
+	}{
+		{
+			name:    "no arguments uses default logger",
+			options: func(*slog.Logger) []middleware.LoggerConfig { return nil },
+		},
+		{
+			name: "one argument uses configured logger",
+			options: func(logger *slog.Logger) []middleware.LoggerConfig {
+				return []middleware.LoggerConfig{{Logger: logger}}
+			},
+		},
+		{
+			name: "multiple arguments panic",
+			options: func(logger *slog.Logger) []middleware.LoggerConfig {
+				return []middleware.LoggerConfig{{Logger: logger}, {}}
+			},
+			wantPanic: "middleware: Logger accepts at most one LoggerConfig",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var out bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&out, nil))
+			previous := slog.Default()
+			slog.SetDefault(logger)
+			t.Cleanup(func() { slog.SetDefault(previous) })
+
+			if test.wantPanic != "" {
+				assert.PanicsWithValue(t, test.wantPanic, func() {
+					middleware.Logger(test.options(logger)...)
+				})
+				return
+			}
+
+			engine := rest.New(rest.Options{Middleware: []rest.Middleware{
+				middleware.Logger(test.options(logger)...),
+			}})
+			engine.Get("/", func(c *rest.Context) error { return c.Text("ok") })
+			resp := httptest.NewRecorder()
+			engine.ServeHTTP(resp, httptest.NewRequest(http.MethodGet, "/", nil))
+
+			assert.Equal(t, http.StatusOK, resp.Code)
+			assert.Contains(t, out.String(), `"msg":"request completed"`)
+		})
+	}
+}

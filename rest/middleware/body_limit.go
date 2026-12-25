@@ -6,7 +6,9 @@ import "github.com/Cappucci-no/luna/rest"
 // and handlers may read. Reading beyond maxBytes produces a 413 error.
 // It panics when maxBytes is not positive.
 //
-//	chain.Append(middleware.BodyLimit(10 << 20))
+//	app := rest.New(rest.Options{Middleware: []rest.Middleware{
+//		middleware.BodyLimit(10 << 20),
+//	}})
 func BodyLimit(maxBytes int64) rest.Middleware {
 	if maxBytes <= 0 {
 		panic("middleware: body limit must be positive")

@@ -285,7 +285,6 @@ func TestResponseWritesAndCommitsOnce(t *testing.T) {
 			engine := newEngine(testOptions{
 				Routes: func(r *rest.Router) {
 					r.Get("/", func(c *rest.Context) error {
-						c.Status(test.status)
 						c.WriteHeader(test.status)
 						c.WriteHeader(http.StatusAccepted)
 						var err error
@@ -298,7 +297,7 @@ func TestResponseWritesAndCommitsOnce(t *testing.T) {
 							assert.ErrorIs(t, err, test.wantErr)
 						} else {
 							assert.NoError(t, err)
-							assert.Equal(t, test.status, c.StatusCode())
+							assert.Equal(t, test.status, c.Resp.StatusCode())
 						}
 						assert.True(t, c.Resp.Committed())
 						return nil
@@ -317,7 +316,7 @@ func TestResponseWritesAndCommitsOnce(t *testing.T) {
 	}
 }
 
-func TestResponseStagesStatusForNextReply(t *testing.T) {
+func TestReplyStatus(t *testing.T) {
 	tests := []struct {
 		name       string
 		handler    rest.Handler
@@ -326,26 +325,6 @@ func TestResponseStagesStatusForNextReply(t *testing.T) {
 		wantType   string
 	}{
 		{
-			name: "status before reply",
-			handler: func(c *rest.Context) error {
-				return c.Status(http.StatusCreated).JSON(map[string]int{"id": 1})
-			},
-			wantStatus: http.StatusCreated,
-			wantBody:   `{"id":1}`,
-			wantType:   "application/json",
-		},
-		{
-			name: "later declaration restores its default status",
-			handler: func(c *rest.Context) error {
-				c.Status(http.StatusCreated)
-				c.JSON(map[string]int{"old": 1})
-				return c.Text("new")
-			},
-			wantStatus: http.StatusOK,
-			wantBody:   "new",
-			wantType:   "text/plain; charset=utf-8",
-		},
-		{
 			name: "status after reply",
 			handler: func(c *rest.Context) error {
 				return c.JSON(map[string]int{"id": 1}).Status(http.StatusAccepted)
@@ -353,6 +332,16 @@ func TestResponseStagesStatusForNextReply(t *testing.T) {
 			wantStatus: http.StatusAccepted,
 			wantBody:   `{"id":1}`,
 			wantType:   "application/json",
+		},
+		{
+			name: "later declaration restores its default status",
+			handler: func(c *rest.Context) error {
+				c.JSON(map[string]int{"old": 1}).Status(http.StatusCreated)
+				return c.Text("new")
+			},
+			wantStatus: http.StatusOK,
+			wantBody:   "new",
+			wantType:   "text/plain; charset=utf-8",
 		},
 		{
 			name: "default status",

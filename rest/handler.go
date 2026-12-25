@@ -3,7 +3,6 @@ package rest
 import (
 	"fmt"
 	"net/http"
-	"slices"
 )
 
 type (
@@ -16,9 +15,6 @@ type (
 
 	// Middleware defines the method for wrapping a Handler.
 	Middleware func(c *Context, next Handler) error
-
-	// A Chain is an ordered collection of middleware.
-	Chain []Middleware
 )
 
 // WrapHandler converts an http.Handler into a Handler.
@@ -42,20 +38,6 @@ func WrapHandler(handler http.Handler) Handler {
 	}
 }
 
-// Append appends middleware to the end of the chain.
-//
-//	chain.Append(auth, tracing)
-func (c *Chain) Append(middleware ...Middleware) {
-	*c = append(*c, middleware...)
-}
-
-// Prepend prepends middleware to the beginning of the chain.
-//
-//	chain.Prepend(auth, tracing)
-func (c *Chain) Prepend(middleware ...Middleware) {
-	*c = slices.Concat(middleware, *c)
-}
-
 // Through returns a Handler wrapped with the given middleware.
 // Middleware executes in the order provided.
 //
@@ -65,7 +47,7 @@ func (h Handler) Through(middleware ...Middleware) Handler {
 }
 
 // compose wraps h with every middleware in execution order.
-func (h Handler) compose(middleware Chain) Handler {
+func (h Handler) compose(middleware []Middleware) Handler {
 	h = h.handle
 	for i := len(middleware) - 1; i >= 0; i-- {
 		h = h.layer(middleware[i])
@@ -82,7 +64,7 @@ func (h Handler) layer(middleware Middleware) Handler {
 }
 
 // validateChain reports the index of the first nil middleware.
-func validateChain(chain Chain) error {
+func validateChain(chain []Middleware) error {
 	for i, middleware := range chain {
 		if middleware == nil {
 			return fmt.Errorf("middleware %d is nil", i)
