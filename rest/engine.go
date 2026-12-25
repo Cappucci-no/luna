@@ -127,7 +127,6 @@ func (e *Engine) acquire(r *http.Request, w http.ResponseWriter) *Context {
 	}
 
 	header := w.Header()
-	clear(header)
 	c.Resp = Response{
 		ctx:    c,
 		writer: w,

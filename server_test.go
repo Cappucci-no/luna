@@ -119,6 +119,158 @@ func TestCloseStopsServer(t *testing.T) {
 	}
 }
 
+func TestShutdownStopsWaitingAtContextDeadline(t *testing.T) {
+	release := make(chan struct{})
+	var once sync.Once
+	t.Cleanup(func() { once.Do(func() { close(release) }) })
+
+	entered := make(chan struct{})
+	app := New(serveOptions(time.Second))
+	app.OnShutdown(func(context.Context) error {
+		close(entered)
+		<-release
+		return nil
+	})
+	app.Get("/", func(c *rest.Context) error { return c.NoContent() })
+	listener := listen(t)
+	served := make(chan error, 1)
+	go func() { served <- app.Serve(context.Background(), listener) }()
+	waitReady(t, listener)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	result := make(chan error, 1)
+	go func() { result <- app.Shutdown(ctx) }()
+
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Less(t, time.Since(started), 500*time.Millisecond, "Shutdown waited for a hook that ignored its context")
+	case <-time.After(time.Second):
+		require.Fail(t, "Shutdown blocked on a hook that ignored its context")
+	}
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		require.Fail(t, "shutdown hook did not start")
+	}
+	select {
+	case err := <-served:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(time.Second):
+		require.Fail(t, "Serve did not return after Shutdown timed out")
+	}
+}
+
+func TestCloseBoundsBlockingHook(t *testing.T) {
+	release := make(chan struct{})
+	var once sync.Once
+	t.Cleanup(func() { once.Do(func() { close(release) }) })
+
+	entered := make(chan struct{})
+	app := New(serveOptions(40 * time.Millisecond))
+	app.OnShutdown(func(context.Context) error {
+		close(entered)
+		<-release
+		return nil
+	})
+
+	started := time.Now()
+	result := make(chan error, 1)
+	go func() { result <- app.Close() }()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Less(t, time.Since(started), 500*time.Millisecond, "Close waited for a hook that ignored its context")
+	case <-time.After(time.Second):
+		require.Fail(t, "Close blocked on a hook that ignored its context")
+	}
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		require.Fail(t, "shutdown hook did not start")
+	}
+}
+
+func TestServeCancellationBoundsBlockingHook(t *testing.T) {
+	release := make(chan struct{})
+	var once sync.Once
+	t.Cleanup(func() { once.Do(func() { close(release) }) })
+
+	entered := make(chan struct{})
+	app := New(serveOptions(40 * time.Millisecond))
+	app.OnShutdown(func(context.Context) error {
+		close(entered)
+		<-release
+		return nil
+	})
+	app.Get("/", func(c *rest.Context) error { return c.NoContent() })
+	listener := listen(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	served := make(chan error, 1)
+	go func() { served <- app.Serve(ctx, listener) }()
+	waitReady(t, listener)
+
+	started := time.Now()
+	cancel()
+	select {
+	case err := <-served:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Less(t, time.Since(started), 500*time.Millisecond, "cancelled Serve waited for a hook that ignored its context")
+	case <-time.After(time.Second):
+		require.Fail(t, "Serve blocked on a hook that ignored its context")
+	}
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		require.Fail(t, "shutdown hook did not start")
+	}
+}
+
+func TestConcurrentShutdownRespectsCallerDeadline(t *testing.T) {
+	release := make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+
+	entered := make(chan struct{})
+	app := New(serveOptions(time.Second))
+	app.OnShutdown(func(context.Context) error {
+		close(entered)
+		<-release
+		return nil
+	})
+
+	first := make(chan error, 1)
+	go func() { first <- app.Shutdown(context.Background()) }()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		require.Fail(t, "shutdown hook did not start")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	second := make(chan error, 1)
+	go func() { second <- app.Shutdown(ctx) }()
+	select {
+	case err := <-second:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(time.Second):
+		require.Fail(t, "a second Shutdown caller waited for another caller's hook")
+	}
+
+	unblock()
+	select {
+	case err := <-first:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		require.Fail(t, "the first Shutdown caller did not finish after the hook returned")
+	}
+}
+
 func TestRunRejectsNegativeServerTimeouts(t *testing.T) {
 	app := New(Options{Configure: func(c *Config) { c.Server.ShutdownTimeout = -time.Second }})
 

@@ -112,6 +112,7 @@ Content methods declare a complete reply (default status, media metadata, body o
 - Replacing a reply retracts only old defaults that are still untouched and equal to their generated value; it then applies the new reply's defaults. Explicit headers and cookies survive. `WithoutHeader` and `c.Header().Del` remove a key at that point in the sequence, so a later declaration can fill its default again.
 - If a user explicitly sets a value equal to a generated default, use `reply.Header(key, value)` (or `WithoutHeader` followed by a set) to mark it as user-owned. The raw `c.Header()` map cannot distinguish an identical direct assignment from an untouched default, so a replacement can retract that default.
 - When an error is normalized, its mapped or resolved status becomes the default status of the new error reply, and untouched defaults from the previous reply are retracted while user-owned headers, including a custom `Content-Type`, survive. A custom error renderer that declares its reply without an explicit status therefore keeps the resolved error status; setting reply `Status` overrides it.
+- `Engine` keeps response headers already present on the incoming `http.ResponseWriter`; outer `net/http` middleware headers survive successful replies, replacements, error rendering, and recovered panics.
 
 Declared output is written after the handler and error handling complete. `JSON` and `XML` encode at declaration time, so an encoding failure becomes a clean error reply. `StreamFunc` runs when the reply is written, except for `HEAD` and statuses that forbid a body. `204`, `205`, and `304` suppress the body and skip JSON/XML encoding. Changes after commit never reach the wire.
 
@@ -343,9 +344,10 @@ is not reinterpreted.
 `rest.New(options ...Options)` accepts zero or one `rest.Options`. `Options` is the
 complete assembly input for an `Engine`: `Proxies` for trusted proxies and
 `Middleware` for the global chain. Trusted proxies accept IP addresses, CIDR
-prefixes, and `"*"`; an
-untrusted `X-Forwarded-For` is ignored, while a trusted peer chain is walked from
-right to left.
+prefixes, and `"*"`; IPv4-mapped IPv6 addresses and prefixes match their IPv4
+equivalents. An untrusted `X-Forwarded-For` is ignored, while a trusted peer chain is
+walked from right to left. A malformed forwarded entry stops at the nearest verified
+trusted hop instead of skipping to unverified entries on its left.
 
 Global middleware runs in slice order, with the first entry outermost. There are no
 `Engine`-level registration methods: the global chain comes from `rest.Options`.
@@ -459,9 +461,9 @@ logs panics with their stack and renders a safe 500. `middleware.Logger` records
 status at its position in the chain. The application services graph uses the
 application's configured logger.
 
-`luna.Options.Logger` overrides `Config.Log` outright when supplied; the two never both apply. `Run` installs the resulting logger as `slog.Default`, `New` and `Serve` leave the process logger untouched, and `rest.New` never changes it either. An application embedded through `Serve` therefore keeps its host's logging, while `luna.Runtime.Logger` still returns the application logger for code that runs outside a request.
+`luna.Options.Logger` overrides `Config.Log` outright when supplied; the two never both apply. `Run`, `New`, and `Serve` leave the process logger untouched, and `rest.New` never changes it either. An application embedded through `Serve` therefore keeps its host's logging, while `luna.Runtime.Logger` and `app.Logger()` return the application logger for code that runs outside a request.
 
-`Run` also logs its own failures — a failed listen or an abnormal server exit — at error level before returning the error, so the application only has to choose an exit code. Note that `slog.SetDefault` routes the standard library `log` package through the same handler at info level, so `log.Fatal` would report a startup failure as an info record; use `slog.Error` or the returned error instead.
+`Run` also logs its own failures — a failed listen or an abnormal server exit — at error level to the application logger before returning the error, so the application only has to choose an exit code.
 
 ### Access log and request ID
 
@@ -598,7 +600,7 @@ app.Get("/users/{id}", func(c *rest.Context) error {
 
 `Options.Services` builds an application value once at startup — in `Run`, `Serve`, or the first direct `ServeHTTP` call — and publishes it to every request through the request context read by the typed `ServicesOf`. Nothing is stored in a package variable and nothing is rebuilt per request: a handler pays one type assertion and, when the application does not use services, nothing at all.
 
-`luna.Runtime` is what a constructor may use while the graph is being built: `Logger` (the application logger), `Config` (the resolved `luna.Config`) and `OnShutdown`. Hooks run once, after the server stops and in reverse registration order, so a service that depends on another is torn down first; `Shutdown` passes its context, and `Close` supplies a fresh one bounded by `Config.ShutdownTimeout`. A failing hook never hides the others, and every failure is joined into the shutdown result.
+`luna.Runtime` is what a constructor may use while the graph is being built: `Logger` (the application logger), `Config` (the resolved `luna.Config`) and `OnShutdown`. Hooks run once, after the server stops and in reverse registration order, so a service that depends on another is torn down first; `Shutdown` passes its context, and `Close` supplies a fresh one bounded by `Config.ShutdownTimeout`. A failing hook never hides the others, and every failure is joined into the shutdown result. Hooks must honor context cancellation: if a hook ignores it, the caller returns when its context ends while that hook continues running.
 
 A build failure is permanent: `Run`, `Serve`, and direct `ServeHTTP` report it instead of serving a half-configured application. Shutdown hooks registered before a failed service build are run during cleanup, and if listening fails after services were built, their shutdown hooks are run as well. Keep the application's own configuration inside its services value; request parsing options belong at the binding call and middleware configuration belongs to middleware.
 
@@ -622,7 +624,7 @@ return app.Run()
 | `New(options...).RunContext(ctx) error` | runs until `ctx` is cancelled, for a host that owns signals or deadlines |
 | `New(options...).Serve(ctx, listener) error` | serves an existing listener and drains on cancellation |
 
-`Run` listens on `Config.Server` (`Host` and `Port` joined for `net.Listen`), caps concurrently served connections at `MaxConnections`, and handles SIGINT/SIGTERM. `Shutdown(ctx)` performs one shared graceful drain; `Close` stops immediately by closing the server's listeners and connections without waiting for active handlers. Construction performs no I/O. A library never calls `os.Exit`, so `Run` returns its error and `Main` — the function that says it exits — is the only thing that terminates the process.
+`Run` listens on `Config.Server` (`Host` and `Port` joined for `net.Listen`), caps concurrently served connections at `MaxConnections`, and handles SIGINT/SIGTERM. `Shutdown(ctx)` performs one shared graceful drain, and each caller returns no later than its own context ends; `Close` stops immediately by closing the server's listeners and connections without waiting for active handlers. Construction performs no I/O. A library never calls `os.Exit`, so `Run` returns its error and `Main` — the function that says it exits — is the only thing that terminates the process.
 
 `luna.New(options...)`, `luna.Run(options...)`, and `luna.Main(options...)` accept zero or one `Options`. On an `App`, `Run(addr...)` and `RunContext(ctx, addr...)` accept zero or one listen address; a non-empty single address overrides `Config.Server.Host` and `Port`. Passing more than one address returns an error. `New` builds the application configuration and logger, and captures an optional prebuilt `*rest.Engine` or creates `rest.New()`. It defers service construction; `Run`, `Serve`, and the first direct `ServeHTTP` call build services once. A service or application-configuration startup failure is sticky: later calls return the same failure and direct `ServeHTTP` answers 503. Invalid `luna.Config` server or log settings are startup errors. `rest.New` panics for more than one `Options`, an invalid proxy entry, or nil or invalid global middleware. Invalid route declarations are reported during startup, before services are built.
 

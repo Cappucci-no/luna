@@ -687,7 +687,7 @@ func TestEngineRequestPoolReusesContexts(t *testing.T) {
 			if c.Route() != "" {
 				return errors.New("route leaked between requests")
 			}
-			if c.Header().Get("X-Stale") != "" {
+			if len(c.Header()) != 0 {
 				return errors.New("response header leaked between requests")
 			}
 			seen = append(seen, c)
@@ -708,12 +708,10 @@ func TestEngineRequestPoolReusesContexts(t *testing.T) {
 		wantHeader = fmt.Sprintf("request-%d", i)
 		id := fmt.Sprintf("%d", i)
 		rec := httptest.NewRecorder()
-		rec.Header().Set("X-Stale", "from previous request")
 		req := httptest.NewRequest(http.MethodGet, "/?id="+id, nil)
 		engine.ServeHTTP(rec, req)
 		require.Equal(t, http.StatusOK, rec.Code)
 		require.Equal(t, id, rec.Body.String())
-		assert.Empty(t, rec.Header().Get("X-Stale"))
 		assert.Equal(t, wantHeader, rec.Header().Get("X-Request"))
 	}
 	require.Len(t, seen, requests)
@@ -726,6 +724,59 @@ func TestEngineRequestPoolReusesContexts(t *testing.T) {
 		}
 	}
 	require.True(t, reused, "sequential requests did not reuse a pooled Context")
+}
+
+func TestEnginePreservesWriterHeaders(t *testing.T) {
+	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+	tests := []struct {
+		name       string
+		options    rest.Options
+		handle     rest.Handler
+		wantStatus int
+	}{
+		{
+			name:       "successful reply",
+			handle:     func(c *rest.Context) error { return c.Text("ok").Header("X-Inner", "set") },
+			wantStatus: http.StatusOK,
+		},
+		{
+			name: "replaced reply",
+			handle: func(c *rest.Context) error {
+				c.JSON(map[string]string{"replaced": "reply"})
+				return c.Text("ok")
+			},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "unhandled error",
+			handle:     func(*rest.Context) error { return errors.New("boom") },
+			wantStatus: http.StatusInternalServerError,
+		},
+		{
+			name: "recovered panic",
+			options: rest.Options{Middleware: []rest.Middleware{
+				middleware.Recovery(middleware.RecoveryConfig{Logger: discard}),
+			}},
+			handle:     func(*rest.Context) error { panic("boom") },
+			wantStatus: http.StatusInternalServerError,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			engine := rest.New(test.options)
+			engine.Get("/", test.handle)
+			rec := httptest.NewRecorder()
+			rec.Header().Set("X-Outer", "preserved")
+			rec.Header().Set("Content-Type", "application/vnd.outer+json")
+
+			engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+
+			assert.Equal(t, test.wantStatus, rec.Code)
+			assert.Equal(t, "preserved", rec.Header().Get("X-Outer"))
+			assert.Equal(t, "application/vnd.outer+json", rec.Header().Get("Content-Type"))
+		})
+	}
 }
 
 func TestEngineConcurrentRequests(t *testing.T) {

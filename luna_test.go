@@ -105,7 +105,7 @@ func TestAppMiddlewareCreatesRouteScope(t *testing.T) {
 	}
 }
 
-func TestRunInstallsProcessLogger(t *testing.T) {
+func TestRunLeavesProcessLogger(t *testing.T) {
 	previous := slog.Default()
 	t.Cleanup(func() { slog.SetDefault(previous) })
 
@@ -122,7 +122,8 @@ func TestRunInstallsProcessLogger(t *testing.T) {
 
 	err := app.Run()
 	require.Error(t, err, "listen should fail")
-	assert.Same(t, app.Logger(), slog.Default(), "Run did not install the application logger")
+	assert.Same(t, previous, slog.Default(), "Run changed the process logger")
+	assert.NotSame(t, app.Logger(), slog.Default(), "application and process loggers should remain separate")
 }
 
 func TestNewWrapsPrebuiltMux(t *testing.T) {

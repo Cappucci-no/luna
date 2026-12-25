@@ -17,20 +17,23 @@ import (
 type App struct {
 	*rest.Engine
 
-	logger       *slog.Logger
-	config       Config
-	builder      ServicesBuilder
-	services     any
-	server       *http.Server
-	startupErr   error
-	buildOnce    sync.Once
-	shutdownOnce sync.Once
-	shutdownErr  error
+	logger          *slog.Logger
+	config          Config
+	builder         ServicesBuilder
+	services        any
+	server          *http.Server
+	startupErr      error
+	buildOnce       sync.Once
+	shutdownMu      sync.Mutex
+	shutdownDone    chan struct{}
+	shutdownStarted bool
+	shutdownErr     error
 
-	hooksMu   sync.Mutex
-	hooks     []func(context.Context) error
-	hooksOnce sync.Once
-	hooksErr  error
+	hooksMu      sync.Mutex
+	hooks        []func(context.Context) error
+	hooksDone    chan struct{}
+	hooksStarted bool
+	hooksErr     error
 }
 
 // An Options configures an application. Configure receives fresh default settings.
@@ -184,18 +187,30 @@ func (app *App) cleanup() error {
 }
 
 func (app *App) runShutdownHooks(ctx context.Context) error {
-	app.hooksOnce.Do(func() {
-		app.hooksMu.Lock()
+	app.hooksMu.Lock()
+	if !app.hooksStarted {
+		app.hooksStarted = true
 		hooks := app.hooks
 		app.hooks = nil
-		app.hooksMu.Unlock()
+		done := make(chan struct{})
+		app.hooksDone = done
+		go func() {
+			defer close(done)
 
-		for i := len(hooks) - 1; i >= 0; i-- {
-			if err := hooks[i](ctx); err != nil {
-				app.hooksErr = errors.Join(app.hooksErr, err)
+			for i := len(hooks) - 1; i >= 0; i-- {
+				if err := hooks[i](ctx); err != nil {
+					app.hooksErr = errors.Join(app.hooksErr, err)
+				}
 			}
-		}
-	})
+		}()
+	}
+	done := app.hooksDone
+	app.hooksMu.Unlock()
 
-	return app.hooksErr
+	select {
+	case <-done:
+		return app.hooksErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }

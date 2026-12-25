@@ -3,7 +3,6 @@ package luna
 import (
 	"context"
 	"errors"
-	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -56,8 +55,6 @@ func (app *App) RunContext(ctx context.Context, addr ...string) error {
 		return err
 	}
 
-	slog.SetDefault(app.logger)
-
 	listenAddr := app.config.Server.addr()
 	if len(addr) == 1 && addr[0] != "" {
 		listenAddr = addr[0]
@@ -89,16 +86,35 @@ func (app *App) Serve(ctx context.Context, listener net.Listener) error {
 //
 //	err := app.Shutdown(ctx)
 func (app *App) Shutdown(ctx context.Context) error {
-	app.shutdownOnce.Do(func() {
-		if err := app.server.Shutdown(ctx); err != nil {
-			app.shutdownErr = errors.Join(err, app.Close())
-			return
-		}
+	app.shutdownMu.Lock()
+	if app.shutdownStarted {
+		done := app.shutdownDone
+		app.shutdownMu.Unlock()
 
-		app.shutdownErr = app.runShutdownHooks(ctx)
-	})
+		select {
+		case <-done:
+			return app.shutdownErr
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	app.shutdownStarted = true
+	done := make(chan struct{})
+	app.shutdownDone = done
+	app.shutdownMu.Unlock()
+
+	app.shutdownErr = app.shutdown(ctx)
+	close(done)
 
 	return app.shutdownErr
+}
+
+func (app *App) shutdown(ctx context.Context) error {
+	if err := app.server.Shutdown(ctx); err != nil {
+		return errors.Join(err, app.server.Close(), app.runShutdownHooks(ctx))
+	}
+
+	return app.runShutdownHooks(ctx)
 }
 
 // Close stops the server immediately and runs shutdown hooks once.
@@ -129,7 +145,7 @@ func (app *App) serve(ctx context.Context, listener net.Listener) error {
 		drainCtx, cancel := app.shutdownContext(ctx)
 		defer cancel()
 
-		return app.shutdownWithin(drainCtx)
+		return app.Shutdown(drainCtx)
 	case <-ctx.Done():
 		drainCtx, cancel := app.shutdownContext(ctx)
 		defer cancel()
@@ -142,26 +158,8 @@ func (app *App) shutdownContext(ctx context.Context) (context.Context, context.C
 	return context.WithTimeout(context.WithoutCancel(ctx), app.config.Server.ShutdownTimeout)
 }
 
-func (app *App) shutdownWithin(ctx context.Context) error {
-	done := make(chan error, 1)
-	go func() { done <- app.Shutdown(ctx) }()
-
-	select {
-	case err := <-done:
-		return err
-	case <-ctx.Done():
-		select {
-		case err := <-done:
-			return err
-		default:
-		}
-
-		return errors.Join(ctx.Err(), app.Close())
-	}
-}
-
 func (app *App) drainServe(ctx context.Context, served <-chan error) error {
-	shutdownErr := app.shutdownWithin(ctx)
+	shutdownErr := app.Shutdown(ctx)
 
 	select {
 	case err := <-served:
@@ -171,7 +169,7 @@ func (app *App) drainServe(ctx context.Context, served <-chan error) error {
 		case err := <-served:
 			return errors.Join(shutdownErr, err)
 		default:
-			return errors.Join(shutdownErr, ctx.Err(), app.Close())
+			return errors.Join(shutdownErr, ctx.Err(), app.server.Close())
 		}
 	}
 }

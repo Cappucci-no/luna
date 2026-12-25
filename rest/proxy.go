@@ -35,7 +35,11 @@ func parseProxies(entries ...string) (proxies, error) {
 			if err != nil {
 				return proxies{}, fmt.Errorf("rest: invalid trusted proxy %q: %w", raw, err)
 			}
-			parsed.networks = append(parsed.networks, prefix.Masked())
+			prefix = prefix.Masked()
+			if prefix.Addr().Is4In6() && prefix.Bits() >= 96 {
+				prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96).Masked()
+			}
+			parsed.networks = append(parsed.networks, prefix)
 			continue
 		}
 
@@ -70,7 +74,7 @@ func (p proxies) contains(address netip.Addr) bool {
 }
 
 // clientIP returns the first untrusted X-Forwarded-For address walking right
-// to left, falling back to the leftmost forwarded or peer address.
+// to left. A malformed entry stops at the nearest verified trusted hop.
 func (p proxies) clientIP(r *http.Request) string {
 	remote, host := peerAddress(r.RemoteAddr)
 	if !remote.IsValid() || !p.contains(remote) {
@@ -84,7 +88,7 @@ func (p proxies) clientIP(r *http.Request) string {
 		for j := len(values) - 1; j >= 0; j-- {
 			address, ok := forwardedAddress(values[j])
 			if !ok {
-				continue
+				return leftmost
 			}
 			if !p.contains(address) {
 				return address.String()
